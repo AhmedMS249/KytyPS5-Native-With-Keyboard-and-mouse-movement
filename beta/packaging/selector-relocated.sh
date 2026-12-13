@@ -33,6 +33,7 @@ for name in KYTY_HLX_GLINT_RANK KYTY_HLX_DESPECKLE KYTY_FLIP_AHEAD KYTY_FLIP_RAT
             KYTY_SYNC_FASTPATH KYTY_AMM_FAST_RESERVE KYTY_APR_DIRECT KYTY_NATIVE_GPU_ACB_CUS_PER_SH KYTY_NATIVE_GPU_TRANSLATE_SPLIT KYTY_EVENT_FLAG_WAKE_UNLOCKED KYTY_AMPR_CROSS_WAKE KYTY_GUEST_CPU_THREADS KYTY_NATIVE_GPU_STREAM_SLICE_DW \
             KYTY_NATIVE_GPU_STREAM_SLICE_WORK KYTY_NATIVE_GPU_STREAM_SLICE_MS10 KYTY_NATIVE_GPU_STREAM_YIELD \
             KYTY_NATIVE_GPU_CTX_PRIORITY \
+            KYTY_VRR_ANCHOR KYTY_PRESENT_DIRECT_DETILE KYTY_FG_VRR_EARLY_REAL KYTY_FLIP_SUBMIT_DEPTH \
             KYTY_PAD_TRACKPADS KYTY_PAD_FOLLOW KYTY_PAD_FOLLOW_IDLE_MS KYTY_PAD_HAPTIC_RUMBLE \
             KYTY_STEAM_GRIP_HAPTICS KYTY_STEAM_GRIP_GAIN KYTY_AVPLAYER_CONVERT KYTY_AVPLAYER_TRIM \
             KYTY_AVPLAYER_THREADS KYTY_AVPLAYER_THREAD_PRIO KYTY_AVPLAYER_DROP KYTY_AVPLAYER_STATS; do
@@ -858,6 +859,13 @@ case "${selected##*/}" in
                         [[ "${candidate_overrides[$name]}" =~ ^(0|2|4|6|8|10|12|14|16)$ ]] || continue ;;
                     KYTY_NATIVE_GPU_CTX_PRIORITY)
                         case "${candidate_overrides[$name]}" in normal|low|very_low) ;; *) continue ;; esac ;;
+                    # Presentation pacing A/B switches (all off unless set): VRR due-time anchoring, direct detile of
+                    # native display buffers, fixed-2x FG early real on idle VRR vblanks, and the SetFlip submit depth
+                    # (0 off, 2..16 frames; the queue holds 16).
+                    KYTY_VRR_ANCHOR|KYTY_PRESENT_DIRECT_DETILE|KYTY_FG_VRR_EARLY_REAL)
+                        [[ "${candidate_overrides[$name]}" =~ ^[01]$ ]] || continue ;;
+                    KYTY_FLIP_SUBMIT_DEPTH)
+                        [[ "${candidate_overrides[$name]}" =~ ^(0|[2-9]|1[0-6])$ ]] || continue ;;
                 esac
                 export "$name=${candidate_overrides[$name]}"
             done
@@ -965,7 +973,7 @@ fi
 # Report the delivered settings for launcher diagnostics. Driver activation is logged by the core.
 while IFS= read -r name; do
     case "$name" in
-        KYTY_AMM_*|KYTY_DMEM_WINMAP*|KYTY_APR_*|KYTY_THREAD_LAYOUT|KYTY_GUEST_CPU_THREADS|KYTY_SYNC_FASTPATH|KYTY_NATIVE_GPU_TRANSLATE_FAST|KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD|KYTY_NATIVE_GPU_PICK_CURSOR|KYTY_NATIVE_GPU_VA*|KYTY_NATIVE_GPU_PRESPLIT_EXACT|KYTY_NATIVE_GPU_STREAM_VM_RENEW|KYTY_NATIVE_GPU_VM_*|KYTY_FRAMEGEN_*|KYTYPS5_NO_SWAP)
+        KYTY_AMM_*|KYTY_DMEM_WINMAP*|KYTY_APR_*|KYTY_THREAD_LAYOUT|KYTY_GUEST_CPU_THREADS|KYTY_SYNC_FASTPATH|KYTY_NATIVE_GPU_TRANSLATE_FAST|KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD|KYTY_NATIVE_GPU_PICK_CURSOR|KYTY_NATIVE_GPU_VA*|KYTY_NATIVE_GPU_PRESPLIT_EXACT|KYTY_NATIVE_GPU_STREAM_VM_RENEW|KYTY_NATIVE_GPU_VM_*|KYTY_FRAMEGEN_*|KYTYPS5_NO_SWAP|KYTY_VRR_ANCHOR|KYTY_PRESENT_DIRECT_DETILE|KYTY_FG_VRR_EARLY_REAL|KYTY_FLIP_SUBMIT_DEPTH|KYTY_VBLANK_LEAD_MS|KYTY_VRR)
             printf '[runtime effective] %s=%s\n' "$name" "${!name}" >&2 ;;
     esac
 done < <(compgen -e)
