@@ -224,3 +224,16 @@ class StageTest(unittest.TestCase):
             self.assertEqual(len(bytes.fromhex(m['off'])), S.PRO_PIN['bytes'])
         # jmp rel8 lands on the store of the height: 0x62e6bc5 + 13 + 0x50
         self.assertEqual(int(S.PRO_PIN['offset'], 16) + 13 + 0x50, 0x62e6c22)
+
+    def test_selective_mod(self):
+        mods = [{'name': S.SELECTIVE_SOURCE, 'enabled': False,
+                 'memory': [{'offset': '0xf3447', 'off': '00', 'on': '01'}, {'offset': '0x62e6c98', 'off': '00', 'on': '01'},
+                            {'offset': '0x8b6eab8', 'off': '00', 'on': '01'}]}]
+        m = S.selective_mod(mods)
+        self.assertEqual([e['offset'] for e in m['memory']], ['0xf3447', '0x8b6eab8'])  # the upscaler path keeps the Pro flag
+        self.assertTrue(m['enabled'] and m['name'].startswith('Kyty test only'))
+        self.assertIsNone(S.selective_mod([]))
+        self.assertIsNone(S.selective_mod([{'name': S.SELECTIVE_SOURCE, 'memory': [{'offset': '0x100', 'off': '0', 'on': '1'}]}]))
+        pro = S.arms('pssr-inputs', '00' * 13, m)
+        self.assertEqual(len(pro['pro-selective-probe-1080']['patch_mods']), 2)
+        self.assertNotIn('pro-selective-probe-1080', S.arms('pssr-inputs', '00' * 13))

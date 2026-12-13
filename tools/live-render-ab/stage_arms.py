@@ -36,8 +36,8 @@ BASE = {'KYTY_GTA_LIVE_RENDER': '1', 'KYTY_FRAMEGEN_LIVE': '1'}
 PROBE = {'KYTY_GTA_IMAGE_PROBE': '1'}
 
 
-def arms(kind='helix-image', pro_pin=None):
-    return pssr_arms(pro_pin) if kind == 'pssr-inputs' else helix_image_arms()
+def arms(kind='helix-image', pro_pin=None, selective=None):
+    return pssr_arms(pro_pin, selective) if kind == 'pssr-inputs' else helix_image_arms()
 
 
 # GTA VI 01.002.001 (f32c890c6adf), PS5 Pro renderer: 0x62e6b90 picks the render size for PSSR from the output size and
@@ -55,7 +55,29 @@ def pro_pin_mod(original_hex):
             'memory': [{'offset': PRO_PIN['offset'], 'off': original_hex, 'on': PRO_PIN['on']}]}
 
 
-def pssr_arms(pro_pin=None):
+# Exploratory selective hook. The user's patch collection has "PS5 Preset on PS5 Pro with TAA" (disabled), which
+# redirects 44 rel32 references of one global byte (compared with 1: the Pro preset) so a PS5 Pro runs the base preset.
+# Four of those sites are in the renderer's upscaler functions (0x62e5ee0, 0x62e6750 and the PSSR call builder
+# 0x62e6c60, which takes its PSSR branch only on that compare). The selective copy keeps every other site: base
+# graphics elsewhere, the Pro flag on the upscaler path. Whether that is what it does is NOT known (only a run with the
+# probes can say: PSSR packets present, TAA invocations, memory); it is built from the run's own patch file at staging,
+# so no bytes are kept here.
+SELECTIVE_SOURCE = 'PS5 Preset on PS5 Pro with TAA'
+UPSCALER_PATH = (0x62e5ee0, 0x62e7200)
+
+
+def selective_mod(patch_mods):
+    src = next((m for m in patch_mods if m.get('name') == SELECTIVE_SOURCE), None)
+    if src is None:
+        return None
+    keep = [e for e in src['memory'] if not UPSCALER_PATH[0] <= int(e['offset'], 16) < UPSCALER_PATH[1]]
+    if len(keep) == len(src['memory']) or not keep:
+        return None  # not the layout analysed (no site on the upscaler path, or only those)
+    return {'name': f'Kyty test only: PS5 preset except the upscaler path (from "{SELECTIVE_SOURCE}")', 'enabled': True,
+            'memory': keep}
+
+
+def pssr_arms(pro_pin=None, selective=None):
     """Temporal-input evidence at one render size (1920x1080 -> 4K, FG off): the base TAA route with the new probes,
     its input A/B knobs, the live step to the same size, the 8-phase control, and (with --game) the PS5 Pro PSSR route
     probed / spatially written on the GPU, with the title's own upscaler setting (no HLX composite in those)."""
@@ -76,6 +98,9 @@ def pssr_arms(pro_pin=None):
         for mode in ('probe', 'linear'):
             out[f'pro-{mode}-1080'] = {'appdir': 'test', 'env': dict(pro, KYTY_NATIVE_PSSR=mode), 'args': ['--trinity'],
                                        'patch_mods': [pro_pin_mod(pro_pin)]}
+        if selective is not None:
+            out['pro-selective-probe-1080'] = {'appdir': 'test', 'env': dict(pro, KYTY_NATIVE_PSSR='probe'), 'args': ['--trinity'],
+                                               'patch_mods': [pro_pin_mod(pro_pin), selective]}
     return out
 
 
@@ -180,7 +205,12 @@ def main():
     ap.add_argument('--game', help='pssr-inputs: the GTA VI archive or folder (read only) for the PS5 Pro arms')
     a = ap.parse_args()
     pro_pin = read_pro_pin(a.game) if a.set == 'pssr-inputs' and a.game else None
-    staged = arms(a.set, pro_pin)
+    selective = None
+    if pro_pin is not None:
+        eff = json.loads((pathlib.Path(a.source_arm).resolve() / 'effective.json').read_text())
+        patch = pathlib.Path(eff['cmd'][eff['cmd'].index('--game-patch') + 1])
+        selective = selective_mod(json.loads(patch.read_text()).get('mods', [])) if patch.is_file() else None
+    staged = arms(a.set, pro_pin, selective)
     out, src = pathlib.Path(a.out).resolve(), pathlib.Path(a.source_arm).resolve()
     if out.exists():
         sys.exit(f'{out} exists: stage into a new directory')
