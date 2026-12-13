@@ -6,9 +6,10 @@ v0.1.8 core `59c6b10e` plus the opt-in VRR anchor, direct detile and trace fixes
 
 **Nothing here was run in the game.** Everything below comes from three sources: reading the code, unit and selector
 tests, and the packaged launcher's dry run (`--check`), which exits before the emulator starts. This report does not
-claim the haze is fixed. That needs the staged A/B with the player present (last section). The user's active
-symlink points at v0.1.6, so earlier haze reports may not come from v0.1.8. The staged control arm is the public
-v0.1.8 core, which settles that.
+claim the haze is fixed. That needs the staged A/B with the player present (last section). **Correction
+(2026-12-13, docs/helix-pssr-inputs-20261213.md):** the active symlink names the v0.1.6 file, but that file is
+v0.1.8 (both AppImages hash to `da0dfd5d…`), so the earlier haze reports did come from v0.1.8. The inference from
+the file name was wrong. The staged control arm is the public v0.1.8 core.
 
 ## Summary
 
