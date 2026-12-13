@@ -1125,8 +1125,26 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
 }
 
-void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
+void CommandProcessor::ProcessPssr(const Pssr::Request& request, const Pssr::Extension* ext) {
 	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
+	// What the title gave beyond the Request, once per kind of packet (nothing here forwards it; pssr.h).
+	static std::atomic<uint64_t> told {~0ull};
+	static std::atomic<int>      budget {16}; // (a title alternating kinds every frame is told 16 times)
+	const uint64_t kind = ext == nullptr ? 0ull
+	                                     : (static_cast<uint64_t>(ext->source) << 56u) |
+	                                           (static_cast<uint64_t>(ext->present & 0xffffu) << 32u) | ext->issues;
+	if (told.exchange(kind, std::memory_order_relaxed) != kind && budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+		std::fprintf(stderr,
+		             "pssr: packet v%d source %u present 0x%x issues 0x%x flags 0x%x render %ux%u%s\n",
+		             ext != nullptr ? 2 : 1, ext != nullptr ? ext->source : 0u, ext != nullptr ? ext->present : 0u,
+		             ext != nullptr ? ext->issues : 0u, request.flags, request.width, request.height,
+		             NativeGpu::PrimaryRendering() ? " (native GPU: the translator handles it)" : "");
+	}
+	// The BC-250 native path ran this DCB on the GPU, PSSR packet included (nativePm4.cpp, NativeUpscaler::PssrPacket):
+	// running it here too would read Kyty's texture cache copies of images the GPU wrote and render the frame twice.
+	if (NativeGpu::PrimaryRendering()) {
+		return;
+	}
 	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
 }
 
