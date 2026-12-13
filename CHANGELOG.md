@@ -2,6 +2,17 @@
 
 All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
+## [0.1.8] - 2026-12-13 (preview)
+
+- Full cumulative v0.1.7 update, including Test B native FSR 3.1 GPU and CPU overhead optimisations, adaptive Helix backend, correct 4K sizing, memory and compatibility fixes, and rebuilt launcher.
+- Bundled expanded offline native trainer: 43 menu actions and 254 vehicle entries. Derives the 6,827 native verification guards locally from the exact original executable. External weapons patch is not included.
+- Focused native fixtures, actual trainer startup and 283 launcher checks passed. Broad gameplay validation is outstanding; optional WinMap and low-latency experiments remain off by default.
+
+## [0.1.7] - 2026-12-13 (preview)
+
+- Optimised native FSR 3.1 shader and command recording overhead; paired headless tests showed 6–9% GPU savings. One short gameplay A/B measured 2.50 to 2.01 ms median FG overhead, with no established FPS increase.
+- Adaptive DLSS backend selection, correct reconstruction sizing, improved diagnostics, live graphics and opt-in WinMap support.
+
 ## [0.1.2] - 2026-12-08
 
 ### Added

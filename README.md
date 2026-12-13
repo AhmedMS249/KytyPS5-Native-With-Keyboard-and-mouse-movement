@@ -6,15 +6,15 @@ A free, open-source community fork of **[Superkeka's KytyPS5-Native](https://git
 
 Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural models are included.
 
-[**Download the latest public release**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
+[**Download v0.1.8 preview**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.8) · [Stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
 
-**Latest public release:** [v0.1.5](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.5) — Upstream integration — available through the built-in updater on updater-enabled installations.
+**Latest public preview:** [v0.1.8](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.8) — full cumulative update with bundled native offline trainer and optimised frame generation. The stable channel remains v0.1.5; preview updates require opting into prereleases or downloading the AppImage directly.
 
 ## Integrated offline trainer update
 
 The supported story-mode profile now has a bundled native trainer in the PS menu. Enable it from Cheats → Integrated trainer (offline). It derives verification data in memory from the user's own exact executable; no game code or guard table is distributed. Kerosene (MIT) and ScriptHook VI NativeDB (CC BY 4.0) are credited in `trainer/`. Some actions depend on separately supplied compatible patches; unsupported actions fail closed. No online use.
 
-## v0.1.7 source preview (not a binary release)
+## Cumulative v0.1.8 improvements
 
 - Experimental AMM and direct-memory WinMap support, disabled by default; requires a compatible BC-250 kernel.
 - Correct 4K Helix reconstruction sizing, adaptive DLSS backend selection, and improved Helix failure diagnostics.
@@ -22,14 +22,14 @@ The supported story-mode profile now has a bundled native trainer in the PS menu
 - Optional FSR4 tier retry and OOM score adjustment, improved live graphics controls, selected memory, controller and upstream fixes.
 - Credit: [Etisare / erewego](https://git.positron.app/Etisare/KytyPS5-Native), MastaG, Superkeka, and all original contributors.
 
-The preview is not a packaged or fully validated release. The latest downloadable release remains v0.1.5. WinMap is optional because the initial BC-250 gameplay comparisons did not establish a universal FPS gain.
+The AppImage and portable TAR have passed package and launcher checks. Actual isolated startup confirmed 6,827/6,827 locally discovered trainer bindings and successful installation; individual gameplay actions and broader multi-title validation remain outstanding. WinMap is optional because initial gameplay comparisons did not establish a universal FPS gain.
 
 ## What's new in v0.1.5
 
 - MastaG's live AMM resident packing and memory demotion controls, adapted to the local configuration directory and Safe Launch.
 - Render preset reference fix for Helix, preserving generated output-specific render sizes.
 - PlayGo chunk validation compatibility and virtual-memory query diagnostics.
-- The optional verified offline trainer integration remains available from Cheats. The original plugin is downloaded separately.
+- The earlier optional trainer integration was available from Cheats; v0.1.8 supersedes it with the bundled native trainer.
 - Fast and serial consolidated cores rebuilt; retained compatibility routes unchanged.
 
 ## What's new in v0.1.3
@@ -37,15 +37,15 @@ The preview is not a packaged or fully validated release. The latest downloadabl
 - **Native performance:** consolidated fast and serial cores, selected Superkeka and MastaG memory-mapping, GPU queue, streaming, synchronization and audio improvements; opt-in runtime controls and kernel capability detection.
 - **Graphics:** per-game graphics settings, unified render and output resolution presets, optional HelixSR FSR 4 and DLSS Model E reconstruction, 32-phase temporal jitter, native FSR 3.1 frame generation and VRR-aware pacing.
 - **Simplified PS-button menu:** resume, monitoring overlay, graphics settings, upscaling, cheats/patches, controllers and exit. Hardware Centre remains in the launcher; redundant in-game sensor controls are removed.
-- **Trainer integration included for a popular game:** optional, offline-only BasicMenu by **XeMo / OnlyMoisties**, with verified official download directly from the Cheats menu. Open with R3 + Right. Exact supported game/version checks, native overlay bridge and a vehicle-repair compatibility fix. Experimental; back up your saves. The original trainer plugin is downloaded separately, not bundled.
+- **Trainer integration included for a popular game:** optional, offline-only BasicMenu by **XeMo / OnlyMoisties**, with verified official download directly from the Cheats menu. Open with R3 + Right. Exact supported game/version checks, native overlay bridge and a vehicle-repair compatibility fix. Experimental; back up your saves. This describes the historical v0.1.3 implementation; v0.1.8 includes its expanded native replacement.
 - **Community patches:** expanded, version-checked patch support with original author attribution, shared-hook deduplication, conflict checks, and clear resolution ownership between game-native rendering and Helix. Restart to apply reconstruction changes and multi-byte patch hooks.
 - **Archive playback and conversion:** folders, ZAR, fast ZAR and KYL4/LZ4; fast and serial readers, verified archive conversion and per-game profiles.
 - **Recovery and diagnostics:** save backups, Safe Launch, crash diagnostics, Graphics Lab A/B comparisons, AutoTune, rendered/displayed FPS and frametime monitoring, optional per-game memory management and launcher Hardware Centre.
-- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. Existing updater-enabled installations can detect v0.1.5. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
+- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. The stable channel detects v0.1.5; v0.1.8 is available on the preview channel. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
 
 ## Getting started
 
-1. Download the AppImage and SHA256SUMS from the [latest public release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest).
+1. Download the AppImage and SHA256SUMS from the [v0.1.8 preview](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.8) or the [stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest).
 2. Verify the checksum, make the AppImage executable and launch it.
 3. Add a folder or archive containing your legally obtained game files.
 4. Start with the Dmorazasanchez performance profile, game-native graphics and frame generation off. Set up optional HelixSR separately if desired.
@@ -54,7 +54,7 @@ AppImage and portable TAR packages are available. If FUSE is unavailable, use `-
 
 ## Requirements
 
-AMD BC-250 (x86-64-v3), compatible AMDGPU/KFD kernel, Mesa RADV/Vulkan, and X11 or Xwayland. CachyOS is the tested distribution; other distributions must meet the host driver and library requirements. The full bundle currently requires glibc 2.44, GLIBCXX 3.4.35 and CXXABI 1.3.13 (consolidated cores require glibc 2.38). Use the built-in system doctor before changing kernel or memory settings.
+AMD BC-250 (x86-64-v3), compatible AMDGPU/KFD kernel, Mesa RADV/Vulkan, and X11 or Xwayland. CachyOS is the tested distribution; other distributions must meet the host driver and library requirements. The full bundle currently requires glibc 2.44, GLIBCXX 3.4.35 and CXXABI 1.3.13 (the new preview native core imports glibc 2.44). Use the built-in system doctor before changing kernel or memory settings.
 
 ## Tested games
 
