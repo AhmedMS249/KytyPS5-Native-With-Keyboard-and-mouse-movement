@@ -65,6 +65,51 @@ inline bool SpareRealSlot(bool for_flip, bool presented, double elapsed, const T
 	return !for_flip && !presented && elapsed >= std::max(t.min_frame, t.period) - 1e-9;
 }
 
+// KYTY_VRR_ANCHOR (Etisare a0bf7127, adapted). The vblank thread times the next VRR vblank (NextVblank) and a port's
+// next flip (FlipDue) from the previous ones. Counted from the time the thread woke, its wake-up lateness (Linux's
+// timer slack, ~50 us) adds to every period, so 60 vblanks a second come at ~59.8 and a 30 fps flip rate at ~29.9.
+// Parse: "1" counts from the due time (AnchorVblank), "0" only reports the lateness, anything else (unset or
+// malformed) keeps the old timing and reports nothing.
+[[nodiscard]] inline constexpr int ParseVrrAnchor(const char* setting) {
+	return setting != nullptr && (setting[0] == '0' || setting[0] == '1') && setting[1] == '\0' ? setting[0] - '0'
+	                                                                                             : -1;
+}
+
+// A vblank that came less than this after it was due counts from its due time; a later one (a frame that came late,
+// a preempted thread) still counts from when it came, so a stall is never caught up with a burst of vblanks.
+constexpr double VRR_ANCHOR_MAX_LATE = 0.0005;
+
+// The time the vblank due at `scheduled` and woken for at `now` counts from.
+[[nodiscard]] inline double AnchorVblank(double scheduled, double now, bool anchor) {
+	const double late = now - scheduled;
+	return anchor && late >= 0.0 && late < VRR_ANCHOR_MAX_LATE ? scheduled : now;
+}
+
+// The time a flip shown at a vblank counted from `at` (the thread woke at `now`) is recorded as shown, for the
+// port's next FlipDue: `at`, but never before this flip was due (`due`, from the previous flip's time and the flip
+// rate now), so anchoring never shortens a flip interval (a flip that became due after its vblank was scheduled, a
+// flip rate changed at run time), and never after `now`. Without anchoring (`at` == `now`) it is `now`, as before.
+[[nodiscard]] inline double FlipShownAt(double at, double now, double due) {
+	return std::min(now, std::max(at, due));
+}
+
+// The lateness report of KYTY_VRR_ANCHOR=0/1: one line every `kWindow` VRR vblanks.
+struct AnchorStats {
+	static constexpr uint32_t kWindow = 600;
+	uint32_t                  n = 0, over = 0, anchored = 0;
+	double                    late_sum = 0, late_max = 0;
+	// Counts one vblank; true when the window is full (report, then Reset).
+	bool Note(double late, bool was_anchored) {
+		n++;
+		late_sum += std::max(late, 0.0);
+		late_max = std::max(late_max, late);
+		over += late >= VRR_ANCHOR_MAX_LATE ? 1u : 0u;
+		anchored += was_anchored ? 1u : 0u;
+		return n >= kWindow;
+	}
+	void Reset() { *this = AnchorStats {}; }
+};
+
 // Whether flips are timed for VRR now. KYTY_VRR=1 turns it on, KYTY_VRR=0 off; otherwise it is on while
 // gamescope reports VRR in use on its display (GAMESCOPE_VRR_FEEDBACK on the root window, read once a
 // second, and followed as it changes). gamescope's root window is the one of KYTYPS5_ROOT_DISPLAY when

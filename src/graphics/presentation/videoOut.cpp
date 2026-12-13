@@ -295,7 +295,8 @@ public:
 	bool WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread,
 	                       size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY, uint32_t timeout_us = 0);
 	// `vrr`: the vblank at monotonic second `now` is a VRR one (Vrr::Active), whose flips are due by time.
-	bool Flip(bool vrr = false, double now = 0);
+	// `at`: the time that vblank counts from (KYTY_VRR_ANCHOR, Vrr::AnchorVblank); negative: `now`.
+	bool Flip(bool vrr = false, double now = 0, double at = -1.0);
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
 	bool     IsSafeForRendering(VideoOutConfig& cfg, int index, uint64_t before, uint64_t eop_mark);
 	// The reserved, not yet submitted EOP flip whose interrupt context is `ctx`; it then gets the
@@ -471,8 +472,9 @@ public:
 	void VblankEnd();
 	void PresentThread(std::stop_token token);
 	// VRR: waits for the vblank after one at monotonic second `last_vblank` (Vrr::NextVblank) and
-	// returns its time; `for_flip` tells whether it comes for a flip rather than one period after the last.
-	double VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip);
+	// returns its time; `for_flip` tells whether it comes for a flip rather than one period after the last;
+	// `scheduled` is when it was due.
+	double VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip, double& scheduled);
 
 	const uint32_t width; // The output size of every port.
 	const uint32_t height;
@@ -716,6 +718,13 @@ static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
 	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
 
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
+}
+
+// KYTY_VRR_ANCHOR (read once; Vrr::ParseVrrAnchor): 1 counts VRR vblanks and the flips they show from their due
+// time (Vrr::AnchorVblank, Vrr::FlipShownAt); 0 only reports the lateness; unset keeps the old timing, silently.
+static int VrrAnchorMode() {
+	static const int mode = Vrr::ParseVrrAnchor(std::getenv("KYTY_VRR_ANCHOR"));
+	return mode;
 }
 
 // The timing of VRR vblanks now: the output mode's period and the display's highest refresh.
@@ -1165,7 +1174,8 @@ void VideoOutDriver::Impl::VblankEnd() {
 
 static double DirectNow();
 
-double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip) {
+double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip,
+                                              double& scheduled) {
 	const auto timing = VrrTimingNow();
 	// A flip the last vblank came for but did not show (its port closed meanwhile) waits for the next
 	// change of the queue, so the vblanks do not follow it every millisecond.
@@ -1179,7 +1189,8 @@ double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double las
 		const double next = Vrr::NextVblank(last_vblank, due, pending, timing);
 		const double now  = DirectNow();
 		if (now >= next || token.stop_requested()) {
-			for_flip = due <= next;
+			for_flip  = due <= next;
+			scheduled = next;
 			return now;
 		}
 		m_flip_queue.VrrWait(serial, next);
@@ -1197,6 +1208,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	std::chrono::nanoseconds total_wait {};
 	bool                     vrr             = false;
 	double                   vrr_last_vblank = 0;
+	Vrr::AnchorStats         anchor_stats; // KYTY_VRR_ANCHOR=0/1: this thread's lateness since the last report
 	while (!token.stop_requested()) {
 		// VRR (Vrr::Active): the vblank comes when a flip is ready and due, or one period after the
 		// last (longer while a flip is pending, up to the display's lowest refresh).
@@ -1220,17 +1232,29 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			             vrr ? "follow the flips (VRR)" : "at a fixed rate");
 		}
 		if (vrr) {
-			bool         for_flip = false;
-			const double now      = VrrWaitForVblank(token, vrr_last_vblank, for_flip);
+			bool         for_flip  = false;
+			double       scheduled = 0;
+			const double now       = VrrWaitForVblank(token, vrr_last_vblank, for_flip, scheduled);
 			if (token.stop_requested()) {
 				break;
 			}
+			// The early-real slot measures real time since the previous vblank's counted time, which with or
+			// without KYTY_VRR_ANCHOR is one period plus this wake-up's lateness for an idle tick.
 			const double elapsed = now - vrr_last_vblank;
-			vrr_last_vblank = now;
+			const double at      = Vrr::AnchorVblank(scheduled, now, VrrAnchorMode() == 1);
+			if (VrrAnchorMode() >= 0 && anchor_stats.Note(now - scheduled, at != now)) {
+				std::fprintf(stderr,
+				             "video out: VRR vblanks, last %u: woke %.1f us late on average, max %.1f us, %u over %.1f ms; "
+				             "%u counted from their due time (KYTY_VRR_ANCHOR=%d)\n",
+				             anchor_stats.n, anchor_stats.late_sum / anchor_stats.n * 1e6, anchor_stats.late_max * 1e6,
+				             anchor_stats.over, Vrr::VRR_ANCHOR_MAX_LATE * 1e3, anchor_stats.anchored, VrrAnchorMode());
+				anchor_stats.Reset();
+			}
+			vrr_last_vblank = at;
 			VblankBegin();
 			// A direct flip held back until it is due goes to the display at its vblank.
 			bool presented = m_flip_queue.PumpDirect();
-			presented |= m_flip_queue.Flip(true, now);
+			presented |= m_flip_queue.Flip(true, now, at);
 			// Normally the next flip drains the pending real just before generating
 			// another frame. Experiment only on otherwise idle VRR vblanks.
 			if (use_spare_slot && fg_mode == ::NativeUpscaler::FrameGenMode::Fsr3 &&
@@ -2044,7 +2068,7 @@ void FlipQueue::VrrWait(uint64_t serial, double until) {
 	m_vrr_waiting = false;
 }
 
-bool FlipQueue::Flip(bool vrr, double now) {
+bool FlipQueue::Flip(bool vrr, double now, double at) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
@@ -2119,7 +2143,10 @@ bool FlipQueue::Flip(bool vrr, double now) {
 		const int previous = r.cfg->flip_status.currentBuffer;
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
 		if (vrr) {
-			r.cfg->vrr_flip_time = now;
+			// The due check above uses `now`; the recorded time is the anchored one (KYTY_VRR_ANCHOR), never
+			// earlier than this flip was due, so the next FlipDue keeps the flip rate exactly.
+			r.cfg->vrr_flip_time =
+			    at < 0 ? now : Vrr::FlipShownAt(at, now, Vrr::FlipDue(r.cfg->vrr_flip_time, r.cfg->flip_rate, timing));
 		}
 		r.cfg->flip_status.count++;
 		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();

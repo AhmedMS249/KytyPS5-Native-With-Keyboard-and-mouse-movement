@@ -107,6 +107,140 @@ std::vector<double> Simulate(double frame, int rate, const Vrr::Timing& t, doubl
 	return shown;
 }
 
+// KYTY_VRR_ANCHOR (Vrr::AnchorVblank, Vrr::FlipShownAt). A deterministic wake-up lateness in [0, max_us) per vblank.
+struct Lateness {
+	uint32_t state;
+	double   max_us;
+	double   Next() {
+		state = state * 1664525u + 1013904223u;
+		return static_cast<double>(state >> 8u) / static_cast<double>(1u << 24u) * max_us * 1e-6;
+	}
+};
+
+// A title at flip rate `rate` whose frame takes `frame` seconds, on a VRR output whose vblank thread wakes `late`
+// after each vblank is due; its frames finish `frame` apart unless a flip holds them (extra: one wake-up `stall` seconds late at vblank `stall_at`; rate_after: the flip rate
+// from `switch_at` seconds on). Mirrors PresentThread: the vblank counts from AnchorVblank, the due check uses the
+// real time, the flip records FlipShownAt. Returns the real show times; `recorded` gets the recorded flip times,
+// `woke` every vblank's real time.
+struct AnchorRun {
+	std::vector<double> shown, recorded, woke;
+};
+AnchorRun SimulateAnchor(double frame, int rate, bool anchor, Lateness late, double seconds, double stall = 0,
+                         size_t stall_at = 0, int rate_after = -1, double switch_at = 1e9) {
+	const auto t = Vrr::MakeTiming(60, 60);
+	AnchorRun  run;
+	double     last_vblank = 0, last_flip = -1.0, done = frame;
+	while (last_vblank < seconds) {
+		const int    r    = last_vblank >= switch_at && rate_after >= 0 ? rate_after : rate;
+		const double due  = std::max(done, Vrr::FlipDue(last_flip, r, t));
+		const double next = Vrr::NextVblank(last_vblank, due, true, t);
+		double       now  = next + late.Next();
+		if (stall != 0 && run.woke.size() == stall_at) {
+			now += stall;
+		}
+		run.woke.push_back(now);
+		const double at = Vrr::AnchorVblank(next, now, anchor);
+		last_vblank     = at;
+		if (now + 1e-4 >= due) { // IsFlipDueLocked with the real time, its 0.1 ms slack
+			run.shown.push_back(now);
+			last_flip = Vrr::FlipShownAt(at, now, Vrr::FlipDue(last_flip, r, t));
+			run.recorded.push_back(last_flip);
+			// The title's own work: a frame every `frame` seconds, held back only by the flip it waits on.
+			done = std::max(done + frame, now);
+		}
+	}
+	return run;
+}
+
+double MeanInterval(const std::vector<double>& v, size_t from = 1) {
+	return (v.back() - v[from - 1]) / static_cast<double>(v.size() - from);
+}
+
+void TestVrrAnchor() {
+	Check(Vrr::ParseVrrAnchor("1") == 1 && Vrr::ParseVrrAnchor("0") == 0, "KYTY_VRR_ANCHOR 0 or 1");
+	for (const char* value: {static_cast<const char*>(nullptr), "", "2", "on", "true", "10", " 1", "1 "}) {
+		Check(Vrr::ParseVrrAnchor(value) == -1, "unset or malformed KYTY_VRR_ANCHOR keeps the old timing");
+	}
+	// Anchoring: only a wake-up less than 0.5 ms after the due time; off, never.
+	Check(Vrr::AnchorVblank(1.0, 1.0 + 53e-6, true) == 1.0, "a 53 us late wake-up counts from its due time");
+	Check(Vrr::AnchorVblank(1.0, 1.0 + 0.0006, true) == 1.0006, "a 0.6 ms late wake-up counts from when it came");
+	Check(Vrr::AnchorVblank(1.0, 0.9999, true) == 0.9999, "an early return (stop) counts from now");
+	Check(Vrr::AnchorVblank(1.0, 1.0 + 53e-6, false) == 1.0 + 53e-6, "unset: from the wake-up, as before");
+	// FlipShownAt: unanchored it is the wake-up; anchored, never before the flip was due, never after now.
+	Check(Vrr::FlipShownAt(2.0, 2.0, 1.5) == 2.0 && Vrr::FlipShownAt(2.0, 2.0, 2.00005) == 2.0, "unanchored: now");
+	Check(Vrr::FlipShownAt(1.9999, 2.0, 1.5) == 1.9999, "anchored: the vblank's due time");
+	Check(Vrr::FlipShownAt(1.9997, 2.0, 1.9998) == 1.9998, "anchored: not before the flip was due");
+
+	const double p60 = 1.0 / 60.0, p30 = 2.0 / 60.0;
+	// Idle 60 Hz vblanks (no flip pending) with timer slack: 59.8 Hz unanchored, 60 Hz anchored.
+	for (const bool anchor: {false, true}) {
+		const auto   t    = Vrr::MakeTiming(60, 60);
+		Lateness     late {12345u, 90.0};
+		double       last = 0, prev_now = 0, sum = 0, mean_late = 0;
+		const size_t n    = 36000; // ten minutes
+		for (size_t i = 0; i < n; i++) {
+			const double next = Vrr::NextVblank(last, INF, false, t);
+			const double l    = late.Next();
+			const double now  = next + l;
+			mean_late += l / n;
+			if (i != 0) {
+				sum += now - prev_now;
+				// Early real (KYTY_FG_VRR_EARLY_REAL) still sees an idle tick as a spare slot.
+				Check(Vrr::SpareRealSlot(false, false, now - last, t), "an idle anchored tick is still a spare slot");
+			}
+			prev_now = now;
+			last     = Vrr::AnchorVblank(next, now, anchor);
+		}
+		const double mean = sum / static_cast<double>(n - 1);
+		Check(anchor ? std::fabs(mean - p60) < 1e-8 : std::fabs(mean - (p60 + mean_late)) < 2e-7,
+		      anchor ? "anchored idle vblanks at exactly 60 Hz" : "unanchored idle vblanks drift by the mean lateness");
+	}
+	// A 30 fps title (flip rate 1, frame done early): 29.9 fps unanchored, 30.000 anchored, and no recorded flip
+	// interval shorter than two periods.
+	const auto off = SimulateAnchor(0.010, 1, false, Lateness {7u, 90.0}, 120.0);
+	const auto on  = SimulateAnchor(0.010, 1, true, Lateness {7u, 90.0}, 120.0);
+	Check(MeanInterval(off.shown) > p30 + 20e-6, "unanchored 30 fps runs long (~33.38 ms)");
+	Check(std::fabs(MeanInterval(on.shown) - p30) < 1e-7, "anchored 30 fps averages 33.333 ms");
+	for (size_t i = 1; i < on.recorded.size(); i++) {
+		Check(on.recorded[i] - on.recorded[i - 1] >= p30 - 1e-12, "anchoring never shortens a flip interval");
+		Check(on.shown[i] - on.recorded[i] >= 0 && on.shown[i] - on.recorded[i] < Vrr::VRR_ANCHOR_MAX_LATE,
+		      "recorded flip time within 0.5 ms before it was shown");
+	}
+	// Late frames (36 ms at flip rate 1): shown when done, 36 ms apart either way.
+	const auto late36 = SimulateAnchor(0.036, 1, true, Lateness {99u, 90.0}, 60.0);
+	Check(std::fabs(MeanInterval(late36.shown) - 0.036) < 1e-6, "late 36 ms frames stay 36 ms apart anchored");
+	// A 5 ms stall is not anchored and not caught up: no two wake-ups closer than the minimum gap less the anchor bound,
+	// and no more vblanks than without the stall.
+	const auto stalled = SimulateAnchor(0.010, 1, true, Lateness {5u, 90.0}, 20.0, 0.005, 300);
+	const auto smooth  = SimulateAnchor(0.010, 1, true, Lateness {5u, 90.0}, 20.0);
+	for (size_t i = 1; i < stalled.woke.size(); i++) {
+		Check(stalled.woke[i] - stalled.woke[i - 1] >= Vrr::MIN_VBLANK_GAP - Vrr::VRR_ANCHOR_MAX_LATE, "no catch-up burst");
+	}
+	Check(stalled.woke.size() <= smooth.woke.size(), "a stall adds no vblanks");
+	Check(stalled.shown[stalled.shown.size() / 2 + 1] - stalled.shown[stalled.shown.size() / 2] >= p30 - Vrr::VRR_ANCHOR_MAX_LATE,
+	      "after a stall the cadence resumes at 30");
+	// A title that changes its flip rate at run time (30 -> 60 at 10 s): every interval keeps the rate it was due at.
+	const auto change = SimulateAnchor(0.005, 1, true, Lateness {3u, 90.0}, 20.0, 0, 0, 0, 10.0);
+	size_t     first60 = 0;
+	for (size_t i = 1; i < change.recorded.size(); i++) {
+		const double gap = change.recorded[i] - change.recorded[i - 1];
+		Check(gap >= p60 - 1e-12, "no interval below the current flip rate's");
+		if (first60 == 0 && change.recorded[i - 1] >= 10.0 + p30) {
+			first60 = i;
+		}
+	}
+	Check(first60 != 0 && std::fabs(MeanInterval(change.shown, first60 + 1) - p60) < 1e-7, "60 fps after the change");
+	// The report window.
+	Vrr::AnchorStats stats;
+	for (uint32_t i = 0; i + 1 < Vrr::AnchorStats::kWindow; i++) {
+		Check(!stats.Note(i % 2 == 0 ? 50e-6 : 0.0007, i % 2 == 0), "report every 600 vblanks");
+	}
+	Check(stats.Note(50e-6, true) && stats.over == 299 && stats.anchored == 301 && Near(stats.late_max, 0.0007),
+	      "lateness counts");
+	stats.Reset();
+	Check(stats.n == 0 && stats.late_sum == 0, "reset");
+}
+
 #if defined(__linux__)
 void TestHelixDescriptors() {
 	// Send real SCM_RIGHTS replies. A malformed layout can still transfer
@@ -282,6 +416,7 @@ int main() {
 	TestNextVblank();
 	TestEarlyReal();
 	TestTitles();
+	TestVrrAnchor();
 #if defined(__linux__)
 	TestHelixDescriptors();
 #endif
