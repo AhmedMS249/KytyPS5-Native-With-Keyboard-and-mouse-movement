@@ -476,6 +476,11 @@ add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(video_out_vrr_tests PRIVATE ${inc_headers})
 
+add_executable(native_gpu_flip_trace_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuFlipTraceTests.cpp"
+)
+target_include_directories(native_gpu_flip_trace_tests PRIVATE ${inc_headers})
+
 add_executable(performance_overlay_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PerformanceOverlayTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/performanceOverlay.cpp"
@@ -795,6 +800,7 @@ if(BUILD_TESTING)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
+	add_test(NAME native_gpu_flip_trace COMMAND $<TARGET_FILE:native_gpu_flip_trace_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
@@ -926,6 +932,7 @@ if(BUILD_TESTING)
 		bit_array_tests
 		lru_cache_tests
 		video_out_vrr_tests
+		native_gpu_flip_trace_tests
 		common_tests
 		shader_vertex_metadata_tests
 		resource_materialization_tests

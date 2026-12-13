@@ -1,5 +1,6 @@
 #include "common/quietPlay.h"
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/native_gpu/flipTraceRings.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
@@ -2810,11 +2811,8 @@ public:
 	// whose GPU waits are timed was, to tell a GPU wait for compute work from one for our own latency.
 	void NoteLabelWriters(bool acb, const Pm4TranslateResult& result) {
 		const double now = NowSecShadow();
-		if (m_label_writer.size() > 262144) {
-			m_label_writer.clear();
-		}
 		for (const auto& [addr, value]: result.label_writes) {
-			m_label_writer[addr] = LabelWriter {now, acb};
+			m_label_writer.Note(addr, LabelWriter {now, acb});
 		}
 		if (!acb) {
 			for (; m_wait_stamped < m_translator.GpuWaitsNext(); m_wait_stamped++) {
@@ -2917,6 +2915,7 @@ public:
 		auto take = [&](uint64_t offset, uint64_t& from, uint64_t next, uint32_t* n, int label_waits,
 		                std::vector<std::pair<uint64_t, Iv>>* out) {
 			double ms = 0;
+			from      = FlipTraceRings::FirstReadable(from, next, kGpuTimesPairs); // overwritten before they were read
 			for (; from < next; from++) {
 				auto* p = reinterpret_cast<volatile uint64_t*>(m_submitter->ScratchCpu() + offset + 16ull * (from % kGpuTimesPairs));
 				// The gfx waits: (right after the wait, past Kyty's packets behind it), same index.
@@ -2925,8 +2924,8 @@ public:
 				                           : nullptr;
 				const uint64_t b = p[0], e = p[1];
 				const uint64_t qb = q != nullptr ? q[0] : 0, qe = q != nullptr ? q[1] : 0;
-				if ((e == 0 || (q != nullptr && qe == 0)) && next - from < 64) {
-					break; // still on the GPU
+				if (FlipTraceRings::StillInFlight(e == 0 || (q != nullptr && qe == 0), from, next, kGpuTimesPairs)) {
+					break; // still on the GPU (Etisare 9852f531: within half the ring, not only the last 64)
 				}
 				if (q != nullptr) {
 					if (b != 0 && qb >= b && qe >= qb) {
@@ -2944,10 +2943,10 @@ public:
 					}
 					if (label_waits == 2) {
 						const auto& info = m_acb_translator.GpuWait(from);
-						const auto  w    = m_label_writer.find(info.addr);
-						WaitAgg&    agg  = acb_by_writer[w == m_label_writer.end() ? "no writer seen"
-						                                    : w->second.acb       ? "an ACB"
-						                                                          : "a DCB"];
+						const auto* w    = m_label_writer.Find(info.addr);
+						WaitAgg&    agg  = acb_by_writer[w == nullptr ? "no writer seen"
+						                                    : w->acb       ? "an ACB"
+						                                                   : "a DCB"];
 						agg.ms += one;
 						agg.max_ms = std::max(agg.max_ms, one);
 						agg.n++;
@@ -2956,12 +2955,12 @@ public:
 					if (label_waits == 1) {
 						const auto&  info = m_translator.GpuWait(from);
 						const double t    = m_wait_dcb_time[from % kGpuTimesPairs];
-						const auto   w    = m_label_writer.find(info.addr);
+						const auto*  w    = m_label_writer.Find(info.addr);
 						double       lag  = 0;
 						std::string  key  = "no writer seen";
-						if (w != m_label_writer.end()) {
-							lag = (w->second.t - t) * 1e3;
-							if (!w->second.acb) {
+						if (w != nullptr) {
+							lag = (w->t - t) * 1e3;
+							if (!w->acb) {
 								key = "the DCB (or another DCB)";
 							} else if (lag <= 0) {
 								key = "an ACB translated before the DCB";
@@ -8050,7 +8049,8 @@ private:
 		bool   acb = false;
 	};
 	bool                                      m_trace_gpu = false;
-	std::unordered_map<uint64_t, LabelWriter> m_label_writer;
+	// Direct-mapped, 2^18 slots allocated on the first label (FlipTraceRings::LabelWriterTable, Etisare 87276072).
+	FlipTraceRings::LabelWriterTable<LabelWriter> m_label_writer;
 	std::vector<double>                       m_wait_dcb_time;
 	uint64_t                                  m_wait_stamped = 0;
 	// KYTY_NATIVE_GPU_SPAN_DUMP=1 (with FLIP_TRACE=gpu): per gfx span, CPU time of translation and of its CS ioctl.
