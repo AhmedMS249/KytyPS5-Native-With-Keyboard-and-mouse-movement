@@ -132,11 +132,43 @@ No FPS effect is claimed; these only change what the trace reports and its own o
 
 ## Build identity
 
-BUILD_PLACEHOLDER
+Built from commit `b9a10dee` (clean; the commit after it only edits this report), version string
+`v0.1.8-preview-b9a10dee`, in `~/kyty/build/etisare-mastag-present-20261213/final/` (`manifest.json` lists every
+recompiled object and why).
+
+Method (`relink.py` in that directory): the read-only object cache of the FG latency worktree
+(`fg-latency-20261213/.fg-local/emu`, built from `db4bfc97`) was checked first (its source worktree still at
+`db4bfc97` and clean, all 1,057 objects VALID per `ninja -t deps`). Every object whose recorded dependencies include a
+file that differs between `db4bfc97` and this tree, or the generated version header, was recompiled from this tree
+(52 objects, including the three trainer files that differ in the public base); the rest were
+reused. Each recompiled object wrote its own depfile, and the build fails if any of them took a project header from
+the cache's tree. Nothing in the cache was written. No AppImage was built or installed.
+
+| Output | SHA-256 |
+|---|---|
+| `kyty_emulator` | `2b9eb183ffbf76284979eb25123dc596a45668ce1de8fa64fdba6f10bbb67c5a` |
+| `video_out_vrr_tests` | `ebdba0d4a0621e5fd847710abea624b9f978d4e635661225244ba1e424412106` |
+| `native_gpu_pm4_translator_tests` | `260ededcd295cc91e6fd540ce4c7e825de116a00bd6e5f10ab78969007791bd1` |
+| `gta_render_scale_tests` | `e74babbe05b990b906b8f946aa851e16b59bdc7d1584c0b39137f6462875fb58` |
+| `performance_overlay_tests` | `bc94a4fa7afcc35692f6146096ec6b5b70ae69f542e61c77fe7dc089906f6b3e` |
+| `native_gpu_flip_trace_tests` | `acd4b6850ee7466c9e6b2a2584c76bf6811e9bd2e33a58f7e54d2d54d6306485` |
 
 ## Tests run
 
-TESTS_PLACEHOLDER
+All on the final build:
+
+| Suite | Result |
+|---|---|
+| `video_out_vrr_tests` (VRR, anchor, early real, direct-upload guards, PresentSource, Helix descriptors, FG history, display lead) | ok |
+| `native_gpu_flip_trace_tests` (new) | ok |
+| `native_gpu_pm4_translator_tests` (every case fast off and on) | all passed |
+| `gta_render_scale_tests` | PASS |
+| `performance_overlay_tests` | all passed |
+| `test_pacing_selector.py` (new), `test_winmap_selector.py`, `test_hlx_skip_guard.py` | OK |
+| `tools/critical-path` `test_analyze`, `test_latency` | 2 errors: the recorder cases need `P0_TEST_DIR` (a compiled harness), unchanged by this branch; the rest pass |
+| Trainer | no trainer, linker or ELF file touched by this branch (`git diff 59c6b10e..HEAD`); guards ABI `0x0170006` unchanged; the binary keeps the Kerosene probe / offline-trainer paths. The local-image trainer dry run was not repeated (it needs the game image) |
+
+Not run: the full ctest set (most targets would need their whole source sets rebuilt from the cache), any game.
 
 ## A/B configurations to run (not run here)
 
