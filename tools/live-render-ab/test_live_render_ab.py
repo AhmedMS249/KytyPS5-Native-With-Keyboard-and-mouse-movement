@@ -1,0 +1,130 @@
+"""Synthetic checks for the live render A/B tools (no game, no GPU): the log analyser reads the events the core
+writes and classifies the cases it should; the crop metrics move the way haze and blur move them."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import analyze_live_log as A  # noqa: E402
+import compare_crops as C  # noqa: E402
+
+
+def j(**e):
+    return '[native upscaler] ' + json.dumps(e)
+
+
+def probe(gen, w, h, armed, hlx, wait_size=0, wait_helper=0, trans=0, verdict='ok', mx=(0.48, 0.49)):
+    return j(event='gta_image_probe', why='window', generation=gen, render=[w, h], seconds=20.0, level=15,
+             routes={'armed': armed, 'hlx': hlx, 'lost': max(armed - hlx, 0), 'wait_size': wait_size, 'wait_helper': wait_helper,
+                     'live_transition': trans}, hlx_share=0.0, jitter={'n': 256, 'max_abs': list(mx), 'verdict': verdict},
+             exposure={'reads': 20, 'failed': 0, 'format': 77, 'size': [1, 1], 'tile': 0, 'meta': 0, 'last': [0.9, 1.0, 0.0, 1.0],
+                       'min': [0.8, 1, 0, 1], 'max': [1.1, 1, 0, 1]})
+
+
+def sw(phase, mono, h=720, render=(1920, 1080), level=15):
+    return j(event='live_switch', phase=phase, target=2, render_h=h, render=list(render), level=level, eop=0, mono=mono, device=2,
+             backend=1, good=100)
+
+
+class LogTest(unittest.TestCase):
+    def run_lines(self, lines):
+        with tempfile.NamedTemporaryFile('w', suffix='.log', delete=False) as f:
+            f.write('\n'.join(lines) + '\n')
+        try:
+            return A.summarise(A.events([f.name]))
+        finally:
+            os.unlink(f.name)
+
+    def test_inplace_success(self):
+        s = self.run_lines([
+            probe(1, 1920, 1080, 600, 600),
+            j(event='live_inplace', phase='decide', verdict='ok', **{'from': [1920, 1080]}, to=[1280, 720]),
+            sw('title_resize_inplace', 10.0), sw('title_resized', 13.0), sw('inplace_applied', 14.0, render=(1280, 720), level=20),
+            j(event='render_generation', generation=2, why='live_inplace', level=20, output_h=0),
+            j(event='live_inplace', phase='first_frame', ok=1, render=[1280, 720], output=[3840, 2160], reset=1, ms=812.0),
+            j(event='menu_resolution', render=[1280, 720], output=[3840, 2160]),
+            sw('inplace_active', 14.6, render=(1280, 720), level=20),
+            probe(2, 1280, 720, 600, 600),
+        ])
+        t = s['transactions'][0]
+        self.assertTrue(t['in_place'] and t['ok'] and not t['restart'])
+        self.assertAlmostEqual(t['seconds'], 4.6)
+        self.assertEqual(s['reasons'], [])
+        self.assertEqual([a['hlx_share'] for a in s['per_size']], [1.0, 1.0])
+
+    def test_upstream_style_fallback_is_named(self):
+        # A size change HLX never takes (the composite route waits): the step "works" but shows the title's TAA.
+        s = self.run_lines([
+            sw('title_resize', 10.0, h=720), sw('title_resized', 12.0, h=720), sw('render_confirmed', 13.0, h=720),
+            probe(1, 1280, 720, 0, 0, wait_size=600),
+        ])
+        names = [r[0] for r in s['reasons']]
+        self.assertIn('fallback_taa', names)
+        self.assertIn('no_hlx_at_new_size', names)
+
+    def test_lost_frames_and_jitter(self):
+        s = self.run_lines([
+            sw('title_resize_inplace', 1.0, h=1296, render=(2560, 1440)), sw('inplace_applied', 2.0, h=1296),
+            j(event='menu_resolution', render=[2304, 1296], output=[3840, 2160]), sw('inplace_active', 3.0, h=1296),
+            probe(3, 2304, 1296, 600, 590, verdict='too_large', mx=(0.64, 0.66)),
+        ])
+        names = [r[0] for r in s['reasons']]
+        self.assertIn('unresolved_frames', names)
+        self.assertIn('jitter_scale', names)
+
+    def test_stderr_transition_lines(self):
+        s = self.run_lines(['[live transition] drain_old target=2 height=720 render=1920x1080 mono=5.000 fg=0',
+                            '[live transition] network_active target=2 height=720 render=1280x720 mono=19.500 fg=0'])
+        self.assertEqual(s['transactions'][0]['seconds'], 14.5)
+        self.assertIn('no gta_image_probe', s['notes'][0])
+
+
+class CropTest(unittest.TestCase):
+    def scene(self, seed=1):
+        rng = np.random.default_rng(seed)
+        y, x = np.mgrid[0:256, 0:256]
+        img = 0.5 + 0.35 * np.sin(x / 5.0) * np.cos(y / 7.0)
+        img = np.stack([img, img * 0.8, img * 0.6], axis=2) + rng.normal(0, 0.02, (256, 256, 3))
+        return np.clip(img, 0, 1).astype(np.float32)
+
+    def test_haze_and_blur_move_the_proxies(self):
+        a = self.scene()
+        hazy = 0.7 * a + 0.3 * 0.75  # veiling light
+        blur = (a + np.roll(a, 1, 0) + np.roll(a, -1, 0) + np.roll(a, 1, 1) + np.roll(a, -1, 1)) / 5
+        ma, mh, mb = C.metrics(a), C.metrics(hazy.astype(np.float32)), C.metrics(blur.astype(np.float32))
+        self.assertGreater(mh['dark_channel'], ma['dark_channel'])
+        self.assertGreater(mh['p01'], ma['p01'])
+        self.assertLess(mh['rms_contrast'], ma['rms_contrast'])
+        self.assertLess(mb['gradient'], ma['gradient'])
+        self.assertLess(mb['laplacian_var'], ma['laplacian_var'])
+        self.assertEqual(C.pair(a, a)['psnr'], 99.0)
+
+    def test_cli_on_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.scene()
+            Image.fromarray((a * 255).astype(np.uint8)).save(f'{d}/a.png')
+            Image.fromarray(((0.7 * a + 0.225) * 255).astype(np.uint8)).save(f'{d}/b.png')
+            out = subprocess.run([sys.executable, '-I', str(HERE / 'compare_crops.py'), '--a', f'{d}/a.png', '--b', f'{d}/b.png',
+                                  '--crop', '0,0,128,128', '--json', f'{d}/r.json'], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            r = json.loads(Path(f'{d}/r.json').read_text())
+            self.assertGreater(r[0]['b']['dark_channel'], r[0]['a']['dark_channel'])
+
+    def test_temporal(self):
+        a = self.scene()
+        steady = C.temporal([a, a, a])
+        shimmer = C.temporal([a, np.clip(a + 0.05, 0, 1), a])
+        self.assertLess(steady['temporal_std'], 1e-6)
+        self.assertGreater(shimmer['frame_change'], steady['frame_change'])
+
+
+if __name__ == '__main__':
+    unittest.main()
