@@ -3,6 +3,7 @@
 #include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/frameGenHistory.h"
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
+#include "graphics/host_gpu/renderer/cache/presentSource.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
 #if defined(__linux__)
@@ -337,6 +338,35 @@ void TestNativeVideoOutUpload() {
 	info.pixel_format = F::eA2R10G10B10UnormPack32;
 	Check(CanUploadNativeVideoOut(info, info.pixel_format), "direct snapshot accepts identical packed formats");
 	Check(!CanUploadNativeVideoOut(info, F::eA2B10G10R10UnormPack32), "packed channel conversion still needs a blit");
+
+	// KYTY_PRESENT_DIRECT_DETILE / KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD (PresentSource).
+	namespace Ps = Libs::Graphics::PresentSource;
+	using P      = Ps::Path;
+	Check(Ps::ParseSwitch("1") && !Ps::ParseSwitch("0") && !Ps::ParseSwitch(nullptr) && !Ps::ParseSwitch("") &&
+	          !Ps::ParseSwitch("10") && !Ps::ParseSwitch("on"),
+	      "direct detile is on only for exactly 1");
+	Check(Ps::Choose(false, false, true, false, true, true) == P::TextureCache, "both switches off: unchanged path");
+	Check(Ps::Choose(true, false, true, false, true, true) == P::Mirror, "direct frame upload alone: mirror");
+	Check(Ps::Choose(false, true, true, false, true, true) == P::InPlace, "direct detile: in place");
+	Check(Ps::Choose(true, true, true, false, true, true) == P::InPlace, "direct detile wins over the mirror");
+	Check(Ps::Choose(true, true, false, false, true, true) == P::TextureCache, "non-EOP flips keep the texture-cache path");
+	Check(Ps::Choose(true, true, true, true, true, true) == P::TextureCache, "the headset keeps the texture-cache path");
+	Check(Ps::Choose(true, true, true, false, false, true) == P::TextureCache,
+	      "buffers CanUploadNativeVideoOut refuses keep the texture-cache path");
+	Check(Ps::Choose(true, true, true, false, true, false) == P::TextureCache,
+	      "only into the renderer's current command buffer");
+	// Frame generation's A2R10G10B10 -> A2B10G10R10 swap is refused upstream of the choice.
+	Check(Ps::Choose(false, true, true, false, CanUploadNativeVideoOut(info, F::eA2B10G10R10UnormPack32), true) ==
+	          P::TextureCache,
+	      "FG channel swap keeps the blit");
+	const uint64_t size = 3840ull * 2160 * 4;
+	Check(Ps::InPlace(1, 64ull << 20, 0, size, size), "one piece holding the buffer: in place");
+	Check(Ps::InPlace(1, 64ull << 20, (64ull << 20) - size, size, size), "at the end of its buffer");
+	Check(!Ps::InPlace(2, 64ull << 20, 0, size, size), "several pieces: mirror");
+	Check(!Ps::InPlace(1, 64ull << 20, 0, size - 4096, size), "a piece shorter than the buffer: mirror");
+	Check(!Ps::InPlace(1, 64ull << 20, (64ull << 20) - size + 4096, size, size), "past its buffer's end: mirror");
+	Check(!Ps::InPlace(1, 16ull << 20, 32ull << 20, size, size), "offset past its buffer: mirror");
+	Check(!Ps::InPlace(0, 0, 0, 0, size) && !Ps::InPlace(1, 64ull << 20, 0, 0, 0), "nothing to read: mirror");
 }
 
 void TestTitles() {

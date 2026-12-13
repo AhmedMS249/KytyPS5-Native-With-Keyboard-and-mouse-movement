@@ -10,6 +10,8 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/presentSource.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -1196,10 +1198,33 @@ Presenter::Frame* Presenter::PrepareFrameImpl(CommandBuffer& buffer, const Image
 		const char* value = std::getenv("KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD");
 		return value && value[0] == '1';
 	}();
-	if (direct_upload && native_eop && CanUploadNativeVideoOut(info, frame_format)) {
-		auto& scheduler = m_impl->renderer.GetCommandScheduler();
-		if (scheduler.Active() && &scheduler.Current() == &buffer) {
-			const auto linear = m_impl->renderer.GetTextureCache().DetileNativeVideoOut(info);
+	// PresentSource: KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD detiles the mirror into the frame, KYTY_PRESENT_DIRECT_DETILE
+	// also reads a one-piece display buffer in place (falling back to the mirror, then to the texture-cache path).
+	auto&      scheduler = m_impl->renderer.GetCommandScheduler();
+	const auto path      = PresentSource::Choose(direct_upload, PresentDirectDetile(), native_eop, headset,
+	                                             CanUploadNativeVideoOut(info, frame_format),
+	                                             scheduler.Active() && &scheduler.Current() == &buffer);
+	if (path != PresentSource::Path::TextureCache) {
+		{
+			bool       in_place = false;
+			const auto linear =
+			    m_impl->renderer.GetTextureCache().DetileNativeVideoOut(info, path == PresentSource::Path::InPlace, &in_place);
+			if (path == PresentSource::Path::InPlace) {
+				// Under the renderer lock. Once each way, then a count every 3600 direct flips.
+				static uint64_t direct_flips = 0, mirrored = 0;
+				direct_flips++;
+				mirrored += in_place ? 0 : 1;
+				if (direct_flips == 1 || (!in_place && mirrored == 1) || direct_flips % 3600 == 0) {
+					std::fprintf(stderr,
+					             "presenter: KYTY_PRESENT_DIRECT_DETILE: %ux%u format %u %s; %llu of %llu direct flips "
+					             "took the mirror\n",
+					             info.extent.width, info.extent.height, static_cast<unsigned>(frame_format),
+					             !linear.buffer ? "has no native source (texture-cache path)"
+					             : in_place     ? "read in place"
+					                            : "is in several pieces (mirror copy)",
+					             static_cast<unsigned long long>(mirrored), static_cast<unsigned long long>(direct_flips));
+				}
+			}
 			if (linear.buffer) {
 				frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
 				const auto command = buffer.Handle();

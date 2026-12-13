@@ -1349,8 +1349,16 @@ void TextureCache::UpdateImage(ImageId id) {
 	RefreshImage(id);
 }
 
-TileManager::Result TextureCache::DetileNativeVideoOut(const ImageInfo& info) {
-	auto* source = m_buffer_cache.ObtainNativeImageSource(info.data.address, info.data.size);
+TileManager::Result TextureCache::DetileNativeVideoOut(const ImageInfo& info, bool in_place, bool* used_in_place) {
+	if (in_place) {
+		const auto [buffer, offset] = m_buffer_cache.ObtainNativeImageSourceInPlace(info.data.address, info.data.size);
+		if (buffer) {
+			*used_in_place = true;
+			return m_tiler.Detile(buffer, offset, info);
+		}
+	}
+	*used_in_place = false;
+	auto* source   = m_buffer_cache.ObtainNativeImageSource(info.data.address, info.data.size);
 	if (source == nullptr) return {};
 	return m_tiler.Detile(source->Handle(), 0, info);
 }
