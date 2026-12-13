@@ -10,7 +10,8 @@ import unittest
 INPLACE = "KYTY_GTA_LIVE_INPLACE"
 PROBE = "KYTY_GTA_IMAGE_PROBE"
 TRANSFER = "KYTY_HLX_COLOR_TRANSFER"
-NAMES = {INPLACE, PROBE, TRANSFER}
+PSSR = "KYTY_NATIVE_PSSR"
+NAMES = {INPLACE, PROBE, TRANSFER, PSSR}
 
 
 class HelixImageSelectorTest(unittest.TestCase):
@@ -51,8 +52,16 @@ class HelixImageSelectorTest(unittest.TestCase):
             with self.subTest(transfer=bad):
                 self.assertEqual(self.select({TRANSFER: bad}), {})
 
+    def test_native_pssr(self):
+        for value in ["probe", "linear"]:
+            with self.subTest(value=value):
+                self.assertEqual(self.select({PSSR: value}), {PSSR: value})
+        for bad in ["hlx", "1", "on", "Probe", "linear ", "", "$(id)", "probe\nKYTY_VRR=1"]:
+            with self.subTest(bad=bad):
+                self.assertEqual(self.select({PSSR: bad}), {})
+
     def test_safe_launch_and_other_backends_drop_them(self):
-        on = {INPLACE: "1", PROBE: "1", TRANSFER: "srgb"}
+        on = {INPLACE: "1", PROBE: "1", TRANSFER: "srgb", PSSR: "linear"}
         for route in [dict(KYTYPS5_SAFE_LAUNCH="1"), dict(KYTYPS5_RUNTIME_BACKEND="mastag")]:
             with self.subTest(route=route):
                 self.assertEqual(self.select(on, **route), {})

@@ -6,12 +6,17 @@ Reads the game log (stderr: "[native upscaler] {json}", "[live transition] ...")
 times, whether the step kept the helper (KYTY_GTA_LIVE_INPLACE) or restarted it, whether HLX completed a 4K composite
 at the new size, and the reply time of the first frame there. With KYTY_GTA_IMAGE_PROBE=1 it adds, per render
 generation and size: the share of TAA invocations that ended as HLX frames, frames lost to an unresolved composite,
-title-TAA waits by reason, the forwarded jitter range verdict, and the title's 1x1 exposure image values.
+title-TAA waits by reason, the forwarded jitter range verdict, the jitter sequence's period / distinct offsets / mean
+(32 expected with KYTY_GTA_JITTER32=1), the title's 1x1 exposure image values, and the TAA bindings' identities (is the
+history read the previous write; is the [2,336] mask stable, the previous write or another binding). With
+KYTY_NATIVE_PSSR it adds the PSSR packets the native translator saw (pssr_packet): sizes, inputs, the linear and
+temporal verdicts and what was done.
 
 It classifies what the log can prove about a soft or hazy picture after a step (see REASONS). Nothing here measures
 the picture itself: use compare_crops.py on matching screenshots for that.
 
-usage: analyze_live_log.py LOG [LOG...] [--json OUT.json] [--hdr]   (--hdr: the run used HDR output)
+usage: analyze_live_log.py LOG [LOG...] [--json OUT.json] [--hdr] [--jitter-period N]
+       (--hdr: the run used HDR output; --jitter-period: the expected sequence period, default 32, 0 to skip)
 """
 import json
 import re
@@ -29,7 +34,23 @@ REASONS = {
     'no_hlx_at_new_size': 'no completed HLX composite at the new size was logged',
     'inplace_fallback': 'in-place step fell back to a helper restart',
     'hdr_flags_on_sdr': 'HLX created with HDR (0x1) or auto exposure (0x20) on an SDR run: the display-referred scene treated as linear HDR',
+    'jitter_phases': 'the jitter sequence HLX got has another period than expected, or is not centred on the pixel',
+    'history_not_pingpong': 'the TAA history read was not the previous invocation\'s history write in most invocations (binding identities suspect)',
+    'pssr_output_unwritten': 'PSSR packets on the native path with KYTY_NATIVE_PSSR off: their output image was not written',
+    'pssr_linear_refused': 'KYTY_NATIVE_PSSR=linear left packets unprocessed (see the linear refusals)',
+    'pssr_jitter': 'the PSSR packets\' jitter is out of the +-0.5 px range, not periodic with the expected period, or off centre',
 }
+
+# pssrBridge.h bit names (Linear / Temporal).
+PSSR_LINEAR = ['short_packet', 'compute_ring', 'in_cond_exec', 'no_barrier', 'output_not_2d', 'output_format', 'output_tiling',
+               'output_compressed', 'output_swizzle', 'color_not_2d', 'color_format', 'render_rect', 'aliasing',
+               'render_too_large', 'output_too_large']
+PSSR_TEMPORAL = ['spatial_only', 'no_depth', 'no_motion', 'depth_unusable', 'motion_unusable', 'motion_format', 'depth_format',
+                 'no_extension', 'optional_unused', 'output_not_4k']
+
+
+def bit_names(value, names):
+    return [n for i, n in enumerate(names) if (value or 0) >> i & 1]
 
 
 def events(paths):
@@ -103,13 +124,56 @@ def probe_windows(evs):
     return [e for e in evs if e['event'] == 'gta_image_probe']
 
 
-def summarise(evs, hdr_run=False):
+def taa_bindings(evs):
+    per = {}
+    for e in evs:
+        if e['event'] != 'gta_taa_bindings':
+            continue
+        key = (e.get('generation'), tuple(e.get('render') or []))
+        a = per.setdefault(key, {'generation': key[0], 'render': list(key[1]), 'invocations': 0, 'history_read_is_previous_write': 0,
+                                 'history_read_is_this_write': 0, 'mask_same_as_previous': 0, 'mask_is_previous_write': 0,
+                                 'mask_aliases_other': 0, 'bindings': {}})
+        for k in ('invocations', 'history_read_is_previous_write', 'history_read_is_this_write', 'mask_same_as_previous',
+                  'mask_is_previous_write', 'mask_aliases_other'):
+            a[k] += e.get(k) or 0
+        for name, b in (e.get('bindings') or {}).items():
+            if b.get('reads'):
+                a['bindings'][name] = b
+    return sorted(per.values(), key=lambda a: (a['generation'] or 0, a['render']))
+
+
+def pssr_summary(evs):
+    pk = [e for e in evs if e['event'] == 'pssr_packet']
+    if not pk:
+        return None
+    s = {'lines': len(pk), 'modes': sorted({e.get('mode') for e in pk}), 'versions': sorted({e.get('version') for e in pk if e.get('version')}),
+         'sources': sorted({e.get('source') for e in pk if e.get('source') is not None}),
+         'renders': sorted({tuple(e['render']) for e in pk if e.get('render')}),
+         'actions': {}, 'linear_refusals': set(), 'temporal_refusals': set(), 'present': 0, 'issues': 0, 'last': None}
+    for e in pk:
+        s['actions'][e.get('action')] = s['actions'].get(e.get('action'), 0) + 1
+        s['linear_refusals'] |= set(bit_names(e.get('linear_refusals'), PSSR_LINEAR))
+        s['temporal_refusals'] |= set(bit_names(e.get('temporal_refusals'), PSSR_TEMPORAL))
+        s['present'] |= e.get('present') or 0
+        s['issues'] |= e.get('issues') or 0
+        if e.get('mode') != 'off':
+            s['last'] = {k: e.get(k) for k in ('seq', 'render', 'flags', 'title_flags', 'jitter', 'motion_scale', 'pre_exposure',
+                                                'depth_range', 'color', 'depth', 'motion', 'exposure', 'output', 'counts',
+                                                'jitter_seq')}
+    s['linear_refusals'] = sorted(s['linear_refusals'])
+    s['temporal_refusals'] = sorted(s['temporal_refusals'])
+    s['renders'] = [list(r) for r in s['renders']]
+    return s
+
+
+def summarise(evs, hdr_run=False, jitter_period=32):
     s = {'transactions': transactions(evs), 'reasons': [], 'notes': []}
     s['generations'] = [{k: e.get(k) for k in ('generation', 'why', 'level', 'output_h')} for e in evs if e['event'] == 'render_generation']
     s['inplace'] = [{k: v for k, v in e.items() if k != '_src'} for e in evs if e['event'] == 'live_inplace']
     s['completed_sizes'] = [{'render': e.get('render'), 'output': e.get('output')} for e in evs if e['event'] == 'menu_resolution']
     s['hlx_failed'] = [{k: v for k, v in e.items() if k != '_src'} for e in evs if e['event'] == 'hlx_failed']
-    s['jitter'] = [{k: e.get(k) for k in ('generation', 'render', 'max_abs', 'verdict')} for e in evs if e['event'] == 'gta_jitter_range']
+    s['jitter'] = [{k: e.get(k) for k in ('generation', 'render', 'max_abs', 'verdict', 'period', 'distinct', 'mean', 'gaps', 'phases')}
+                   for e in evs if e['event'] == 'gta_jitter_range']
     s['settings'] = [{k: e.get(k) for k in ('upscaler', 'preset', 'level', 'output_h', 'in_place')} for e in evs if e['event'] == 'settings']
     s['layout_flags'] = [e.get('flags') for e in evs if e['event'] == 'hlx_connected']
     # Probe windows per (generation, render).
@@ -132,6 +196,8 @@ def summarise(evs, hdr_run=False):
         a['invocations'] = inv
         a['hlx_share'] = round(a['hlx'] / inv, 4) if inv else 0.0
     s['per_size'] = sorted(per.values(), key=lambda a: (a['generation'] or 0, a['render']))
+    s['taa_bindings'] = taa_bindings(evs)
+    s['pssr'] = pssr_summary(evs)
 
     # What the log proves about each completed render step.
     for t in s['transactions']:
@@ -152,6 +218,25 @@ def summarise(evs, hdr_run=False):
                 s['reasons'].append(('unresolved_frames', h, a['lost']))
             if a['jitter'] and a['jitter'].get('verdict') not in ('ok', None):
                 s['reasons'].append(('jitter_scale', h, a['jitter']))
+    # The jitter sequence (every size, not only after a step): its period and centring.
+    for a in s['per_size']:
+        j = a['jitter'] or {}
+        if j.get('phases') in (None, 'none') or not jitter_period:
+            continue
+        if j.get('phases') != 'ok' or j.get('period') != jitter_period:
+            s['reasons'].append(('jitter_phases', a['render'], j.get('period'), j.get('distinct'), j.get('mean'), j.get('phases')))
+    for b in s['taa_bindings']:
+        if b['invocations'] >= 60 and b['history_read_is_previous_write'] < 0.9 * (b['invocations'] - 1):
+            s['reasons'].append(('history_not_pingpong', b['render'], b['history_read_is_previous_write'], b['invocations']))
+    if s['pssr']:
+        if 'off' in s['pssr']['modes']:
+            s['reasons'].append(('pssr_output_unwritten',))
+        if 'linear' in s['pssr']['modes'] and s['pssr']['linear_refusals']:
+            s['reasons'].append(('pssr_linear_refused', s['pssr']['linear_refusals']))
+        js = (s['pssr']['last'] or {}).get('jitter_seq') or {}
+        if js.get('n', 0) >= 256 and (js.get('range') != 'ok' or js.get('phases') != 'ok' or
+                                       (jitter_period and js.get('period') != jitter_period)):
+            s['reasons'].append(('pssr_jitter', js))
     if any(e.get('phase') == 'fallback' for e in s['inplace']):
         s['reasons'].append(('inplace_fallback',))
     # GTA VI's SDR composite route strips HDR and auto exposure (0x58; 0x158 with KYTY_HLX_COLOR_TRANSFER=srgb). The HDR
@@ -187,6 +272,31 @@ def markdown(s):
         out.append(f"| {a['generation']} | {'x'.join(map(str, a['render']))} | {a['seconds']:.1f} | {a['invocations']} | {a['hlx_share']:.3f} | "
                    f"{a['lost']} | {a['wait_size']} | {a['wait_helper']} | {a['live_transition']} | {j.get('max_abs')} | {j.get('verdict')} | "
                    f"{ex.get('last')} |")
+    out += ['', '## Jitter sequence per size (32 expected with KYTY_GTA_JITTER32=1)']
+    out.append('| gen | render | period | distinct | mean | gaps | verdict |')
+    out.append('|---|---|---|---|---|---|---|')
+    for a in s['per_size']:
+        j = a['jitter'] or {}
+        out.append(f"| {a['generation']} | {'x'.join(map(str, a['render']))} | {j.get('period')} | {j.get('distinct')} | {j.get('mean')} | "
+                   f"{j.get('gaps')} | {j.get('phases')} |")
+    out += ['', '## TAA binding identities (KYTY_GTA_IMAGE_PROBE)']
+    out.append('| gen | render | inv. | hist read = prev write | hist read = this write | mask stable | mask = prev write | mask aliases |')
+    out.append('|---|---|---|---|---|---|---|---|')
+    for b in s['taa_bindings']:
+        out.append(f"| {b['generation']} | {'x'.join(map(str, b['render']))} | {b['invocations']} | {b['history_read_is_previous_write']} | "
+                   f"{b['history_read_is_this_write']} | {b['mask_same_as_previous']} | {b['mask_is_previous_write']} | {b['mask_aliases_other']} |")
+    if s['taa_bindings']:
+        out.append('')
+        out.append('```')
+        out += [f"{n}: {json.dumps(v)}" for n, v in s['taa_bindings'][-1]['bindings'].items()]
+        out.append('```')
+    out += ['', '## PSSR packets (KYTY_NATIVE_PSSR)']
+    if not s['pssr']:
+        out.append('- none logged')
+    else:
+        out.append('```')
+        out.append(json.dumps(s['pssr'], indent=1, default=list))
+        out.append('```')
     out += ['', '## In-place events', '```']
     out += [json.dumps(e) for e in s['inplace']] or ['(none)']
     out += ['```', '', '## Completed HLX composite sizes (menu_resolution)', '```']
@@ -209,10 +319,15 @@ def main(argv):
         argv = argv[:i] + argv[i + 2:]
     hdr = '--hdr' in argv
     argv = [a for a in argv if a != '--hdr']
+    period = 32
+    if '--jitter-period' in argv:
+        i = argv.index('--jitter-period')
+        period = int(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
     if not argv:
         print(__doc__)
         return 2
-    s = summarise(events(argv), hdr)
+    s = summarise(events(argv), hdr, period)
     sys.stdout.write(markdown(s))
     if js:
         with open(js, 'w') as f:

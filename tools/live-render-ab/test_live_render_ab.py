@@ -34,6 +34,27 @@ def sw(phase, mono, h=720, render=(1920, 1080), level=15):
              backend=1, good=100)
 
 
+def probe32(gen, w, h, period=32, distinct=32, mean=(0.0, 0.01), phases='ok'):
+    e = json.loads(probe(gen, w, h, 600, 600)[len('[native upscaler] '):])
+    e['jitter'].update(period=period, distinct=distinct, mean=list(mean), observed=600, gaps=0, phases=phases)
+    return j(**e)
+
+
+def bindings(gen, w, h, inv=600, pingpong=599, mask_same=599, mask_prev=0):
+    return j(event='gta_taa_bindings', generation=gen, render=[w, h], invocations=inv, history_read_is_previous_write=pingpong,
+             history_read_is_this_write=0, mask_same_as_previous=mask_same, mask_is_previous_write=mask_prev, mask_aliases_other=0,
+             bindings={'history_read': {'reads': inv, 'fmt': 71, 'size': [w, h], 'tile': 27, 'meta': 0, 'distinct_images': 2},
+                       'mask': {'reads': inv, 'fmt': 1, 'size': [w, h], 'tile': 27, 'meta': 0, 'distinct_images': 1}})
+
+
+def pssr(mode, action='none', linear=0, temporal=0, seq=1):
+    return j(event='pssr_packet', mode=mode, seq=seq, version=2, source=3, ring='gfx', render=[1920, 1080], rect=[0, 0], flags=1,
+             title_flags=1, present=512, issues=0, jitter=[0.1, -0.2], motion_scale=[1, 1], pre_exposure=1, depth_range=[0, 1],
+             motion_offset=[0, 0], motion_gamma=0, sharpness=0, particle_bits=0, encoding=0, color_space=0, context=[3840, 2160],
+             output={'fmt': 36}, color={'fmt': 71}, depth={'fmt': 22}, motion={'fmt': 29}, exposure='null', previous_depth='null',
+             particle_mask='null', linear_refusals=linear, temporal_refusals=temporal, action=action, counts={'linear': 0, 'refused': 0})
+
+
 class LogTest(unittest.TestCase):
     def run_lines(self, lines):
         with tempfile.NamedTemporaryFile('w', suffix='.log', delete=False) as f:
@@ -42,6 +63,44 @@ class LogTest(unittest.TestCase):
             return A.summarise(A.events([f.name]))
         finally:
             os.unlink(f.name)
+
+    def test_jitter_phases(self):
+        s = self.run_lines([probe32(1, 1920, 1080), bindings(1, 1920, 1080)])
+        self.assertEqual(s['reasons'], [])
+        self.assertEqual(s['per_size'][0]['jitter']['period'], 32)
+        s = self.run_lines([probe32(1, 1920, 1080, period=8, distinct=8)])
+        self.assertEqual(s['reasons'][0][0], 'jitter_phases')
+        s = self.run_lines([probe32(1, 1920, 1080, mean=(0.5, 0.5), phases='off_centre')])
+        self.assertEqual(s['reasons'][0][0], 'jitter_phases')
+        # --jitter-period 0 skips the check (a run without KYTY_GTA_JITTER32)
+        with tempfile.NamedTemporaryFile('w', suffix='.log', delete=False) as f:
+            f.write(probe32(1, 1920, 1080, period=8, distinct=8) + '\n')
+        try:
+            self.assertEqual(A.summarise(A.events([f.name]), False, 0)['reasons'], [])
+        finally:
+            os.unlink(f.name)
+
+    def test_taa_bindings(self):
+        s = self.run_lines([probe32(1, 1920, 1080), bindings(1, 1920, 1080, pingpong=10)])
+        self.assertEqual([r[0] for r in s['reasons']], ['history_not_pingpong'])
+        b = s['taa_bindings'][0]
+        self.assertEqual(b['bindings']['mask']['distinct_images'], 1)
+        self.assertIn('TAA binding identities', A.markdown(s))
+
+    def test_pssr_packets(self):
+        s = self.run_lines([j(event='pssr_packet', mode='off', seq=1, action='none', note='output not written natively')])
+        self.assertEqual([r[0] for r in s['reasons']], ['pssr_output_unwritten'])
+        s = self.run_lines([pssr('linear', 'linear'), pssr('linear', 'none', linear=(1 << 7) | (1 << 13), temporal=1 << 8, seq=2)])
+        self.assertEqual(s['reasons'], [('pssr_linear_refused', ['output_compressed', 'render_too_large'])])
+        self.assertEqual(s['pssr']['actions'], {'linear': 1, 'none': 1})
+        self.assertEqual(s['pssr']['temporal_refusals'], ['optional_unused'])
+        self.assertIn('PSSR packets', A.markdown(s))
+        seq = {'n': 300, 'max_abs': [0.49, 0.48], 'range': 'ok', 'period': 32, 'distinct': 32, 'mean': [0.0, 0.0], 'phases': 'ok'}
+        ok = json.loads(pssr('probe')[len('[native upscaler] '):])
+        ok['jitter_seq'] = seq
+        self.assertEqual(self.run_lines([j(**ok)])['reasons'], [])
+        ok['jitter_seq'] = dict(seq, period=8, distinct=8)
+        self.assertEqual([r[0] for r in self.run_lines([j(**ok)])['reasons']], ['pssr_jitter'])
 
     def test_inplace_success(self):
         s = self.run_lines([
