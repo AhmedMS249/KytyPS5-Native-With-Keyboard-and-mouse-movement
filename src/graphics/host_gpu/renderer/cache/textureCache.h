@@ -56,6 +56,8 @@ public:
 
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
 	void                        UpdateImage(ImageId id);
+	// The native EOP flip already owns this read. Consume the detiled bytes before reusing scratch.
+	[[nodiscard]] TileManager::Result DetileNativeVideoOut(const ImageInfo& info);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);

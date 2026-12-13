@@ -10,6 +10,10 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <charconv>
+#include <set>
+#include <optional>
 #include <thread>
 
 namespace Common::Live {
@@ -54,6 +58,17 @@ void WriteLocked(const char* line) {
 	std::fflush(g_log);
 }
 
+// Keep the fork's strict parsing and Safe Launch behavior; extend only known live switches.
+std::optional<int> ParseValue(std::string_view name, std::string_view value) {
+    int v=0;
+    auto [end,err]=std::from_chars(value.data(),value.data()+value.size(),v);
+    if (err!=std::errc{} || end!=value.data()+value.size()) return {};
+    if (name=="KYTY_APR_DIRECT" || name=="KYTY_AMM_FAST_RESERVE") return v>=0 && v<=2 ? std::optional<int>(v) : std::nullopt;
+    if (name=="KYTY_AUDIO_PROPAGATION_REFLECT") return v>=0 && v<=100 ? std::optional<int>(v) : std::nullopt;
+    if (name=="KYTY_AMM_DEMOTE" || name=="KYTY_AMM_RESIDENT_PACK" || name=="KYTY_AMPR_CROSS_WAKE" || name=="KYTY_EVENT_FLAG_WAKE_UNLOCKED" || name=="KYTY_AUDIO_PROPAGATION" || name=="KYTY_AUDIO_PROPAGATION_LOG") return v==0 || v==1 ? std::optional<int>(v) : std::nullopt;
+    return {};
+}
+
 std::map<std::string, int> Parse(const std::string& path) {
 	std::map<std::string, int> values;
 	std::ifstream               in(path);
@@ -71,9 +86,7 @@ std::map<std::string, int> Parse(const std::string& path) {
 			return s;
 		};
 		const std::string name = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
-		if ((name == "KYTY_AMM_DEMOTE" || name == "KYTY_AMM_RESIDENT_PACK") && (value == "0" || value == "1")) {
-			values[name] = value == "1" ? 1 : 0;
-		}
+		if (const auto v=ParseValue(name,value)) values[name]=*v;
 	}
 	return values;
 }
@@ -139,7 +152,8 @@ int Lookup(const char* name, int fallback) {
 		}
 	}
 	if (const char* v = std::getenv(name); v != nullptr && *v != '\0') {
-		return v[0] == '0' ? 0 : 1;
+		if (const auto n=ParseValue(name,v)) return *n;
+		return fallback;
 	}
 	return fallback;
 }
@@ -148,6 +162,13 @@ void Stat(const char* line) {
 	StartOnce();
 	std::lock_guard lock(g_mutex);
 	WriteLocked(line);
+}
+
+void StatOnce(const char* key, const char* line) {
+    StartOnce();
+    static std::set<std::string> seen;
+    std::lock_guard lock(g_mutex);
+    if (seen.size()<1024 && seen.insert(key).second) WriteLocked(line);
 }
 
 } // namespace Common::Live

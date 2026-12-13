@@ -246,6 +246,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	DEV_FN(vkResetFences)
 	DEV_FN(vkWaitForFences)
 	DEV_FN(vkCreateQueryPool)
+	DEV_FN(vkDestroyQueryPool)
 	DEV_FN(vkCmdResetQueryPool)
 	DEV_FN(vkCmdWriteTimestamp)
 	DEV_FN(vkGetQueryPoolResults)
@@ -277,11 +278,19 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	VkFence           fence = VK_NULL_HANDLE;
 	CheckVk(vkCreateFence(device, &fci, nullptr, &fence), "fence");
 
-	VkQueryPoolCreateInfo qpci {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-	qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-	qpci.queryCount = 4;
+	const auto env_on = [](const char* name) {
+		const char* value = getenv(name);
+		return value && value[0] == '1';
+	};
+	const bool timing = env_on("KYTY_HLX_TIMING");
+	const char* log_path = getenv("KYTY_NATIVE_UPSCALER_LOG");
 	VkQueryPool qpool = VK_NULL_HANDLE;
-	CheckVk(vkCreateQueryPool(device, &qpci, nullptr, &qpool), "qpool");
+	if (timing || env_on("KYTY_NATIVE_UPSCALER_STALL") || (log_path && *log_path)) {
+		VkQueryPoolCreateInfo qpci {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+		qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+		qpci.queryCount = 4;
+		CheckVk(vkCreateQueryPool(device, &qpci, nullptr, &qpool), "qpool");
+	}
 
 	void* host_vk       = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
 	using HostProc      = void*(__attribute__((sysv_abi))*)(VkDevice, const char*);
@@ -570,7 +579,6 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		}
 	}
 
-	static const bool timing   = getenv("KYTY_HLX_TIMING") != nullptr;
 	const bool        want_submitted = (lay.pad & kLayoutWantSubmitted) != 0;
 	if (want_submitted) printf("HLX_SERVER early release: a note after each submission\n");
 	float             last_gpu = 0.0f;
@@ -729,7 +737,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			si.pCommandBuffers    = &cmd_buf[slot];
 			sr = vkQueueSubmit(queue, 1, &si, fence);
 		}
-		const double c2       = HlxNow();
+		const double c2       = timing ? HlxNow() : 0.0;
 		// KYTY_HLX_EARLY_RELEASE (Layout.pad & kLayoutWantSubmitted): Kyty releases the rest of its frame now, its CS
 		// waiting in the kernel for this job's fence on the shared output image; Done still follows.
 		if (sr == VK_SUCCESS && want_submitted) {
@@ -743,7 +751,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		VkResult wr = sr != VK_SUCCESS ? sr
 		              : on_host        ? host_fen_wait(native_device, 1, &native_fence, VK_TRUE, 2000000000ULL)
 		                               : vkWaitForFences(device, 1, &fence, VK_TRUE, 500000000ULL);
-		const double c3       = HlxNow();
+		const double c3       = timing ? HlxNow() : 0.0;
 
 		Done done {kDoneMagic, (st == 0 && wr == VK_SUCCESS) ? 0 : -1, f.id, last_gpu, last_hlx, 0, 0};
 		if (sample_ts && done.status == 0) {
@@ -757,8 +765,8 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 				done.gpu_ts_end   = ts[3];
 			}
 		}
-		done.cpu_ms = (float)(HlxNow() - c0);
 		if (timing) {
+			done.cpu_ms = (float)(HlxNow() - c0);
 			static double   sum[6] {};
 			static unsigned n = 0;
 			sum[0] += c1 - c0, sum[1] += c2 - c1, sum[2] += c3 - c2 - done.gpu_ms_total, sum[3] += done.cpu_ms - (c3 - c0),
@@ -775,7 +783,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			sent = send(conn, &done, sizeof(done), MSG_NOSIGNAL);
 		} while (sent < 0 && errno == EINTR);
 		if (sent != (ssize_t)sizeof(done)) return false;
-		if (frame_idx < 4 || frame_idx % 600 == 0 || done.status != 0)
+		if ((qpool && (frame_idx < 4 || frame_idx % 600 == 0)) || done.status != 0)
 			printf("HLX_SERVER frame id=%llu backend=%s status=%d dispatch=%u render=%ux%u output=%ux%u gpu_total=%.3f gpu_hlx=%.3f cpu=%.3f reset=%u%s\n",
 			       (unsigned long long)f.id, f.backend == 1 ? "dlss_e_vk" : "fsr4_vk", done.status, st, f.rw, f.rh, f.ow, f.oh,
 			       done.gpu_ms_total, done.gpu_ms_hlx, done.cpu_ms, f.reset, prep_ms > 0.0 ? " (prerecorded)" : "");
@@ -825,7 +833,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		if (got == 0) break;
 		if (got == (ssize_t)sizeof(GoMsg) && msg.g.magic == kGoFenceMagic) {
 			// KYTY_HLX_EARLY_START: the prepared job goes now, waiting for the title's fence (msg_fd).
-			const double c0 = HlxNow();
+			const double c0 = timing ? HlxNow() : 0.0;
 			if (!prepared || msg.g.id != prep_id || msg_fd < 0) {
 				if (msg_fd >= 0) close(msg_fd);
 				prepared = false;
@@ -844,7 +852,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 				if (prepared && msg.g.id == prep_id) prepared = false;
 				continue;
 			}
-			const double c0 = HlxNow();
+			const double c0 = timing ? HlxNow() : 0.0;
 			if (!prepared || msg.g.id != prep_id) {
 				prepared = false;
 				Done bad {kDoneMagic, -1, msg.g.id, last_gpu, last_hlx, 0, 0};
@@ -861,24 +869,25 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			printf("HLX_SERVER bad frame message got=%zd magic=0x%x errno=%d\n", got, msg.f.magic, errno);
 			break;
 		}
-		const bool sample_ts = timing || frames < 4 || (frames % 30 == 0);
+		const bool sample_ts = qpool && (timing || frames < 4 || frames % 30 == 0);
 		if (msg.f.magic == kPrepMagic) {
-			const double p0 = HlxNow();
+			const double p0 = timing ? HlxNow() : 0.0;
 			prep_f          = msg.f;
 			prep_id         = msg.f.id;
 			prep_sample_ts  = sample_ts;
 			prep_st         = record_frame(prep_f, got, frames, sample_ts);
-			prep_record_ms  = HlxNow() - p0;
+			prep_record_ms  = timing ? HlxNow() - p0 : 0.0;
 			prepared        = true;
 			continue;
 		}
 		prepared        = false;
-		const double c0 = HlxNow();
+		const double c0 = timing ? HlxNow() : 0.0;
 		unsigned     st = record_frame(msg.f, got, frames, sample_ts);
-		const double c1 = HlxNow();
+		const double c1 = timing ? HlxNow() : 0.0;
 		if (!execute_and_reply(msg.f, st, frames, sample_ts, c0, c1, 0.0)) break;
 		frames++;
 	}
+	if (qpool && vkDeviceWaitIdle(device) == VK_SUCCESS) vkDestroyQueryPool(device, qpool, nullptr);
 	printf("HLX_SERVER exit frames=%llu (vk)\n", (unsigned long long)frames);
 	return 0;
 }
@@ -921,8 +930,27 @@ int main(int argc, char** argv) {
 	if (const char* e = getenv("KYTYPS5_HLX_BACKEND"); e != nullptr && e[0] != '\0') force_env = e; // survives the launcher's KYTY_* scrub
 	bool        use_vulkan     = (force_env == nullptr || strcmp(force_env, "d3d12") != 0);
 	HMODULE     preloaded_dlss = nullptr;
+	// HLX DLSS Model E picks HelixSR's kernels by the scale, once the layout is known (a helper serves one layout):
+	// at 1.5x and more (Quality, Balanced, Performance) its D3D12 kernels through vkd3d-proton are 0.8-1.1 ms faster
+	// than its Vulkan ones on BC-250 (1080p -> 4K 3.09 vs 4.01 ms, 1440p -> 4K 3.39 vs 4.42); below 1.5x (Ultra
+	// Quality, native) the Vulkan kernels are 0.1-0.5 ms faster (1656p -> 4K 5.09 vs 5.40). Same DLL; memory about even
+	// (GTT +20-60 MiB, process RAM -30 MiB). The GPU-side hand-off (early start and release) works on both, through
+	// vkd3d-proton's queue interop on D3D12. Needs the bundled d3d12/dxgi next to the helper.
+	// KYTY_HLX_BACKEND=vulkan|d3d12 forces one. HLX FSR 4 stays on Vulkan (3.6 ms vs 5.0 on D3D12 direct).
+	bool dlss_auto = false;
+	if (want_dlss_e && force_env == nullptr) {
+		char self[MAX_PATH] {};
+		const DWORD n = GetModuleFileNameA(nullptr, self, MAX_PATH);
+		std::string dir(self, n);
+		dir = dir.substr(0, dir.find_last_of("\\/") + 1);
+		const bool bundled = FileExistsWin((dir + "d3d12.dll").c_str()) && FileExistsWin((dir + "d3d12core.dll").c_str()) &&
+		                     FileExistsWin((dir + "dxgi.dll").c_str());
+		dlss_auto = bundled;
+		if (bundled) use_vulkan = false; // decided at the layout
+		else printf("HLX_SERVER DLSS E route: vulkan kernels (no bundled d3d12/dxgi)\n");
+	}
 
-	if (use_vulkan) {
+	auto prepare_vulkan = [&]() {
 		if (want_dlss_e) {
 			if (dlss_path && FileExistsWin(dlss_path)) {
 				preloaded_dlss = LoadLibraryA(dlss_path);
@@ -942,7 +970,8 @@ int main(int argc, char** argv) {
 				use_vulkan = false;
 			}
 		}
-	}
+	};
+	if (use_vulkan) prepare_vulkan();
 
 	int srv = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 	unlink(sock_path);
@@ -953,7 +982,7 @@ int main(int argc, char** argv) {
 		perror("HLX_SERVER bind");
 		return 2;
 	}
-	printf("HLX_SERVER listening %s (mode=%s upscaler=%s)\n", sock_path, use_vulkan ? "vulkan" : "d3d12",
+	printf("HLX_SERVER listening %s (mode=%s upscaler=%s)\n", sock_path, dlss_auto ? "auto" : use_vulkan ? "vulkan" : "d3d12",
 	       want_dlss_e ? "hlx_dlss_e" : "hlx_fsr4");
 	int conn;
 	do {
@@ -976,6 +1005,22 @@ int main(int argc, char** argv) {
 		printf("HLX_SERVER region %u offset=%llu %ux%u pitch=%u format=%u bpp=%u\n", i, (unsigned long long)lay.r[i].offset,
 		       lay.r[i].w, lay.r[i].h, lay.r[i].pitch, lay.r[i].format, lay.r[i].bpp);
 
+	if (dlss_auto) {
+		const WireRegion& c = lay.r[kColor];
+		const WireRegion& o = lay.r[kOutput];
+		// The color region is the largest render size. GTA VI, ASTRO BOT, Ghost of Yotei and Demon's Souls render at it.
+		// Without KYTY_UPSCALER_FIT a dynamic-resolution title (0x40) gets the output size as its capacity: Marvel's
+		// Wolverine announces 4K -> 4K and renders 792p-1440p, all 1.5x+. With FIT (inherited from Kyty) the layout is the
+		// job's own size, so a colour region equal to the output is a real 1.0x job (Demon's Souls 1440p -> 1440p).
+		const char* fit_env = getenv("KYTY_UPSCALER_FIT");
+		const bool  fit_on  = fit_env != nullptr && fit_env[0] != '\0' && fit_env[0] != '0';
+		const bool scaled  = c.w > 0 && c.h > 0 && uint64_t(o.w) * 100 >= uint64_t(c.w) * 149 && uint64_t(o.h) * 100 >= uint64_t(c.h) * 149;
+		const bool unknown = !fit_on && (lay.flags & 0x40u) != 0 && c.w == o.w && c.h == o.h;
+		use_vulkan         = !(scaled || unknown);
+		if (use_vulkan) prepare_vulkan();
+		printf("HLX_SERVER DLSS E route: %s (%ux%u -> %ux%u, %.2fx%s)\n", use_vulkan ? "vulkan kernels" : "d3d12 kernels", c.w, c.h, o.w,
+		       o.h, c.h ? double(o.h) / double(c.h) : 0.0, unknown ? ", dynamic resolution up to the output size" : "");
+	}
 	if (use_vulkan) {
 		return RunVulkan(conn, lay, vk_dll_path, dlss_path, preloaded_dlss, dlss_appdata, want_dlss_e);
 	}

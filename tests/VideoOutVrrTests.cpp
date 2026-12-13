@@ -1,6 +1,13 @@
 // VRR vblank timing (graphics/presentation/vrr.h) and opt-in display vblank lead (displayVblank.h).
 #include "graphics/presentation/displayVblank.h"
 #include "graphics/presentation/vrr.h"
+#include "graphics/presentation/window/frameGenHistory.h"
+#include "graphics/native_gpu/upscaler/frameGenGuard.h"
+#include "graphics/host_gpu/renderer/image/imageInfo.h"
+
+#if defined(__linux__)
+#include "graphics/native_gpu/upscaler/hlxDescriptors.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -79,6 +86,104 @@ std::vector<double> Simulate(double frame, int rate, const Vrr::Timing& t, doubl
 	return shown;
 }
 
+#if defined(__linux__)
+void TestHelixDescriptors() {
+	// Send real SCM_RIGHTS replies. A malformed layout can still transfer
+	// kernel references to the receiver, including during truncation.
+	int sockets[2];
+	Check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0, "Helix socket pair");
+	for (int count: {6, 3, 7}) {
+		int sent[7];
+		std::fill_n(sent, count, sockets[0]);
+		alignas(cmsghdr) char control[CMSG_SPACE(sizeof(sent))] {};
+		char byte = 0;
+		iovec payload {&byte, 1};
+		msghdr message {};
+		message.msg_iov = &payload;
+		message.msg_iovlen = 1;
+		message.msg_control = control;
+		message.msg_controllen = CMSG_SPACE(count * sizeof(int));
+		auto* c = CMSG_FIRSTHDR(&message);
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		c->cmsg_len = CMSG_LEN(count * sizeof(int));
+		std::memcpy(CMSG_DATA(c), sent, count * sizeof(int));
+		Check(sendmsg(sockets[0], &message, 0) == 1, "send Helix test descriptors");
+		int received[6] {-1, -1, -1, -1, -1, -1};
+		message.msg_controllen = CMSG_SPACE(sizeof(received));
+		Check(recvmsg(sockets[1], &message, MSG_CMSG_CLOEXEC) == 1, "receive Helix test descriptors");
+		Check(NativeUpscaler::TakeHlxDescriptors(message, received) == (count == 6), "exactly six Helix images");
+		int closed = 0;
+		for (int fd: received) {
+			if (fd < 0) continue;
+			Check(close(fd) == 0, "received handle owned even for invalid layout");
+			++closed;
+		}
+		Check(closed == std::min(count, 6), "all received handles accounted for");
+	}
+	close(sockets[0]);
+	close(sockets[1]);
+}
+#endif
+
+void TestTemporalHistory() {
+	namespace Guard = NativeUpscaler::FrameGenGuard;
+	for (auto [h, packed]: {std::pair{720u, 720u}, {1080u, 1080u}, {1296u, 648u}, {1440u, 720u}}) {
+		const auto factor = Guard::GuideFactor(h, 1080);
+		Check(Guard::PackedExtent(h, factor) == packed && Guard::PackedExtent(h * 16 / 9, factor) == packed * 16 / 9,
+		      "live guide capacity matches the packed preset");
+	}
+	Check(Guard::CanShareGuides(1, false, 1920,1080, 1920,1080, 1920,1080,22, 1920,1080,29), "1:1 HLX and FG guides");
+	Check(Guard::CanShareGuides(1, false, 1280,720, 1280,720, 1920,1080,22, 1920,1080,29), "subrect in larger allocation");
+	Check(!Guard::CanShareGuides(2, false, 2560,1440, 2560,1440, 2560,1440,22, 2560,1440,29), "reduced guides need nearest depth");
+	Check(!Guard::CanShareGuides(1, true, 1920,1080, 1920,1080, 1920,1080,22, 1920,1080,29), "linear depth requires conversion");
+	Check(!Guard::CanShareGuides(1, false, 1280,720, 1920,1080, 1920,1080,22, 1920,1080,29), "partial input cannot cover HLX");
+	Check(!Guard::CanShareGuides(1, false, 1920,1080, 1920,1080, 1920,1080,22, 1280,720,29), "motion capacity too small");
+	Check(!Guard::CanShareGuides(1, false, 1920,1080, 1920,1080, 1920,1080,22, 1920,1080,71), "unsupported motion output");
+	namespace H = Libs::Graphics::FrameGen::History;
+	NativeUpscaler::FgFrame a {}, b {};
+	a.seq=5; a.frame_ms=33.3f; a.fov_y=0.8f;
+	a.buffer_generation=1;
+	a.depth.width=960; a.depth.height=540;
+	a.render_w=1920; a.render_h=1080; a.output_w=3840; a.output_h=2160;
+	a.hudless_ok=true; b=a; b.seq++;
+	Check(H::Continuous(a,b), "consecutive valid guides");
+	b.reset=true; Check(!H::Continuous(a,b), "scene reset breaks history");
+	b=a; b.seq+=2; Check(!H::Continuous(a,b), "missed boundary breaks history");
+	b=a; b.seq++; b.buffer_generation++; Check(!H::Continuous(a,b), "replacement guide allocation breaks history");
+	b=a; b.seq++; b.render_w=1664; Check(!H::Continuous(a,b), "render size change breaks history");
+	b=a; b.seq++; b.hudless_ok=false; Check(!H::Continuous(a,b), "HUD source change breaks history");
+	b=a; b.seq++; b.frame_ms=std::numeric_limits<float>::quiet_NaN();
+	Check(!H::Valid(b) && !H::Continuous(a,b), "nonfinite timing rejected");
+	b=a; b.seq++; b.mv_scale[0]=std::numeric_limits<float>::infinity();
+	Check(!H::Valid(b), "nonfinite motion metadata rejected");
+}
+
+void TestNativeVideoOutUpload() {
+	using namespace Libs::Graphics;
+	using F = vk::Format;
+	ImageInfo info {};
+	info.data = {0x10000, 0x2000000};
+	info.extent = {3840, 2160, 1};
+	info.resources = {1, 1};
+	info.tile_mode = Prospero::TileMode::kRenderTarget;
+	info.guest_format = Prospero::BufferFormat::k8_8_8_8Srgb;
+	info.pixel_format = F::eR8G8B8A8Srgb;
+	info.bytes_per_block = 4;
+	Check(CanUploadNativeVideoOut(info, F::eR8G8B8A8Unorm), "direct snapshot preserves the encoded sRGB bytes");
+	Check(!CanUploadNativeVideoOut(info, F::eB8G8R8A8Unorm), "direct snapshot cannot reorder 8-bit channels");
+	info.metadata.compression = VideoOutCompression::Dcc256_256_0;
+	Check(!CanUploadNativeVideoOut(info, F::eR8G8B8A8Unorm), "direct snapshot requires an uncompressed source");
+	info.metadata.compression = VideoOutCompression::Uncompressed;
+	info.resources.layers = 2;
+	Check(!CanUploadNativeVideoOut(info, F::eR8G8B8A8Unorm), "direct snapshot requires one layer");
+	info.resources.layers = 1;
+	info.guest_format = Prospero::BufferFormat::k10_10_10_2UNorm;
+	info.pixel_format = F::eA2R10G10B10UnormPack32;
+	Check(CanUploadNativeVideoOut(info, info.pixel_format), "direct snapshot accepts identical packed formats");
+	Check(!CanUploadNativeVideoOut(info, F::eA2B10G10R10UnormPack32), "packed channel conversion still needs a blit");
+}
+
 void TestTitles() {
 	const auto t       = Vrr::MakeTiming(60, 60);
 	size_t     vblanks = 0;
@@ -155,6 +260,11 @@ int main() {
 	TestFlipDue();
 	TestNextVblank();
 	TestTitles();
+#if defined(__linux__)
+	TestHelixDescriptors();
+#endif
+	TestTemporalHistory();
+	TestNativeVideoOutUpload();
 	TestDisplayVblank();
 	std::printf("VideoOutVrrTests: ok\n");
 	return 0;

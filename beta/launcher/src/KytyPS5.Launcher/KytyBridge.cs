@@ -70,7 +70,8 @@ internal static class KytyBridge
         // Native upscaler build: titles whose upscaler interface kyty-upscaler-scan identified (UpscalerProfiles);
         // the runtime selector checks the game's profile, other titles ignore these and keep their own upscaler.
         // "auto": HLX FSR 4 once Kyty has verified the live inputs; frame generation when the title runs below 50 FPS.
-        new("upscaler", "Upscaler", "Upscaling", "auto", ["auto","game","hlx_fsr4","hlx_dlss_e"]),
+        // "hlx_fsr4_full": HLX FSR 4 Full (opt-in; the selector takes HLX FSR 4 when the HelixSR import has no dlls/hlx-full).
+        new("upscaler", "Upscaler", "Upscaling", "auto", ["auto","game","hlx_fsr4","hlx_fsr4_full","hlx_dlss_e"]),
         new("upscale_output", "Upscaled output resolution", "Upscaling", "display", ["display","3840x2160","3200x1800","2560x1440","1920x1080"]),
         new("upscale_preset", "Render resolution preset", "Upscaling", "dynamic",
             ["dynamic","dlaa","ultra_quality","quality","balanced","performance","ultra_performance"]),
@@ -95,6 +96,12 @@ internal static class KytyBridge
 
         new("archive_reader", "Archive reader", "Patches / Advanced", "fast", ["fast","compatibility"]),
         new("zswap_shrinker", "Zswap shrinker", "Performance", "auto", ["auto","enabled","disabled"]),
+        new("live_graphics", "Live graphics changes (supported games)", "Upscaling", "1", ["1","0"], Boolean:true),
+        new("KYTY_NATIVE_GPU_ACB_CUS_PER_SH", "Async compute CUs per shader array (experimental)", "Performance", "0", ["0","2","4","6","8","10","12","14","16"]),
+        new("KYTY_APR_DIRECT", "APR direct reads (experimental)", "Performance", "0", ["0","1","2"]),
+        new("KYTY_NATIVE_GPU_TRANSLATE_FAST", "Fast PM4 translator (experimental)", "Performance", "0", ["0","1"]),
+        new("KYTY_EVENT_FLAG_WAKE_UNLOCKED", "Event flag unlocked wake (experimental)", "Performance", "0", ["0","1"]),
+        new("KYTY_SYNC_FASTPATH", "Lockless synchronization (experimental)", "Performance", "0", ["0","1"]),
         new("KYTY_AMM_VA_BATCH", "AMM deferred VA sync batching", "Performance", "1", ["1","0"]),
         new("KYTY_AMM_U1", "AMM U1 map batching", "Performance", "0", ["0","1"]),
         new("KYTY_AMM_DEMOTE", "AMM GTT unused block demotion", "Performance", "1", ["1","0"]),
@@ -193,7 +200,7 @@ internal static class KytyBridge
                 try
                 {
                     var choices = JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllText(menu));
-                    if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_dlss_e") result["upscaler"] = up;
+                    if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e") result["upscaler"] = up;
                     if (choices?.TryGetValue("framegen", out var fg) == true && fg is "off" or "fsr3" or "fsr3_dynamic") result["framegen"] = fg;
                 }
                 catch (Exception error) { Console.Error.WriteLine("[KytyBridge] Invalid menu settings: " + error.Message); }
@@ -359,7 +366,7 @@ internal static class KytyBridge
         try
         {
             var choices = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(menu));
-            if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_dlss_e")
+            if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e")
                 result["upscaler"] = up;
             if (choices?.TryGetValue("framegen", out var fg) == true && fg is "off" or "fsr3" or "fsr3_dynamic")
                 result["framegen"] = fg;
@@ -678,6 +685,14 @@ internal static class KytyBridge
         env["KYTYPS5_ARCHIVE_READER"] = Value("archive_reader") == "compatibility" ? "compatibility" : "fast";
         env["KYTYPS5_ZSWAP_SHRINKER"] = ZswapShrinker.Normalize(Value("zswap_shrinker"));
         // Explicit Developer overrides for CPU scheduling, VA batching, and memory management survive cleanUpstream.
+        env["KYTY_GTA_LIVE_RENDER"] = Value("live_graphics") == "0" ? "0" : "1";
+        env["KYTY_YOTEI_LIVE_RENDER"] = env["KYTY_GTA_LIVE_RENDER"];
+        var acbCap = Value("KYTY_NATIVE_GPU_ACB_CUS_PER_SH");
+        if (acbCap is "2" or "4" or "6" or "8" or "10" or "12" or "14" or "16") env["KYTY_NATIVE_GPU_ACB_CUS_PER_SH"] = acbCap;
+        var aprDirect = Value("KYTY_APR_DIRECT");
+        if (aprDirect is "1" or "2") env["KYTY_APR_DIRECT"] = aprDirect;
+        foreach (var flag in new[] { "KYTY_NATIVE_GPU_TRANSLATE_FAST", "KYTY_EVENT_FLAG_WAKE_UNLOCKED", "KYTY_SYNC_FASTPATH" })
+            if (Value(flag) == "1") env[flag] = "1";
         var threadLayout = Value("KYTY_THREAD_LAYOUT");
         if (threadLayout is "host" or "0") env["KYTY_THREAD_LAYOUT"] = threadLayout;
         if (Value("KYTY_THREAD_RT") == "1") env["KYTY_THREAD_RT"] = "1";
@@ -732,7 +747,7 @@ internal static class KytyBridge
         // - When Upscaler = Game default, the chosen output resolution is applied directly to --screen-width/--screen-height.
         var upscaler = Value("upscaler");
         var preset = Value("upscale_preset");
-        var kind = upscaler is "hlx_fsr4" or "hlx_dlss_e" or "auto" ? upscaler : "game";
+        var kind = upscaler is "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e" or "auto" ? upscaler : "game";
         var upscaleOutput = Value("upscale_output");
         var effectiveOutput = upscaleOutput == "display" ? Value("resolution") : upscaleOutput;
         var hlxOutput = kind != "game"
@@ -752,7 +767,7 @@ internal static class KytyBridge
             if (index >= 0 && index + 3 < args.Count) args.RemoveRange(index, 4);
             args.AddRange(["--screen-width", "3840", "--screen-height", "2160"]);
         }
-        if (upscaler is "hlx_fsr4" or "hlx_dlss_e" or "auto" || hlxOutput.Length > 0 ||
+        if (upscaler is "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e" or "auto" || hlxOutput.Length > 0 ||
             preset is "dlaa" or "ultra_quality" or "quality" or "balanced" or "performance" or "ultra_performance")
         {
             env["KYTY_NATIVE_UPSCALER_BUILD"] = "1";

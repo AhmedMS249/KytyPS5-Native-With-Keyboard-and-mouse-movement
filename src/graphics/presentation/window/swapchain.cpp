@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <future>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -466,6 +467,8 @@ struct Presenter::Impl {
 	std::atomic<uint32_t> direct_streak {0};
 	std::atomic_bool      hdr_ever {false};
 	std::unique_ptr<FrameGen::Generator> fg;
+    // Own the asynchronous retirement; its future joins before the presenter/device is destroyed.
+    std::future<void> fg_reclaim;
 	Frame*                               fg_real = nullptr;
 	std::deque<FgReal>                   fg_reals;            // dynamic: arrived real frames, the newest last
 	std::deque<uint64_t>                 fg_gaps;             // their recent arrival gaps, in ticks
@@ -1136,8 +1139,8 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(windo
 Presenter::~Presenter() = default;
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
-                                          uint64_t video_out_format, bool headset) {
-	return *PrepareFrameImpl(buffer, info, video_out_format, headset, false);
+                                          uint64_t video_out_format, bool headset, bool native_eop) {
+	return *PrepareFrameImpl(buffer, info, video_out_format, headset, false, native_eop);
 }
 
 Presenter::Frame* Presenter::TryPrepareFrameAhead(CommandBuffer& buffer, const ImageInfo& info,
@@ -1145,11 +1148,11 @@ Presenter::Frame* Presenter::TryPrepareFrameAhead(CommandBuffer& buffer, const I
 	std::vector<NativeGpu::NativeDmabufPiece> pieces;
 	if (!m_impl->window.graphic_ctx.dma_buf_import_enabled ||
 	    !NativeGpu::ShadowDmabufPieces(info.data.address, info.data.size, pieces)) return nullptr;
-	return PrepareFrameImpl(buffer, info, video_out_format, false, true);
+	return PrepareFrameImpl(buffer, info, video_out_format, false, true, false);
 }
 
 Presenter::Frame* Presenter::PrepareFrameImpl(CommandBuffer& buffer, const ImageInfo& info,
-                                             uint64_t video_out_format, bool headset, bool ahead) {
+                                             uint64_t video_out_format, bool headset, bool ahead, bool native_eop) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
 	auto frame_format = info.pixel_format;
@@ -1172,6 +1175,31 @@ Presenter::Frame* Presenter::PrepareFrameImpl(CommandBuffer& buffer, const Image
 		(void)m_impl->renderer.InvalidateMemory(info.data.address, info.data.size, true);
 	}
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
+	static const bool direct_upload = [] {
+		const char* value = std::getenv("KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD");
+		return value && value[0] == '1';
+	}();
+	if (direct_upload && native_eop && CanUploadNativeVideoOut(info, frame_format)) {
+		auto& scheduler = m_impl->renderer.GetCommandScheduler();
+		if (scheduler.Active() && &scheduler.Current() == &buffer) {
+			const auto linear = m_impl->renderer.GetTextureCache().DetileNativeVideoOut(info);
+			if (linear.buffer) {
+				frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+				const auto command = buffer.Handle();
+				frame->Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+				const auto copies = info.BufferCopies(linear.offset);
+				Image::RecordUpload(command, frame->image.image, copies, linear.buffer, linear.offset, linear.size);
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+				static bool reported = false; // under the renderer lock
+				if (!reported) {
+					reported = true;
+					std::fprintf(stderr, "presenter: direct native EOP upload active (%ux%u, format %u)\n",
+					             info.extent.width, info.extent.height, static_cast<unsigned>(frame_format));
+				}
+				return frame;
+			}
+		}
+	}
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
@@ -1249,12 +1277,12 @@ void Presenter::Present(std::span<const Layer> layers) {
 	Common::LockGuard lock(m_impl->present_mutex);
 	auto&             impl = *m_impl;
 	static uint64_t fg_present_inputs = 0;
-	if (FrameGen::Enabled() && (++fg_present_inputs <= 3 || fg_present_inputs % 600 == 0)) {
+	if (!Common::QuietPlay() && FrameGen::Enabled() && (++fg_present_inputs <= 3 || fg_present_inputs % 600 == 0)) {
 		std::fprintf(stderr, "[frame generation] present layers=%zu first_bus=%d active=%d\n", layers.size(),
 		             layers.empty() ? -1 : layers[0].bus, FrameGen::Active() ? 1 : 0);
 	}
 	if (impl.fg != nullptr) {
-		impl.fg->Retire([&](uint64_t tick) { return impl.present_scheduler.IsFree(tick); });
+		impl.fg->Retire(impl.present_scheduler.GetMasterSemaphore());
 	}
 	// A real frame still waiting for its tick goes first (a flip came before it), then this one.
 	(void)impl.PresentPendingReal();
@@ -1466,7 +1494,7 @@ bool Presenter::Impl::DynamicTick() {
 		return false;
 	}
 	if (fg != nullptr) {
-		fg->Retire([&](uint64_t tick) { return present_scheduler.IsFree(tick); });
+		fg->Retire(present_scheduler.GetMasterSemaphore());
 	}
 	uint64_t gap = 1;
 	for (const uint64_t g: fg_gaps) gap = std::max(gap, g);
@@ -1621,15 +1649,36 @@ bool Presenter::Impl::PresentPendingReal() {
 
 // Called with present_mutex held and `real` this flip's main-bus frame (owned: busy).
 bool Presenter::Impl::TryFrameGen(Frame& real) {
-	if (!FrameGen::Active()) {
-		fg.reset(); // off or paused: its FidelityFX contexts and images go (about 200 MB; RAM is scarce here)
-		return false;
-	}
+	if (fg_reclaim.valid()) {
+        if (fg_reclaim.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        fg_reclaim.get();
+    }
+    if (!FrameGen::Active()) {
+        if (NativeUpscaler::LiveFrameGenSession()) {
+            if (fg != nullptr) {
+                fg->Reset();
+                if (fg->Quiescent()) {
+                    // Every FG command has completed. Never wait for unrelated Vulkan/native work.
+                    // Keep the presenter running while the driver destroys the private FG allocations.
+                    fg->ReleaseQuiescent();
+                    fg_reclaim = std::async(std::launch::async, [old = std::move(fg)]() mutable {
+                        std::fprintf(stderr,"[live FG] Vulkan reclaim begin\n");
+                        old.reset();
+                        std::fprintf(stderr,"[live FG] Vulkan reclaim complete\n");
+                    });
+                }
+            }
+        } else {
+            fg.reset();
+        }
+        return false;
+    }
+    if (NativeUpscaler::LiveFrameGenSession() && !NativeUpscaler::FgPresenterCanStart()) return false;
 	if (fg == nullptr) {
 		fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
 	}
 	static uint64_t fg_inputs = 0;
-	if (++fg_inputs <= 3 || fg_inputs % 600 == 0) {
+	if (!Common::QuietPlay() && (++fg_inputs <= 3 || fg_inputs % 600 == 0)) {
 		std::fprintf(stderr, "[frame generation] input %llu: format=%u hdr=%u blank=%u usage=0x%x guides=%llu\n",
 		             static_cast<unsigned long long>(fg_inputs), static_cast<unsigned>(real.image.format), real.IsHdr() ? 1u : 0u,
 		             real.blank ? 1u : 0u, static_cast<unsigned>(static_cast<VkImageUsageFlags>(real.image.usage)),
@@ -1665,7 +1714,14 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 	}
 	// Fast path: fuse FrameGen + Swapchain Present into a single vkQueueSubmit so `generated` stays hot in L2
 	// for the swapchain blit and we avoid a second kernel CS submission + GPU queue bubble per generated frame.
-	if (shown && !dumping && swapchain.Exists() && !swapchain.NeedsResize() && swapchain.ImageCount() > 0 &&
+	// A/B: submit interpolation before acquiring the swapchain image, as in MastaG's fixed 2x path.
+	static const bool fuse_fg_present = [] {
+		const char* v = std::getenv("KYTY_FG_FUSE_PRESENT");
+		const bool fused = v == nullptr || v[0] != '0';
+		std::fprintf(stderr, "[FG pacing] interpolation/present submissions: %s\n", fused ? "fused" : "separate");
+		return fused;
+	}();
+	if (fuse_fg_present && shown && !dumping && swapchain.Exists() && !swapchain.NeedsResize() && swapchain.ImageCount() > 0 &&
 	    !swapchain.SetHdr(generated->IsHdr())) {
 		const auto acquire_status = swapchain.AcquireNextImage(present_scheduler);
 		if (acquire_status == Swapchain::Status::Success) {

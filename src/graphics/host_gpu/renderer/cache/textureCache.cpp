@@ -1349,6 +1349,12 @@ void TextureCache::UpdateImage(ImageId id) {
 	RefreshImage(id);
 }
 
+TileManager::Result TextureCache::DetileNativeVideoOut(const ImageInfo& info) {
+	auto* source = m_buffer_cache.ObtainNativeImageSource(info.data.address, info.data.size);
+	if (source == nullptr) return {};
+	return m_tiler.Detile(source->Handle(), 0, info);
+}
+
 ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool ensure_valid) {
 	std::scoped_lock lock {m_lock};
 	Common::SmallVector<ImageId, 4> matches;

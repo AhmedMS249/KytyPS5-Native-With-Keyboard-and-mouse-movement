@@ -38,8 +38,17 @@ SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
 	return id >= 1 && id <= 5 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
 	                          : nullptr;
 }
-SDL_GamepadType GetGamepadType(SDL_Gamepad*) {
-	return SDL_GAMEPAD_TYPE_PS5;
+SDL_GamepadType first_type = SDL_GAMEPAD_TYPE_PS5;
+Uint16 first_vendor = 0;
+Uint16 first_product = 0;
+SDL_GamepadType GetGamepadType(SDL_Gamepad* pad) {
+	return pad == GetGamepadFromID(1) ? first_type : SDL_GAMEPAD_TYPE_PS5;
+}
+Uint16 GetGamepadVendorForID(SDL_JoystickID id) {
+	return id == 1 ? first_vendor : 0;
+}
+Uint16 GetGamepadProductForID(SDL_JoystickID id) {
+	return id == 1 ? first_product : 0;
 }
 bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration) {
 	rumble.push_back({large, small, duration});
@@ -87,6 +96,8 @@ bool GetBooleanProperty(SDL_PropertiesID pad, const char* name, bool) {
 
 #define SDL_GetTicks                Fake::GetTicks
 #define SDL_GetGamepadFromID        Fake::GetGamepadFromID
+#define SDL_GetGamepadVendorForID   Fake::GetGamepadVendorForID
+#define SDL_GetGamepadProductForID  Fake::GetGamepadProductForID
 #define SDL_GetGamepadType          Fake::GetGamepadType
 #define SDL_RumbleGamepad           Fake::RumbleGamepad
 #define SDL_SendGamepadEffect       Fake::SendGamepadEffect
@@ -104,6 +115,8 @@ bool GetBooleanProperty(SDL_PropertiesID pad, const char* name, bool) {
 #undef SDL_GetTicks
 #undef SDL_GetGamepadFromID
 #undef SDL_GetGamepadType
+#undef SDL_GetGamepadVendorForID
+#undef SDL_GetGamepadProductForID
 #undef SDL_RumbleGamepad
 #undef SDL_SendGamepadEffect
 #undef SDL_SetGamepadLED
@@ -133,11 +146,16 @@ bool SetVibration(int, uint8_t large_motor, uint8_t small_motor, uint32_t durati
 void Shutdown() {}
 } // namespace Libs::Controller::DualSenseHaptics
 
-// (bc250) No Steam Controller 2026 here: its grip haptics (steamGripHaptics.cpp) claim no pad.
+// Capability checks must not start a grip sender.
+bool grip_enabled = true;
+bool grip_speaker = false;
+bool grip_busy = false;
 namespace Libs::Controller::SteamGrip {
-bool     Claims(int) { return false; }
-uint64_t Queue(int, const float*, uint32_t, uint32_t) { return 0; }
-bool     Busy(int) { return false; }
+bool     Enabled() { return grip_enabled; }
+bool     Claims(int) { Check(false, "routing claimed a grip sender"); return false; }
+uint64_t Queue(int, const float*, uint32_t, uint32_t, bool) { return 0; }
+bool     SpeakerEnabled() { return grip_speaker; }
+bool     Busy(int) { return grip_busy; }
 void     Shutdown() {}
 void     Forget(int) {}
 } // namespace Libs::Controller::SteamGrip
@@ -195,6 +213,52 @@ int ZoneStrength(const uint8_t* effect, int zone) {
 void SetRumble(uint8_t large, uint8_t small) {
 	const PadVibrationParam param {large, small};
 	Check(PadSetVibration(1, &param) == 0, "vibration request failed");
+}
+
+void TestPadAudioRouting() {
+	Initialize();
+	Check(ActivePadPorts() == PadPorts::None, "no pad advertised audio");
+	Fake::first_type = SDL_GAMEPAD_TYPE_PS4;
+	Connect(1);
+	Check(ActivePadPorts() == PadPorts::None, "DS4 advertised audio");
+	Connect(2);
+	Check(GetActiveControllerId() == 1 && ActivePadPorts() == PadPorts::None,
+	      "player two's DualSense took player one's audio");
+	Check(PadAssign(2, 0) && GetActiveControllerIdForUser(Config::GetPlayerUserId(1)) == 1 &&
+	          ActivePadPorts() == PadPorts::SpeakerAndVibration, "audio did not follow the assigned DualSense");
+	Disconnect(2);
+	Check(ActivePadPorts() == PadPorts::None, "removed DualSense retained audio");
+	Disconnect(1);
+
+	Fake::first_type   = SDL_GAMEPAD_TYPE_UNKNOWN;
+	Fake::first_vendor = 0x28de;
+	for (auto product: {0x1302, 0x1304}) {
+		Fake::first_product = product;
+		Connect(1);
+		Check(ActivePadPorts() == PadPorts::Vibration, "Steam grip vibration missing");
+		Disconnect(1);
+		grip_speaker = true;
+		Connect(1);
+		Check(ActivePadPorts() == PadPorts::SpeakerAndVibration, "Steam grip speaker missing");
+		Disconnect(1);
+		grip_enabled = false;
+		Connect(1);
+		Check(ActivePadPorts() == PadPorts::None, "disabled grips advertised audio");
+		Disconnect(1);
+		grip_enabled = true;
+		grip_speaker = false;
+	}
+	Fake::first_product = 0x1303;
+	Connect(1);
+	Check(ActivePadPorts() == PadPorts::None, "Bluetooth Steam pad claimed grip audio");
+	Disconnect(1);
+	Fake::first_product = Fake::first_vendor = 0;
+	Fake::first_type = SDL_GAMEPAD_TYPE_PS5;
+	Connect(1);
+	Check(ActivePadPorts() == PadPorts::SpeakerAndVibration, "reconnected DualSense missing audio");
+	EmergencyShutdown();
+	Check(ActivePadPorts() == PadPorts::None, "shutdown retained pad audio");
+	Shutdown();
 }
 
 void TestPadPortOwnership() {
@@ -341,6 +405,25 @@ void TestGlobalControllerLevels() {
 		      "zero global vibration level did not mute motors");
 	}
 	Config::Load(Config::ConfigOptions {});
+}
+
+// While a Steam Controller's grips play haptics its rumble changes are held, but a running rumble is stopped (#23).
+void TestGripsBusyStopsRumble() {
+	Controller controller;
+	SetRumble(200, 100);
+	Check(rumble.back().large != 0, "rumble did not start");
+	grip_busy = true;
+	now += 100;
+	SetRumble(150, 100);
+	Check(rumble.back().large == 0 && rumble.back().small == 0, "busy grips did not stop the running rumble");
+	const auto calls = rumble.size();
+	SetRumble(0, 0);
+	SetRumble(120, 0);
+	Check(rumble.size() == calls, "busy grips let a rumble change through");
+	grip_busy = false;
+	now += 100;
+	SetRumble(0, 0);
+	Check(rumble.back().large == 0 && rumble.back().small == 0, "a stop did not reach idle grips' motors");
 }
 
 void TestVibrationLifetime() {
@@ -597,8 +680,22 @@ void TestDedicatedKeyboardOutputs() {
 	Check(GetActiveControllerId() == HOST_INPUT_CONTROLLER_ID && haptics.back().large == 0 &&
 	          haptics.back().small == 0 && haptics.back().duration == 0,
 	      "moving player one's pad retained its DualSense vibration request");
+	Check(ActivePadPorts() == PadPorts::None, "keyboard retained DualSense audio");
 	Shutdown();
 	Config::Load(Config::ConfigOptions {});
+}
+
+void TestTriggerTravel() {
+	Check(controller_get_trigger(0) == 0 && controller_get_trigger(-5) == 0 && controller_get_trigger(127) == 0,
+	      "a trigger at rest is not zero");
+	Check(controller_get_trigger(128) == 1, "the first step of trigger travel is lost");
+	Check(controller_get_trigger(32766) == 255 && controller_get_trigger(32767) == 255 &&
+	          controller_get_trigger(40000) == 255,
+	      "a full pull does not reach 255");
+	for (int byte = 0; byte <= 255; byte++) {
+		// A pad's byte widened to 15 bits comes back as the same byte.
+		Check(controller_get_trigger((byte * 257) / 2) == byte, "a trigger byte changes on the way through");
+	}
 }
 
 void TestTriggerEffectState() {
@@ -933,15 +1030,18 @@ int main() {
 int main() {
 	Config::Initialize();
 	TestPlayerUserIds();
+	TestPadAudioRouting();
 	TestPadPortOwnership();
 	TestSpecialPortWithoutDevice();
 	TestSettingCycles();
 	TestGlobalControllerLevels();
 	// Each following test initializes another controller and requires strong defaults.
 	TestVibrationLifetime();
+	TestGripsBusyStopsRumble();
 	TestMaskedTriggersAndValidation();
 	TestIndependentOutputsAndPadSwitch();
 	TestMonoLedPadGetsNoLightBar();
+	TestTriggerTravel();
 	TestTriggerEffectState();
 	TestUnreadPressSurvivesStickBurst();
 	TestTouchWithoutClick();

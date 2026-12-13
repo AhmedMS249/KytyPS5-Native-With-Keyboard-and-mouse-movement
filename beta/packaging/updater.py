@@ -1184,7 +1184,38 @@ def _install_helix_fsr4_from_dir(release_dir: Path, up: Path) -> list[str]:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(staged, dst)
                 installed.append(str(dst.relative_to(up)))
+            installed += _install_helix_full_from_dir(release_dir, up, Path(tmp))
     return installed
+
+
+# HLX FSR 4 Full (KYTY_UPSCALER=hlx_fsr4_full, opt-in): HelixSR's full FSR 4.1.2 network (one D3D12 DLL) and the
+# hlx_fsr4.ini (DeepReuse) it reads next to itself, into dlls/hlx-full. Optional: a release without it installs as before
+# and Full is not offered. The release's ini goes in only when there is none (a player's edits are kept); its copy is
+# kept as hlx_fsr4.ini.release. (Staged under their own names: the FSR 4 DLL above has the same file name.)
+HELIX_FULL_DIR = 'helixsr-scaler/OptiScaler/custom/HLX FSR 4 Full/ffx'
+
+
+def _install_helix_full_from_dir(release_dir: Path, up: Path, tmp: Path) -> list[str]:
+    src = release_dir / HELIX_FULL_DIR / 'amd_fidelityfx_upscaler_dx12.dll'
+    if not src.is_file():
+        return []
+    dest_dir = up / 'dlls/hlx-full'
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    staged = tmp / 'full.amd_fidelityfx_upscaler_dx12.dll'
+    shutil.copy2(src, staged)
+    os.replace(staged, dest_dir / 'amd_fidelityfx_upscaler_dx12.dll')
+    done = ['dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll']
+    ini = release_dir / HELIX_FULL_DIR / 'hlx_fsr4.ini'
+    if ini.is_file():
+        staged_ini = tmp / 'full.hlx_fsr4.ini.release'
+        shutil.copy2(ini, staged_ini)
+        os.replace(staged_ini, dest_dir / 'hlx_fsr4.ini.release')
+        if not (dest_dir / 'hlx_fsr4.ini').exists():
+            staged_ini = tmp / 'full.hlx_fsr4.ini'
+            shutil.copy2(ini, staged_ini)
+            os.replace(staged_ini, dest_dir / 'hlx_fsr4.ini')
+            done.append('dlls/hlx-full/hlx_fsr4.ini')
+    return done
 
 
 def _install_helix_dlss_from_dir(release_dir: Path, up: Path, require_vulkan: bool) -> dict[str, Any]:

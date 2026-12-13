@@ -1432,7 +1432,35 @@ private:
 	// own ring, so a compute ring parked on a WAIT_REG_MEM never holds up the submission that would
 	// release it (with shared round-robin slots, that is a deadlock). Only then the oldest overall.
 	// Slots in the `taken` mask are skipped (the other IBs of the same CS).
+	// KYTY_NATIVE_GPU_PICK_CURSOR=1, read once (superkeka#67, opt-in as erewego a364171b): PickSlotCursor. Unset: free
+	// slots by index, then the finished ones oldest first, as before #67.
+	static bool PickCursorOn() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_PICK_CURSOR");
+			return v != nullptr && v[0] == '1';
+		}();
+		return on;
+	}
 	uint32_t PickSlot(RingTarget target, const std::bitset<kSlots>& taken = {}) {
+		if (PickCursorOn()) {
+			return PickSlotCursor(target, taken);
+		}
+		for (uint32_t i = 0; i < kSlots; i++) {
+			if (!taken[i] && m_slot[i].seq == 0) {
+				return i;
+			}
+		}
+		for (const uint32_t i: SlotsByAge()) {
+			if (!taken[i] && WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target)) {
+				m_slot[i].seq = 0;
+				return i;
+			}
+		}
+		return OldestSlot(target, taken);
+	}
+	// The scan starts after the slot picked last and takes the first free or finished slot from there (no sort by
+	// age); failing that, the oldest as PickSlot.
+	uint32_t PickSlotCursor(RingTarget target, const std::bitset<kSlots>& taken) {
 		for (uint32_t step = 0; step < kSlots; step++) {
 			const uint32_t i = (m_pick_cursor + step) & (kSlots - 1u);
 			if (taken[i]) continue;
@@ -1446,6 +1474,12 @@ private:
 				return i;
 			}
 		}
+		const uint32_t chosen = OldestSlot(target, taken);
+		m_pick_cursor         = (chosen + 1u) & (kSlots - 1u);
+		return chosen;
+	}
+	// The oldest slot of `target`'s own ring outside `taken`, else the oldest overall.
+	uint32_t OldestSlot(RingTarget target, const std::bitset<kSlots>& taken) const {
 		uint32_t own = kSlots, any = kSlots;
 		for (uint32_t i = 0; i < kSlots; i++) {
 			if (taken[i]) {
@@ -1459,9 +1493,7 @@ private:
 				any = i;
 			}
 		}
-		const uint32_t chosen = own != kSlots ? own : any;
-		m_pick_cursor         = (chosen + 1u) & (kSlots - 1u);
-		return chosen;
+		return own != kSlots ? own : any;
 	}
 	// Every slot is in use: waits until the submission of any slot outside `taken` ends and returns that
 	// slot, or kSlots after `timeout_sec`. Between looks at them all it waits a moment on `first`.

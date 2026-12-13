@@ -1,3 +1,4 @@
+#include "common/liveFlags.h"
 #include "kernel/eventFlag.h"
 
 #include "diagnostics/criticalPath.h"
@@ -13,6 +14,7 @@
 #include "libs/libs.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <mutex>
 #include <vector>
@@ -75,7 +77,15 @@ private:
 		return value;
 	}
 
-	void ReleaseMet(uint64_t set_bits);
+	// The waiters ReleaseMet released but has not woken yet (KYTY_EVENT_FLAG_WAKE_UNLOCKED): their futex words, for the
+	// caller to wake once it left m_mutex.
+	struct LateWakes {
+		static constexpr size_t MAX = 16;
+		uint32_t*               words[MAX];
+		size_t                  num = 0;
+	};
+
+	void ReleaseMet(uint64_t set_bits, LateWakes* late = nullptr);
 	void ReleaseAll(Result result);
 	void RemoveWaiter(Waiter* waiter);
 
@@ -126,7 +136,7 @@ EventFlagWaitMode DecodeEventFlagWaitMode(uint32_t wait_mode) {
 
 // Under m_mutex: Set's `set_bits` (none for a holder that only settles a Set made without the lock) and the waiters
 // they release, in order, each one's clear mode applied before the next is looked at, stored in one step.
-void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits) {
+void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, LateWakes* late) {
 	uint64_t old = m_bits.load();
 	for (;;) {
 		uint64_t value = old | set_bits;
@@ -161,6 +171,15 @@ void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits) {
 	m_num_waiters.fetch_sub(static_cast<int>(m_releasing.size()));
 	for (auto* w: m_releasing) {
 		w->result = Result::Ok;
+#ifdef KYTY_WAIT_SLOT_FUTEX
+		if (late != nullptr && late->num < LateWakes::MAX) {
+			// `w` is not touched after this: its thread may return as soon as the slot says released.
+			if (uint32_t* word = w->slot.ReleaseNoWake(); word != nullptr) {
+				late->words[late->num++] = word;
+			}
+			continue;
+		}
+#endif
 		w->slot.Release();
 	}
 	m_releasing.clear();
@@ -195,6 +214,16 @@ KernelEventFlagPrivate::~KernelEventFlagPrivate() {
 	}
 }
 
+// KYTY_SYNC_FASTPATH=1, read once (superkeka#68): a Wait whose bits are met while no thread is queued takes them
+// without m_mutex. Unset: every Wait goes through m_mutex as before.
+static bool SyncFastPath() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SYNC_FASTPATH");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
 KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitMode wait_mode,
                                                             ClearMode clear_mode, uint64_t* result,
                                                             uint32_t* ptr_micros) {
@@ -203,7 +232,8 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 
 	// Fast path: when no thread is queued in Wait and the bits already satisfy our condition,
 	// consume them atomically without taking m_mutex or reading steady_clock.
-	if (m_num_waiters.load(std::memory_order_acquire) == 0) {
+	const bool fast = SyncFastPath();
+	if (fast && m_num_waiters.load(std::memory_order_acquire) == 0) {
 		uint64_t value = m_bits.load(std::memory_order_acquire);
 		while (Met(bits, wait_mode, value)) {
 			if (m_num_waiters.load(std::memory_order_acquire) != 0) {
@@ -225,7 +255,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		}
 	}
 
-	const auto start = infinitely ? std::chrono::steady_clock::time_point {} : std::chrono::steady_clock::now();
+	const auto start = fast && infinitely ? std::chrono::steady_clock::time_point {} : std::chrono::steady_clock::now();
 
 	Waiter waiter {bits, wait_mode, clear_mode};
 
@@ -297,6 +327,24 @@ void KernelEventFlagPrivate::Set(uint64_t bits) {
 		}
 		bits = 0;
 	}
+
+#ifdef KYTY_WAIT_SLOT_FUTEX
+	// KYTY_EVENT_FLAG_WAKE_UNLOCKED=1 (live, common/liveFlags.h; off by default): the released waiters are woken after
+	// m_mutex is left, not under it. The lock is held for no system call then, so another Set or Wait on this flag
+	// waits less for it (a dense-city profile of a title had 1.4% of all CPU in futex wakes inside Set, 2026-12-10).
+	static const Common::Live::Int wake_unlocked("KYTY_EVENT_FLAG_WAKE_UNLOCKED", 0);
+	if (wake_unlocked.Get() > 0) {
+		LateWakes late;
+		{
+			std::lock_guard lock(m_mutex);
+			ReleaseMet(bits, &late);
+		}
+		for (size_t i = 0; i < late.num; i++) {
+			WaitSlot::Wake(late.words[i]);
+		}
+		return;
+	}
+#endif
 
 	std::lock_guard lock(m_mutex);
 	ReleaseMet(bits);

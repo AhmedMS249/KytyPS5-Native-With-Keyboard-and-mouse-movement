@@ -216,6 +216,7 @@ def report():
                         'zswap_helper': zswap_helper,
                         'proton': (data_root / 'upscalers/proton/bin/wine').is_file(),
                         'hlx_fsr4': (data_root / 'upscalers/dlls/hlx/amd_fidelityfx_upscaler_vk.dll').is_file(),
+                        'hlx_fsr4_full': (data_root / 'upscalers/dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll').is_file(),
                         'hlx_dlss': (data_root / 'upscalers/dlls/hlx-dlss/helixsr.dll').is_file(),
                         'lossless_import': (data_root / 'lossless/Lossless.dll').is_file()}
     data['notes'].append('SDL reports controller and audio availability in the launcher Audio & Controller settings.')

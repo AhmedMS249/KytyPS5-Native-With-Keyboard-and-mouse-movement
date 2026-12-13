@@ -10,6 +10,15 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 
 **Latest public release:** [v0.1.5](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.5) — Upstream integration — available through the built-in updater on updater-enabled installations.
 
+## v0.1.7 source preview (not a binary release)
+
+- Experimental AMM and direct-memory WinMap support, disabled by default; requires a compatible BC-250 kernel.
+- Correct 4K Helix reconstruction sizing, adaptive DLSS backend selection, and improved Helix failure diagnostics.
+- Optional FSR4 tier retry and OOM score adjustment, improved live graphics controls, selected memory, controller and upstream fixes.
+- Credit: [Etisare / erewego](https://git.positron.app/Etisare/KytyPS5-Native), MastaG, Superkeka, and all original contributors.
+
+The preview is not a packaged or fully validated release. The latest downloadable release remains v0.1.5. WinMap is optional because the initial BC-250 gameplay comparisons did not establish a universal FPS gain.
+
 ## What's new in v0.1.5
 
 - MastaG's live AMM resident packing and memory demotion controls, adapted to the local configuration directory and Safe Launch.

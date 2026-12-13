@@ -18,6 +18,18 @@ The release retains the Vulkan-capable HLX IPC helper and the optimized native r
 
 Live 0.1.1 testing confirmed native Vulkan HelixSR FSR 4 and DLSS Model E reconstruction with early release/early start hand-off running on AMD BC-250 / RADV GFX1013 with render-resolution motion vectors, depth, temporal jitter, reactive masks, and supplied history-control masks across verified profiles.
 
+### Live graphics changes on BC-250
+
+For the verified GTA VI profile (PPSA38500, version 01.002.001, executable hash starting with `f32c890c6adf`), use the PS menu with 4K output and a fixed render preset. Live choices apply to the current session. The title must report a supported render-target pool. Its highest supported live preset is Quality (2560×1440). Resizing can pause presentation for several seconds while the game rebuilds targets.
+
+When starting with Helix and fixed 2× frame generation, you can change the render preset or switch between Helix networks with generation enabled. Kyty suspends interpolation, drains the last submitted work, releases the old guide allocation and stops the helper. It checks the new render buffers and restarts interpolation after Helix completes a frame at the expected size. Switching to Game leaves generation off. Memory pressure or a failed verification can also keep it off.
+
+The tested GTA VI path uploads compatible detiled display buffers directly into the presenter image. Set `KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD=0` to compare with the cached path. Frames requiring format conversion or an unsupported import use the cached path automatically. For profiling, enable `KYTY_HLX_TIMING=1` or `KYTY_FRAMEGEN_TIMING=1` only for the run being measured.
+
+On the GTA VI table composite, Kyty can feed Helix and fixed 2× frame generation from one native depth and motion pass. This requires full-size guides and compatible device depth and motion targets. Reduced guides, linear depth, or an unavailable guide slot retain separate Helix copies. Set `KYTY_HLX_FUSED_GUIDES=0` to compare the separate passes. This setting does not change the network or interpolation resolution.
+
+When the profile requires a matching HUD-free frame and its size matches the interpolation target, fixed 2× alternates two HUD-free images. The previous image is read directly by FidelityFX. The first frame after a gap or history reset primes the pair. Dynamic generation and configurations without matching images keep the SDK history path. With `KYTY_FRAMEGEN_TIMING=1`, the log reports which history path was selected.
+
 ### Choosing a render preset
 
 | Preset | How to use it |

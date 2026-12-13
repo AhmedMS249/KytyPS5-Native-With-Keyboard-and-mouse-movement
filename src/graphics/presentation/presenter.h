@@ -28,7 +28,7 @@ public:
 	KYTY_CLASS_NO_COPY(Presenter);
 
 	[[nodiscard]] Frame&         PrepareFrame(CommandBuffer& command, const ImageInfo& info,
-	                                          uint64_t video_out_format, bool headset);
+	                                          uint64_t video_out_format, bool headset, bool native_eop = false);
 	[[nodiscard]] Frame*         TryPrepareFrameAhead(CommandBuffer& command, const ImageInfo& info,
 	                                                   uint64_t video_out_format);
 
@@ -69,7 +69,7 @@ public:
 
 private:
 	Frame* PrepareFrameImpl(CommandBuffer& command, const ImageInfo& info,
-	                        uint64_t video_out_format, bool headset, bool ahead);
+	                        uint64_t video_out_format, bool headset, bool ahead, bool native_eop);
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 };

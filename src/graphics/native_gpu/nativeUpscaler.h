@@ -39,7 +39,11 @@ inline constexpr uint32_t kTouchedSh[] = {0x204u, 0x205u, 0x206u, 0x207u, 0x208u
                                           0x212u, 0x213u, 0x228u, 0x240u, 0x241u, 0x242u, 0x243u, 0x244u, 0x245u};
 
 // ---- User settings (in-game menu "Upscaling"), live and persisted per title in _Upscaling/<title>.json ----
-enum class UpscalerKind : int { Game = 0, Hlx = 1, HlxDlss = 2, Count }; // Hlx = HLX FSR 4, HlxDlss = HLX DLSS Model E
+// Hlx = HLX FSR 4, HlxDlss = HLX DLSS Model E; HlxFull = HLX FSR 4 Full (HelixSR's full FSR 4.1.2 network: the same
+// helper and wire backend as Hlx, its own DLL in dlls/hlx-full/; opt-in, never a default). Appended, so the values of
+// the others stay. (Upstream 3829b3d4 numbers it 4 after its in-process Fsr3 = 3, which this tree does not have; only
+// the keys "game", "hlx_fsr4", "hlx_dlss_e", "hlx_fsr4_full" are written to files, never the numbers.)
+enum class UpscalerKind : int { Game = 0, Hlx = 1, HlxDlss = 2, HlxFull = 3, Count };
 enum class Preset : int { Dynamic = 0, Dlaa, UltraQuality, Quality, Balanced, Performance, UltraPerformance, Custom, Count };
 // Render levels: 128x72 steps from 3840x2160. 0..15 are the title's own table (down to 1920x1080); 16..24 continue
 // the same steps below it (1792x1008 .. 768x432) through level 15's entry.
@@ -54,11 +58,31 @@ struct Settings {
 bool                          TitleSupported();
 Settings                      CurrentSettings();
 void                          ApplySettings(const Settings& s);
+// Opt-in backend transition at a verified render size, with native FG disabled.
+bool LiveSwitchAvailable();
+int LiveSwitchPending();
+bool RequestLiveUpscaler(UpscalerKind target);
+std::string LiveSwitchStatus();
+// Live render resolution (session-only, opt-in per title adapter). The title resizes its own render targets
+// (GTA VI: its render-thread reset); a running Helix helper is drained and retired first and restarted at the new
+// size. The requested size and the size confirmed on the GPU (the title's TAA input descriptors) are separate.
+bool LiveRenderAvailable();
+std::vector<Preset> LiveRenderPresets(); // the title's supported live presets, smallest render size first
+bool RequestLiveRender(uint32_t height); // false: not a supported preset height, or a transition is pending
+uint32_t LiveRenderRequested();          // the height being applied (0: none)
+std::pair<uint32_t, uint32_t> LiveRenderConfirmed(); // last size confirmed on the GPU ({0,0}: none yet)
+std::string LiveRenderStatus();
 const char*                   PresetName(Preset p);
 const char*                   UpscalerName(UpscalerKind u);
+// Whether the upscaler's files are on this PC: false for HlxFull without dlls/hlx-full (a HelixSR release or import
+// without it), true for the others (their own checks: HLX DLSS's one-time setup, the status line).
+bool                          UpscalerAvailable(UpscalerKind u);
+// Whether the PS menu's live switch (GTA VI) may target it: not HlxFull (its live transition is unverified; chosen
+// for the next start instead).
+bool                          LiveUpscalerTarget(UpscalerKind u);
 int                           PresetLevel(Preset p); // -1 dynamic; relative to the current upscaler's output
 std::pair<uint32_t, uint32_t> LevelSize(int level);   // internal resolution of a level
-std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its FSR3's)
+std::pair<uint32_t, uint32_t> OutputSize();           // observed title output (final composite when available)
 // The upscaler's own output: HLX's output resolution setting with a fixed preset at 4K output (then scaled into
 // the title's output), else OutputSize().
 std::pair<uint32_t, uint32_t> TargetSize();
@@ -133,11 +157,25 @@ enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Count };
 constexpr int kFgSets = 6;
 FrameGenMode FrameGen();
 bool         FgHasHudless();
+bool         FgRequiresHudless();
 // FidelityFX frame interpolation context flags for the title's depth: bit 0 inverted, bit 1 infinite far plane
 // (FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED / _INFINITE). Yotei: inverted, finite; a TAA profile: from its HLX
 // depth flags (Demon's Souls: inverted, infinite).
 uint32_t     FgDepthFlags();
 void         SetFrameGen(FrameGenMode m);
+// Live frame generation from the PS menu (KYTY_FRAMEGEN_LIVE=1: the launcher's verified GTA VI live session only).
+// Available while Helix reconstructs and no live render / backend change is in flight; switching on allocates on demand
+// at the current render size, switching off stops FG work at once and retires its native buffers after the GPU drained.
+bool         LiveFrameGenSession();   // this launch offers live FG at all (fixed for the process)
+bool         LiveFrameGenAvailable(); // and a change can be made now
+bool         RequestLiveFrameGen(FrameGenMode m); // idempotent; false: refused (not available now)
+std::string  LiveFrameGenStatus();
+// FG's native guide buffer is being allocated, held for live FG, or retiring: live render / backend changes wait.
+void         FgPresenterInUse(bool busy); // live FG import lifetime
+bool         FgPresenterCanStart(); // native guide pool ready
+bool         FgBusy();
+// The presenter's working (generated-frame) height: the native side's, so both agree when it follows the render size.
+uint32_t     FgPresenterWorkingHeight();
 const char*  FrameGenName(FrameGenMode m);
 // Why frame generation is off (not enough free memory to start, or it stopped itself), else empty.
 std::string  FrameGenStatus();
@@ -152,6 +190,7 @@ struct FgPlane {
 };
 struct FgFrame {
 	uint64_t seq = 0; // boundary invocation
+	uint64_t buffer_generation = 0; // assigned when FgTake holds the set
 	int      set = -1;
 	// R32_FLOAT, R16G16_FLOAT at 1/factor of the render size (<= 720 lines: frame interpolation and its memory do
 	// not need more), nearest depth of each block; the vectors' scale and the jitter are for this size.
@@ -179,8 +218,8 @@ bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vecto
 // copied on GPU, then the original draw runs with its UI restored. Translator supplies producer/consumer barriers.
 bool FgHudlessReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
 bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile, std::vector<uint32_t>& ib);
-// Presenter thread: the guide buffer once allocated (a new DMA-BUF fd the caller owns), else -1.
-int  FgBufferFd(uint64_t* size, uint64_t* generation);
+// Duplicate the DMA-BUF for a set held by FgTake. The caller owns the returned fd.
+int FgBufferFd(const FgFrame& frame, uint64_t* size);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until
 // FgRelease; older ones are dropped. `want` 0 (unknown): the newest complete set newer than `after`.
 bool FgTake(uint64_t after, FgFrame* out, uint64_t want = 0);

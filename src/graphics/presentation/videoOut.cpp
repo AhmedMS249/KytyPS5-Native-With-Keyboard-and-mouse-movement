@@ -1582,6 +1582,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	int             index      = 0;
 	Graphics::Presenter::Frame* ahead_frame = nullptr;
 	uint64_t ahead_source = 0;
+	bool eop = false;
 	{
 		Common::LockGuard lock(m_mutex);
 		// A GPU request is already in m_requests: reserved just before by SubmitFlipFromGpu, or by
@@ -1615,6 +1616,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		index          = request->index;
 		ahead_frame    = request->frame;
 		ahead_source   = request->ahead_source;
+		eop            = request->source == FlipRequestSource::GpuEop && request->eop_order != 0;
 	}
 
 	bool                special = IsSpecialBufferIndex(index);
@@ -1623,10 +1625,12 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	bool                premultiplied_alpha = false;
 	uint64_t            video_out_format    = 0;
 	bool                headset             = false;
+	bool                standalone_main_eop = false;
 	{
 		Common::LockGuard lock(cfg->mutex);
 		current = cfg->generation == generation;
 		headset = cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
+		standalone_main_eop = eop && cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN && cfg->master == nullptr && cfg->slave_count == 0;
 		special = special || (headset && !cfg->buffers[index].Occupied());
 		if (current && !special) {
 			const auto& surface = cfg->buffers[index];
@@ -1678,18 +1682,22 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		                                  [&](uint64_t addr, uint64_t bytes) {
 			                                  return m_presenter.Renderer().DownloadMemoryForDebug(addr, bytes);
 		                                  });
+		bool native_eop = false;
 		if (Graphics::NativeGpu::ShadowShowsNativeFrames()) {
+			const bool primary = Graphics::NativeGpu::PrimaryRendering();
 			// In primary mode Kyty never rendered this surface, so its cached copies are stale and
 			// must not be written back over the native result.
 			(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
-			                                              Graphics::NativeGpu::PrimaryRendering());
+			                                              primary);
+			native_eop = primary && standalone_main_eop;
 		}
-		const auto prepare_t0 = std::chrono::steady_clock::now();
+		const bool measure_prepare = Graphics::NativeGpu::ShadowFlipTimingWanted();
+		const auto prepare_t0 = measure_prepare ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		Graphics::NativeGpu::ShadowYieldGfxRing();
-		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset, native_eop);
 		m_presenter.SetFrameGuides(*frame, NativeUpscaler::FgFlipGuides(source_info.data.address, index));
-		Graphics::NativeGpu::ShadowFlipStats(
-		    std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count());
+		Graphics::NativeGpu::ShadowFlipStats(measure_prepare ?
+		    std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count() : 0.0);
 		if (headset) {
 			g_headset_mirror = true;
 		}
@@ -2181,8 +2189,11 @@ void FlipQueue::MaybeClearLabelLocked(VideoOutConfig& cfg, int index, uint64_t e
 static bool DirectBlockedByHost(Graphics::Presenter& presenter) {
 	// DirectPresentWanted() is false too while a flip dump is wanted (KYTY_NATIVE_GPU_DUMP_FLIPS, a
 	// pending "dump N" on the control socket): dumps run in ShadowOnFlip, at the Vulkan path's preparation.
+	// Frame generation needs every real frame in the presenter (it can now be switched on in the running game).
 	return !Graphics::NativeGpu::DirectPresentWanted() || Graphics::GetSystemOverlayVisualState().active ||
-	       Graphics::PerformanceOverlayEnabled() || presenter.HdrSwapchainEverUsed();
+	       Graphics::PerformanceOverlayEnabled() || presenter.HdrSwapchainEverUsed() ||
+	       NativeUpscaler::FrameGen() != NativeUpscaler::FrameGenMode::Off ||
+	       (NativeUpscaler::LiveFrameGenSession() && NativeUpscaler::FgBusy());
 }
 
 bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {

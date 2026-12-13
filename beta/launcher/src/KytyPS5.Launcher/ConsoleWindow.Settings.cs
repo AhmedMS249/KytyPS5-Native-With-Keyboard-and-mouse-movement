@@ -47,7 +47,7 @@ internal sealed partial class ConsoleWindow
     };
 
     private static readonly string[] DisplayOptions = ["resolution", "fullscreen", "hdr", "nativeRt", "hideCursor", "noTrophy", "trophySeconds"];
-    private static readonly string[] UpscalingOptions = ["upscaler", "upscale_output", "upscale_preset", "framegen", "fg_mode"];
+    private static readonly string[] UpscalingOptions = ["upscaler", "upscale_output", "upscale_preset", "framegen", "fg_mode", "live_graphics"];
     private static readonly string[] ControllerOptions = ["volume", "vibration", "keyboard", "mic", "lightbar", "keymap", "language"];
 
     private void ReturnToSetting(string group, string? action = null)
@@ -896,6 +896,7 @@ internal sealed partial class ConsoleWindow
         ("hdr", "auto") => "Automatic", ("hdr", "1") => "On", ("hdr", "0") => "Off",
         ("upscaler", "auto") => "Automatic  ·  HLX / FSR 4 when supported",
         ("upscaler", "game") => "Game default", ("upscaler", "hlx_fsr4") => "HLX / FSR 4", ("upscaler", "hlx_dlss_e") => "HLX / DLSS (Model E)",
+        ("upscaler", "hlx_fsr4_full") => "HLX / FSR 4 Full  ·  sharper, slower (falls back to FSR 4 without it)",
         ("upscale_preset", "dynamic") => "Dynamic", ("upscale_preset", "dlaa") => "Native / DLAA",
         ("upscale_preset", "ultra_quality") => "Ultra quality  ·  1.3×",
         ("upscale_preset", "quality") => "Quality  ·  1.5×", ("upscale_preset", "balanced") => "Balanced  ·  1.7×",
@@ -930,7 +931,7 @@ internal sealed partial class ConsoleWindow
     {
         "upscaler" => "Automatic: HLX / FSR 4 replaces the game's upscaler once Kyty has verified its inputs (games whose interface was identified); other games keep theirs. Or force the game's reconstruction or an HLX path. Choose it here: switching upscalers during play can crash the system on the BC-250 when memory is tight.",
         "framegen" => "FSR 3.1 adds a generated frame between real frames using the game's depth and motion. Automatic enables it below 50 real FPS. It pauses when shared memory is low. Switch in game: PS button > Upscaling.",
-        "upscale_preset" => "Sets internal render resolution relative to your chosen Output resolution (e.g. 4K Performance = 1920×1080 → 3840×2160; 1440p Performance = 1280×720 → 2560×1440). Changes apply on the next launch.",
+        "upscale_preset" => "Sets internal render resolution relative to your chosen Output resolution (e.g. 4K Performance = 1920×1080 → 3840×2160; 1440p Performance = 1280×720 → 2560×1440). Supported sessions can change render resolution in the PS menu; otherwise changes apply on the next launch.",
         "upscale_output" => "Target output resolution that the upscaler reconstructs to. Render presets scale automatically from this resolution (or Display / window resolution when set to Use display resolution).",
         "archive_reader" => "The parallel reader coalesces compressed blocks. Both readers accept Zstd and KYL4 on the consolidated backend.",
         "zswap_shrinker" => "Per-game host zswap shrinker policy (/sys/module/zswap/parameters/shrinker_enabled, global while playing, restored on exit/crash). Auto enables for Ghost of Yotei (PPSA26344) and Demon's Souls (PPSA01341), disables for GTA VI (PPSA38500), and leaves other titles unchanged. Requires opt-in AppRun --install-zswap-helper.",

@@ -490,6 +490,9 @@ static FfxErrorCode frameinterpolationCreate(FfxFrameInterpolationContext_Privat
     for (int32_t currentSurfaceIndex = 0; currentSurfaceIndex < FFX_ARRAY_ELEMENTS(internalSurfaceDesc); ++currentSurfaceIndex) {
 
         const FfxInternalResourceDescription* currentSurfaceDescription = &internalSurfaceDesc[currentSurfaceIndex];
+        if ((contextDescription->flags & KYTY_FI_EXTERNAL_HISTORY) &&
+            currentSurfaceDescription->id == FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE)
+            continue;
         const FfxResourceDescription          resourceDescription       = {currentSurfaceDescription->type,
                                                                            currentSurfaceDescription->format,
                                                                            currentSurfaceDescription->width,
@@ -923,6 +926,15 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
     FfxFrameInterpolationContext_Private*         contextPrivate = (FfxFrameInterpolationContext_Private*)(context);
     const FfxFrameInterpolationRenderDescription* renderDesc     = &contextPrivate->renderDescription;
 
+    const bool externalHistory = (contextPrivate->contextDescription.flags & KYTY_FI_EXTERNAL_HISTORY) != 0;
+    if (externalHistory) {
+        const auto* previous = params->kytyPreviousSource;
+        FFX_RETURN_ON_ERROR(previous && previous->resource && previous->description.width == params->displaySize.width &&
+                            previous->description.height == params->displaySize.height &&
+                            previous->description.format == contextPrivate->contextDescription.previousInterpolationSourceFormat,
+                            FFX_ERROR_INVALID_ARGUMENT);
+    }
+
     if (contextPrivate->refreshPipelineStates) {
 
         createPipelineStates(contextPrivate);
@@ -1012,6 +1024,13 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         &contextPrivate->constants,
         sizeof(contextPrivate->constants),
         &contextPrivate->constantBuffers[FFX_FRAMEINTERPOLATION_CONSTANTBUFFER_IDENTIFIER]);
+
+    if (externalHistory) {
+        auto& backend = contextPrivate->contextDescription.backendInterface;
+        const auto result = backend.fpRegisterResource(&backend, params->kytyPreviousSource, contextPrivate->effectContextId,
+            &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE]);
+        FFX_RETURN_ON_ERROR(result == FFX_OK, result);
+    }
 
     if (contextPrivate->constants.HUDLessAttachedFactor == 1) {
 
@@ -1204,7 +1223,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         }
 
         // store current buffer (kyty: unless the caller generates more frames between the same two)
-        if ((params->kytyFlags & KYTY_FI_DISPATCH_NO_STORE) == 0)
+        if (!externalHistory && (params->kytyFlags & KYTY_FI_DISPATCH_NO_STORE) == 0)
         {
             FfxGpuJobDescription copyJobs[] = { {FFX_GPU_JOB_COPY} };
             FfxResourceInternal  copySources[_countof(copyJobs)] = { contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE] };
@@ -1240,6 +1259,8 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         for (int32_t currentSurfaceIndex = 0; currentSurfaceIndex < FFX_ARRAY_ELEMENTS(internalSurfaceDesc); ++currentSurfaceIndex) {
 
             const FfxInternalResourceStates* currentSurfaceDescription = &internalSurfaceDesc[currentSurfaceIndex];
+            if (externalHistory && currentSurfaceDescription->id == FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE)
+                continue; // read-only, restored by fpUnregisterResources
             FfxResourceStates initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
             if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_READ_ONLY) initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
             if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_RENDERTARGET) initialState = FFX_RESOURCE_STATE_RENDER_TARGET;
@@ -1258,6 +1279,9 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
 
     // release dynamic resources
     contextPrivate->contextDescription.backendInterface.fpUnregisterResources(&contextPrivate->contextDescription.backendInterface, params->commandList, contextPrivate->effectContextId);
+
+    if (externalHistory)
+        contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE] = {};
 
     return FFX_OK;
 }
@@ -1278,6 +1302,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationKytyStorePrevious(FfxFrameInterpolatio
 {
     FFX_RETURN_ON_ERROR(context && backBuffer && commandList, FFX_ERROR_INVALID_POINTER);
     FfxFrameInterpolationContext_Private* contextPrivate = (FfxFrameInterpolationContext_Private*)(context);
+    FFX_RETURN_ON_ERROR(!(contextPrivate->contextDescription.flags & KYTY_FI_EXTERNAL_HISTORY), FFX_ERROR_INVALID_ARGUMENT);
     auto& backend = contextPrivate->contextDescription.backendInterface;
     backend.fpRegisterResource(&backend, backBuffer, contextPrivate->effectContextId,
                                &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE]);

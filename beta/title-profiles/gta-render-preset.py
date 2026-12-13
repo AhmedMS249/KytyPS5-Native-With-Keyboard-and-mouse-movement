@@ -90,10 +90,18 @@ def exact_f32_scale(target_w: int, target_h: int) -> float:
     raise ValueError(f'No exact float32 scale for {target_w}x{target_h}')
 
 
+# GTA VI allocates a fixed render-target pool at boot (0x3e0fb40: 728 MiB on base PS5, 852 MiB on PS5 Pro) and stops
+# (int 0x41 at 0x8530da7) when its render graph needs more. Its own base PS5 size, 2560x1440, fits; 2944x1656 needed
+# ~864 MiB on 2026-12-10. Larger plans are refused here; the launcher falls back to Quality.
+MAX_RENDER_H = 1440
+
+
 def build_plan(preset: str, output_h: int, jitter32: bool):
     out_h = output_h if output_h in (1080, 1440, 1800, 2160) else 2160
     out_w = out_h * 16 // 9
     level, w, h = grid_level_for(preset, out_h)
+    if h > MAX_RENDER_H:
+        raise ValueError(f'{preset} at {out_h}p renders {w}x{h}, above the {MAX_RENDER_H}p GTA VI render-target pool limit')
     if (w, h) in STATIC_RODATA:
         on_hex = STATIC_RODATA[(w, h)]
     else:
@@ -132,7 +140,11 @@ def main():
     if len(pos) != 3 or pos[0] not in RATIOS:
         raise SystemExit(__doc__)
     preset, output_h, out_file = pos[0], int(pos[1]), pos[2]
-    plan, w, h, out_w, out_h = build_plan(preset, output_h, jitter32)
+    try:
+        plan, w, h, out_w, out_h = build_plan(preset, output_h, jitter32)
+    except ValueError as error:
+        print(f'gta-render-preset: {error}', file=sys.stderr)
+        raise SystemExit(2)
     with open(out_file, 'w', encoding='utf-8') as f:
         json.dump(plan, f, indent=2)
     print(f'{w}x{h} {out_w}x{out_h}')

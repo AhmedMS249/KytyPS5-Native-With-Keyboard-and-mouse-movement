@@ -10,6 +10,7 @@
 using namespace std::chrono_literals;
 
 static Common::Live::Int demote("KYTY_AMM_DEMOTE", 1);
+static Common::Live::Int direct("KYTY_APR_DIRECT", 0);
 static Common::Live::Int pack("KYTY_AMM_RESIDENT_PACK", 1);
 
 static bool WaitFor(int d, int p) {
@@ -45,10 +46,10 @@ int main() {
     if (!WaitFor(1, 0)) return 6;
     Replace(path, "KYTY_AMM_DEMOTE=invalid\nKYTY_AMM_RESIDENT_PACK=2\n");
     if (!WaitFor(0, 1)) return 7;
-    Replace(path, "KYTY_AMM_DEMOTE=1 # comment\nKYTY_AMM_RESIDENT_PACK=0\n");
-    if (!WaitFor(1, 0)) return 8;
+    Replace(path, "KYTY_AMM_DEMOTE=1 # comment\nKYTY_AMM_RESIDENT_PACK=0\nKYTY_APR_DIRECT=2\n");
+    if (!WaitFor(1, 0) || direct.Get() != 2) return 8;
     std::filesystem::remove(path);
-    if (!WaitFor(0, 1)) return 9;
+    if (!WaitFor(0, 1) || direct.Get() != 0) return 9;
     std::cout << "Live AMM changes, validation, fallback: passed\n";
     return 0;
 }

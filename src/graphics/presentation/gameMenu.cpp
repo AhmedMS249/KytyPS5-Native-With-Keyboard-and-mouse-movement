@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 
@@ -29,7 +30,7 @@ namespace {
 enum class Page : uint8_t { Closed, Main, Graphics, Cheats, Upscaling, Controllers, ConfirmExit };
 
 enum MainItem : int { ItemResume, ItemMonitoring, ItemGraphics, ItemUpscaling, ItemCheats, ItemControllers, ItemExit, MainItemCount };
-enum UpscalingItem : int { UpItemUpscaler, UpItemFrameGen, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
+enum UpscalingItem : int { UpItemUpscaler, UpItemRender, UpItemFrameGen, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 
 struct MenuState {
@@ -162,7 +163,7 @@ void SaveMenuChoice(bool write_upscaler, bool write_framegen, int pending_up = -
 		return;
 	}
 	using namespace NativeUpscaler;
-	static const char* const kUpscaler[] = {"game", "hlx_fsr4", "hlx_dlss_e"};
+	static const char* const kUpscaler[] = {"game", "hlx_fsr4", "hlx_dlss_e", "hlx_fsr4_full"}; // (by UpscalerKind value)
 	static_assert(std::size(kUpscaler) == static_cast<size_t>(UpscalerKind::Count));
 
 	std::string existing;
@@ -208,12 +209,66 @@ void SaveMenuChoice(bool write_upscaler, bool write_framegen, int pending_up = -
 	}
 }
 
-// Keep resource allocation stable in gameplay. Changes are staged in the
-// per-title menu sidecar and applied by the launcher on the next launch.
+// Verified live changes last for this session. Other choices use the
+// per-title menu sidecar and apply at the next launch.
 int g_pending_upscaler = -1;
 int g_pending_framegen = -1;
+// The Upscaler row's order: Game -> HLX FSR 4 -> HLX FSR 4 Full -> HLX DLSS (Model E) -> ...; one whose files are not
+// on this PC (HLX FSR 4 Full from a HelixSR release or import without it) is skipped, and so is one the live switch
+// does not take (HLX FSR 4 Full) when the step is a live one. Game always is, so the loop ends.
+NativeUpscaler::UpscalerKind NextUpscaler(int from, int step, bool live) {
+    using namespace NativeUpscaler;
+    static constexpr UpscalerKind kOrder[] = {UpscalerKind::Game, UpscalerKind::Hlx, UpscalerKind::HlxFull, UpscalerKind::HlxDlss};
+    static_assert(std::size(kOrder) == static_cast<size_t>(UpscalerKind::Count));
+    const int n = static_cast<int>(std::size(kOrder));
+    int i = 0;
+    while (i < n && static_cast<int>(kOrder[i]) != from) i++;
+    i %= n;
+    do {
+        i = (i + (step < 0 ? n - 1 : 1)) % n;
+    } while (!UpscalerAvailable(kOrder[i]) || (live && !LiveUpscalerTarget(kOrder[i])));
+    return kOrder[i];
+}
 void StepUpscaling(int item, int step) {
     using namespace NativeUpscaler;
+    if (item == UpItemRender) {
+        // Session-only, like the live upscaler: only the title's supported presets, never persisted.
+        if (LiveRenderAvailable() && LiveSwitchPending() < 0) {
+            const auto presets=LiveRenderPresets();
+            const auto now=LevelSize(CurrentSettings().level);
+            int at=-1;
+            for (size_t i=0;i<presets.size();++i) if (LevelSize(PresetLevel(presets[i])).second==now.second) at=static_cast<int>(i);
+            const int n=static_cast<int>(presets.size());
+            if (n>0 && at>=0) {
+                const int next=(at+(step<0?n-1:1))%n;
+                if (RequestLiveRender(LevelSize(PresetLevel(presets[static_cast<size_t>(next)])).second))
+                    g_revision.fetch_add(1,std::memory_order_acq_rel);
+            }
+        }
+        return;
+    }
+    if (item == UpItemUpscaler && (LiveSwitchAvailable() || LiveSwitchPending() >= 0)) {
+        // Session-only: never persist an unverified experiment as a startup default.
+        if (LiveSwitchPending() < 0) {
+            const auto next=NextUpscaler(static_cast<int>(CurrentSettings().upscaler),step,true);
+            if (RequestLiveUpscaler(next)) {
+                g_pending_upscaler=-1;
+                g_revision.fetch_add(1,std::memory_order_acq_rel);
+            }
+        }
+        return;
+    }
+    if (item == UpItemFrameGen && LiveFrameGenSession()) {
+        // Session-only Off <-> FSR 3 (2x), never persisted. Refused while a render / upscaler change is in flight.
+        if (LiveFrameGenAvailable()) {
+            const auto next = FrameGen() == FrameGenMode::Off ? FrameGenMode::Fsr3 : FrameGenMode::Off;
+            if (RequestLiveFrameGen(next)) {
+                g_pending_framegen = -1;
+                g_revision.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+        return;
+    }
     const auto* path = std::getenv("KYTY_MENU_SETTINGS");
     if (!path || !*path) return;
     if (item == UpItemFrameGen) {
@@ -222,9 +277,8 @@ void StepUpscaling(int item, int step) {
         g_pending_framegen = (old + (step < 0 ? n - 1 : 1)) % n;
         SaveMenuChoice(false, true, -1, g_pending_framegen);
     } else if (item == UpItemUpscaler) {
-        const int n = static_cast<int>(UpscalerKind::Count);
         const int old = g_pending_upscaler >= 0 ? g_pending_upscaler : static_cast<int>(CurrentSettings().upscaler);
-        g_pending_upscaler = (old + (step < 0 ? n - 1 : 1)) % n;
+        g_pending_upscaler = static_cast<int>(NextUpscaler(old, step, false));
         SaveMenuChoice(true, false, g_pending_upscaler, -1);
     }
     g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -758,12 +812,28 @@ void DrawGameMenu(vk::Extent2D extent) {
             const auto output = OutputSize();
             const auto target = TargetSize();
             char       ratio[160];
-            const auto pending_up = g_pending_upscaler >= 0 ? static_cast<UpscalerKind>(g_pending_upscaler) : s.upscaler;
-            const std::string up = std::string("< ") + UpscalerName(pending_up) + " >" + (g_pending_upscaler >= 0 ? " (restart)" : "");
-            row(UpItemUpscaler, "Upscaler", up.c_str());
-            const auto pending_fg = g_pending_framegen >= 0 ? static_cast<FrameGenMode>(g_pending_framegen) : FrameGen();
-            const std::string fg = std::string("< ") + FrameGenName(pending_fg) + " >" + (g_pending_framegen >= 0 ? " (restart)" : "");
-            row(UpItemFrameGen, "Frame generation", fg.c_str());
+            const int live_pending=LiveSwitchPending();
+            const bool live=LiveSwitchAvailable() || (live_pending>=0 && LiveRenderRequested()==0);
+            const auto pending_up = live_pending>=0 ? static_cast<UpscalerKind>(live_pending) :
+                g_pending_upscaler >= 0 ? static_cast<UpscalerKind>(g_pending_upscaler) : s.upscaler;
+            const std::string up = std::string("< ") + UpscalerName(pending_up) + " >" +
+                (live_pending>=0 ? " (switching)" : g_pending_upscaler>=0 ? " (restart)" : "");
+            row(UpItemUpscaler, live?"Upscaler (live)":"Upscaler", up.c_str());
+            {
+                const uint32_t want=LiveRenderRequested();
+                const bool live_render=LiveRenderAvailable() || want!=0;
+                char label[96];
+                std::snprintf(label,sizeof(label),"%s%u x %u%s%s",live_render?"< ":"",size.first,size.second,
+                              live_render?" >":" (launcher)",want!=0?" (switching)":"");
+                row(UpItemRender,live_render?"Render resolution (live)":"Render resolution",label);
+            }
+            const bool live_fg = LiveFrameGenSession();
+            const auto pending_fg = !live_fg && g_pending_framegen >= 0 ? static_cast<FrameGenMode>(g_pending_framegen) : FrameGen();
+            const bool can_change_fg = live_fg && LiveFrameGenAvailable();
+            const std::string fg = live_fg
+                ? std::string(can_change_fg ? "< " : "") + FrameGenName(pending_fg) + (can_change_fg ? " >" : " (wait)")
+                : std::string("< ") + FrameGenName(pending_fg) + " >" + (g_pending_framegen >= 0 ? " (restart)" : "");
+            row(UpItemFrameGen, live_fg ? "Frame generation (live)" : "Frame generation", fg.c_str());
             row(UpItemBack, "Back", nullptr);
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
@@ -783,9 +853,15 @@ void DrawGameMenu(vk::Extent2D extent) {
                               output.second);
             }
             ImGui::TextUnformatted(ratio);
-            ImGui::TextWrapped("%s", Status().c_str());
+            if (const auto live_status=LiveSwitchStatus(); !live_status.empty())
+                ImGui::TextWrapped("%s",live_status.c_str());
+            else ImGui::TextWrapped("%s", Status().c_str());
+            if (const auto render_status=LiveRenderStatus(); !render_status.empty())
+                ImGui::TextWrapped("%s",render_status.c_str());
             if (const std::string fg_status = FrameGenStatus(); !fg_status.empty()) {
                 ImGui::TextWrapped("%s", fg_status.c_str());
+            } else if (const std::string live_fg_status = LiveFrameGenStatus(); !live_fg_status.empty()) {
+                ImGui::TextWrapped("%s", live_fg_status.c_str());
             } else if (FrameGen() == FrameGenMode::Fsr3) {
                 ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1); the game runs at half the refresh rate.");
             } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
@@ -801,11 +877,23 @@ void DrawGameMenu(vk::Extent2D extent) {
                                    s.output_h);
             }
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
-            if (RenderSizeRestart()!=0) ImGui::TextWrapped("Restart the game to apply the selected render resolution.");
-            ImGui::TextWrapped("Changes to the upscaler or frame generation apply after restarting the game to avoid resource allocation failures.");
+            const bool live_render=LiveRenderAvailable();
+            if (RenderSizeRestart()!=0 && !live_render) ImGui::TextWrapped("Restart the game to apply the selected render resolution.");
+            if (live_render) {
+                std::string list;
+                for (const auto p: LiveRenderPresets()) list+=(list.empty()?"":", ")+std::string(PresetName(p));
+                ImGui::TextWrapped("Available this session — %s. Resizing can pause the game for several seconds.", list.c_str());
+                if (live_fg) ImGui::TextWrapped("Frame generation pauses during changes and resumes when Helix is ready. Game reconstruction leaves it off.");
+                else if (!live) ImGui::TextWrapped("Upscaler and frame generation changes apply after restart.");
+            } else if (live_pending >= 0) ImGui::TextWrapped("Wait for the current change to finish.");
+            else if (live) ImGui::TextWrapped("Upscaler changes apply to this session.");
+            else ImGui::TextWrapped("Changes to the upscaler or frame generation apply after restarting the game to avoid resource allocation failures.");
             ImGui::PopStyleColor();
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("Left / Right: stage change for next launch. Preset and output resolution: game settings in the launcher.");
+            ImGui::TextWrapped(live_render?(live?"Left / Right: change render resolution or upscaler.":
+                "Left / Right: change render resolution."):
+                live?"Left / Right: switch upscaler live. Preset and output: launcher.":
+                "Left / Right: stage change for next launch. Preset and output resolution: game settings in the launcher.");
             ImGui::PopStyleColor();
             ImGui::PopFont();
         }

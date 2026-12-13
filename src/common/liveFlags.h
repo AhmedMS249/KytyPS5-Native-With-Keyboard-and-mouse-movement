@@ -18,6 +18,7 @@ uint32_t Generation();
 int Lookup(const char* name, int fallback);
 // One line (a statistic, a marker) into live.log, with the time.
 void Stat(const char* line);
+void StatOnce(const char* key, const char* line);
 
 // A switch read on a hot path: one relaxed load while nothing changed.
 class Int {

@@ -422,6 +422,12 @@ add_executable(archive_file_tests EXCLUDE_FROM_ALL
 target_link_libraries(archive_file_tests common ZArchive::zarchive)
 target_include_directories(archive_file_tests PRIVATE ${inc_headers})
 
+add_executable(direct_read_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/DirectReadTests.cpp"
+)
+target_link_libraries(direct_read_tests common)
+target_include_directories(direct_read_tests PRIVATE ${inc_headers})
+
 add_executable(trophy_system_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/TrophySystemTests.cpp"
 )
@@ -553,6 +559,13 @@ add_executable(acm_conv_reverb_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(acm_conv_reverb_tests common fmt::fmt)
 target_include_directories(acm_conv_reverb_tests PRIVATE ${inc_headers})
+
+add_executable(audio_propagation_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/AudioPropagationTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/audioPropagation.cpp"
+)
+target_link_libraries(audio_propagation_tests common fmt::fmt)
+target_include_directories(audio_propagation_tests PRIVATE ${inc_headers})
 
 add_executable(ajm_resample_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AjmResampleTests.cpp"
@@ -774,6 +787,7 @@ if(BUILD_TESTING)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME avplayer_nv12 COMMAND $<TARGET_FILE:avplayer_nv12_tests>)
@@ -904,6 +918,7 @@ if(BUILD_TESTING)
 		page_manager_tests
 		build_flags_tests
 		archive_file_tests
+		direct_read_tests
 		trophy_system_tests
 		avplayer_file_tests
 		avplayer_nv12_tests
@@ -942,6 +957,14 @@ if(BUILD_TESTING)
 		playgo_tests
 		psml_tests
 	)
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+		add_executable(gta_render_scale_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/gtaRenderScaleProbeTest.cpp")
+		target_include_directories(gta_render_scale_tests PRIVATE "${KYTY_SOURCE_DIR}")
+		# This test executes x86-64 stubs and checks mmap/mprotect results with assert.
+		target_compile_options(gta_render_scale_tests PRIVATE -UNDEBUG)
+		add_test(NAME gta_render_scale COMMAND $<TARGET_FILE:gta_render_scale_tests>)
+		add_dependencies(kyty_tests gta_render_scale_tests)
+	endif()
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)
 	endif()

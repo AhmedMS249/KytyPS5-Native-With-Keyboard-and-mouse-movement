@@ -41,12 +41,12 @@ internal static class Verification
             Check(KytyBridge.Options.Select(o => o.Id).Distinct().Count() == KytyBridge.Options.Count, "All native setting IDs are unique");
             string[] requiredNativeOptions =
             [
-                "upscale_preset", "archive_reader", "zswap_shrinker", "KYTY_THREAD_LAYOUT",
+                "upscale_preset", "live_graphics", "KYTY_NATIVE_GPU_ACB_CUS_PER_SH", "KYTY_APR_DIRECT", "KYTY_NATIVE_GPU_TRANSLATE_FAST", "KYTY_EVENT_FLAG_WAKE_UNLOCKED", "KYTY_SYNC_FASTPATH", "archive_reader", "zswap_shrinker", "KYTY_THREAD_LAYOUT",
                 "KYTY_AMM_VA_BATCH", "KYTY_NATIVE_GPU_KEPT_REMAP", "KYTY_VBLANK_LEAD_MS", "KYTY_FLIP_RATE",
                 "KYTY_NATIVE_GPU_STREAM_SLICE_DW", "KYTY_NATIVE_GPU_STREAM_SLICE_WORK",
                 "KYTY_NATIVE_GPU_STREAM_SLICE_MS10", "KYTY_NATIVE_GPU_STREAM_YIELD", "KYTY_NATIVE_GPU_CTX_PRIORITY",
             ];
-            Check(KytyBridge.Options.Count == 136 &&
+            Check(KytyBridge.Options.Count == 142 &&
                   requiredNativeOptions.All(id => KytyBridge.Options.Any(o => o.Id == id)),
                 "Complete native settings manifest includes upscaling, memory, and opt-in stream controls");
             Check(KytyBridge.Build(eboot, game.TitleId).Environment["KYTYPS5_ARCHIVE_READER"] == "fast", "Fast archive reader is the default");

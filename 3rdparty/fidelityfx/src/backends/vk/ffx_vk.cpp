@@ -2707,8 +2707,35 @@ FfxErrorCode RegisterResourceVK(
     if (retval >= 64) backendResource->resourceName[63] = '\0';
 #endif
 
-    // the first call of RegisterResource can be identified because
-
+    // Kyty owns the five shared interpolation/flow images until all GPU work
+    // drains. Borrow their immutable views, keeping per-dispatch state and
+    // barriers in the dynamic entry above. No borrowed index enters the
+    // dynamic view ring, so only the shared context destroys these views.
+    const auto& desc = backendResource->resourceDescription;
+    if ((effectContext.effectId == FFX_EFFECT_FRAMEINTERPOLATION || effectContext.effectId == FFX_EFFECT_OPTICALFLOW) &&
+        desc.type == FFX_RESOURCE_TYPE_TEXTURE2D && desc.mipCount == 1 && desc.depth == 1 &&
+        FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_UAV))
+    {
+        for (uint32_t i = 0; i < backendContext->maxEffectContexts; ++i)
+        {
+            const auto& owner = backendContext->pEffectContexts[i];
+            if (!owner.active || owner.effectId != FFX_EFFECT_SHAREDRESOURCES)
+                continue;
+            for (uint32_t j = i * FFX_MAX_RESOURCE_COUNT + 1; j < owner.nextStaticResource; ++j)
+            {
+                const auto& source = backendContext->pResources[j];
+                const auto& original = source.resourceDescription;
+                if (original.type != desc.type || source.imageResource != backendResource->imageResource ||
+                    original.usage != desc.usage || original.format != desc.format || original.mipCount != 1 || original.depth != 1 ||
+                    source.srvViewIndex < 0 || source.uavViewIndex < 0 || source.uavViewCount != 1)
+                    continue;
+                backendResource->srvViewIndex = source.srvViewIndex;
+                backendResource->uavViewIndex = source.uavViewIndex;
+                backendResource->uavViewCount = 1;
+                return FFX_OK;
+            }
+        }
+    }
 
     //////////////////////////////////////////////////////////////////////////
     // Create SRVs and UAVs

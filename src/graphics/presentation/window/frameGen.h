@@ -13,8 +13,9 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
+
+namespace Libs::Graphics { class MasterSemaphore; }
 
 namespace Libs::Graphics::FrameGen {
 
@@ -73,10 +74,14 @@ public:
 	// One frame at `phase` (0 the pair's first frame, 1 its second) into `output` (GENERAL). False when it is not a
 	// usable frame (the first generation after a reset only primes the history).
 	[[nodiscard]] bool Generate(vk::CommandBuffer command, const Target& real, const Target& output, float phase);
-	// Every present: returns the guide sets whose copies have finished (`done(tick)`: that tick completed).
-	void Retire(const std::function<bool(uint64_t)>& done);
+	// Returns guide sets whose copies completed on the scheduler that submitted them.
+	void Retire(MasterSemaphore& timeline);
 	// Drops the history: the next frame starts over (a pause, a skipped frame, a switch).
 	void Reset();
+	// No queued FG submission or held guide remains; checked without a blocking queue wait.
+	[[nodiscard]] bool Quiescent() const;
+	// Release only after the presenter has confirmed every FG submission completed.
+	void ReleaseQuiescent();
 
 	// Diagnostic (KYTY_FRAMEGEN_DUMP): after a Record that returned true, copies `real`, `output` and the guides to
 	// host memory when a dump is due. True: wait for the submission, then DumpWrite.

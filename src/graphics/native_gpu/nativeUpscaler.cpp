@@ -8,7 +8,10 @@
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
+#include "graphics/native_gpu/upscaler/hlxDescriptors.h"
+#include "graphics/native_gpu/upscaler/hlxSkipNote.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
+#include "loader/gtaLiveRender.h"
 #include "loader/systemContent.h"
 #include "graphics/native_gpu/upscaler/titleProfile.h"
 #include "graphics/native_gpu/upscaler/upscalerShaders.h"
@@ -38,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -51,6 +55,7 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <span>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -65,6 +70,7 @@ namespace NativeUpscaler {
 namespace {
 using Libs::Graphics::ShaderTextureResource;
 namespace Prospero = Libs::Graphics::Prospero;
+bool VerifiedGtaGuideTitle();
 bool CalibratedHlxFlags(uint32_t* flags); // (taa_static_v1 calibration; defined with it)
 bool CompositeRouteWanted();               // (the startup-preset composite route; defined with TakeComposite's helpers)
 thread_local bool       t_blocking_reads = false; // a thread that may wait for GemBacking's lock (never the translator)
@@ -139,6 +145,55 @@ std::atomic<int> g_upscaler {0};   // UpscalerKind, set by the settings (menu, f
 std::atomic<int> g_level {-1};     // -1 dynamic, else a level of the 128x72 grid (LevelSize; 16+ below the title's table)
 std::atomic<int> g_preset {0};     // Preset
 std::atomic<int> g_output_h {0};   // HLX output height (1440, 1800); 0 the title's own output
+std::atomic<int> g_yotei_live_level {-1}; // temporary DRS override until the transaction confirms it
+std::atomic<uint64_t> g_live_probe_eop {0}; // GPU-reached flips, not queued requests
+bool YoteiLiveOptIn() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("KYTY_YOTEI_LIVE_RENDER");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    return enabled;
+}
+bool GtaFixedLiveOptIn() {
+    static const bool enabled=[] {
+        const auto* v=std::getenv("KYTY_GTA_LIVE_UPSCALER");
+        const auto* t=std::getenv("KYTY_GTA_LIVE_UPSCALER_TEST");
+        return (v && !std::strcmp(v,"1")) || (t && !std::strcmp(t,"1"));
+    }();
+    return enabled;
+}
+bool LiveSwitchOptIn() {
+    static const bool enabled=[] {
+        const auto* r=std::getenv("KYTY_GTA_LIVE_RENDER");
+        return GtaFixedLiveOptIn() || (r && !std::strcmp(r,"1")) || YoteiLiveOptIn();
+    }();
+    return enabled;
+}
+const char* YoteiRoundTripTrigger() {
+    static const char* const path=std::getenv("KYTY_YOTEI_LIVE_RENDER_TEST");
+    return path && path[0]=='/' ? path : nullptr;
+}
+bool RenderBindingTraceEnabled() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("KYTY_LIVE_RENDER_TRACE");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    return enabled;
+}
+enum class LivePhase { Idle, FgDrain, Drain, Retire, NativeGap, Starting, Failed, Resize, Confirm };
+std::atomic<LivePhase> g_live_phase{LivePhase::Idle};
+// One publish operation for the height and backend, so the render thread cannot see half a request.
+constexpr uint32_t kNoLiveRequest = 0;
+constexpr uint32_t kLiveBackendMask = 0xff;
+std::atomic<uint32_t> g_live_request{kNoLiveRequest}; // height in the high bits, backend + 1 in the low byte
+uint32_t EncodeLiveRequest(UpscalerKind backend, uint32_t height = 0) {
+    return (height << 8u) | (static_cast<uint32_t>(backend) + 1u);
+}
+int LiveBackend(uint32_t request) { return static_cast<int>(request & kLiveBackendMask) - 1; }
+std::atomic<uint32_t> g_live_render_confirmed{0}; // (w << 16) | h confirmed on the GPU, 0 none
+std::atomic<int>      g_live_render_result{0};    // last render request: 1 confirmed, -1 refused/failed, 0 none
+std::atomic<int>      g_live_render_reason{0};    // GtaLiveRender::RejectReason, or -1 timeout / -2 GPU mismatch
+
 std::atomic<bool> g_hlx_reset {true}; // the next HLX frame starts a new history (activation, resolution change)
 // KYTY_NATIVE_UPSCALER: test modes (probe/roundtrip/passthrough) fix the mode; "hlx" only sets the initial choice.
 Mode EnvMode() {
@@ -162,7 +217,10 @@ Mode GetMode() {
 		return env;
 	}
 	const int u = g_upscaler.load(std::memory_order_relaxed);
-	return u == static_cast<int>(UpscalerKind::Hlx) || u == static_cast<int>(UpscalerKind::HlxDlss) ? Mode::Hlx : Mode::Off;
+	return u == static_cast<int>(UpscalerKind::Hlx) || u == static_cast<int>(UpscalerKind::HlxDlss) ||
+	               u == static_cast<int>(UpscalerKind::HlxFull)
+	           ? Mode::Hlx
+	           : Mode::Off;
 }
 // Last seen per frame, for the menu's status line.
 std::atomic<uint32_t> g_last_render {0}, g_last_output {0}; // (w << 16) | h
@@ -182,13 +240,30 @@ const char* ModeName(Mode m) {
 	}
 }
 
+const char* UpscalerLogPath() {
+	static const char* path = [] {
+		const char* p = std::getenv("KYTY_NATIVE_UPSCALER_LOG");
+		return p && *p ? p : nullptr;
+	}();
+	return path;
+}
+bool HlxTimingWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_HLX_TIMING");
+		return v && v[0] == '1';
+	}();
+	return on;
+}
+bool UpscalerDiagnosticsWanted() {
+	return UpscalerLogPath() || HlxTimingWanted();
+}
+
 void LogJson(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void LogJson(const char* fmt, ...) {
-	static const bool hlx_timing = std::getenv("KYTY_HLX_TIMING") != nullptr;
-	if (Common::QuietPlay() && !hlx_timing) return; // KYTY_HLX_TIMING: the hand-off statistics also in quiet play
+	if (Common::QuietPlay() && !UpscalerDiagnosticsWanted()) return;
 	static std::mutex m;
 	static FILE*      f = [] {
-        const char* p = std::getenv("KYTY_NATIVE_UPSCALER_LOG");
+		const char* p = UpscalerLogPath();
         return p != nullptr ? std::fopen(p, "a") : nullptr;
 	}();
 	char    buf[8192];
@@ -261,15 +336,18 @@ struct KfdBuffer {
 	int      fd     = -1;
 	uint64_t va = 0, kfd = 0, size = 0;
 	uint8_t* cpu = nullptr;
-	bool     Create(uint64_t bytes, bool uncached) {
+	bool     Create(uint64_t bytes, bool uncached, bool map_cpu = true) {
 		auto* gem = Libs::LibKernel::Memory::GetGemBacking();
 		if (gem == nullptr || !gem->CreateKfdBuffer(bytes, uncached, &handle, &fd, &va, &kfd)) {
 			return false;
 		}
 		size = bytes;
+		if (!map_cpu) return true;
 		void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 		if (p == MAP_FAILED) {
 			LogJson("{\"event\":\"error\",\"what\":\"mmap staging\",\"errno\":%d}", errno);
+			gem->FreeKfdBuffer(handle, fd, kfd);
+			*this = {};
 			return false;
 		}
 		cpu = static_cast<uint8_t*>(p);
@@ -324,9 +402,15 @@ constexpr uint64_t kCompositeWideBytes  = 320;
 constexpr uint64_t kCodeDespeckle4G = 0x20000; // second-brightest neighbour clamp
 constexpr uint64_t kCodeGlintTaa = 0x20400; // pre-bloom ranked clamp and exposure copy
 constexpr uint64_t kControlSize = 0x21000;
-// (2026-11-28) Early guides: the TAA pass's depth/motion copies into HLX's regions, three 64-byte tables per slot.
+// Early TAA and final composite IDs advance independently. Never let a queued
+// composite overwrite an early dispatch's descriptors before the GPU reads them.
+// Per early slot: FG (128), HLX depth/motion (128), history mask (64).
+constexpr uint64_t kEarlyStride = 320;
+constexpr uint64_t kCodeHlxFgGuides = 0x17a00;
+static_assert(kCodeFgHudless + sizeof(k_upscaler_fg_hudless) <= kCodeHlxFgGuides);
+static_assert(kCodeHlxFgGuides + sizeof(k_upscaler_hlx_fg_guides) <= kTransparentUi);
 constexpr uint64_t kEarlyTables  = 0xB000;
-static_assert(kTables + kSlots * kTablesPerSlot * 64u <= kEarlyTables && kEarlyTables + kSlots * 192u <= kFlags);
+static_assert(kTables + kSlots * kTablesPerSlot * 64u <= kEarlyTables && kEarlyTables + kSlots * kEarlyStride <= kFlags);
 
 struct Region {
 	uint64_t offset = 0, bytes = 0;
@@ -334,7 +418,7 @@ struct Region {
 };
 
 struct Device {
-	std::atomic<int>       state {0}; // 0 none, 1 allocating (own thread), 2 ready, -1 failed
+	std::atomic<int>       state {0}; // 0 none, 1 allocating, 2 ready, -1 failed, -2 cleanup failed
 	bool                   ok = false;
 	KfdBuffer              control, staging;
 	std::array<Region, kResCount> region {}; // by Res; kExposure unused
@@ -434,7 +518,7 @@ struct WireDone {
 };
 constexpr size_t kWireDoneV1 = offsetof(WireDone, gpu_ts_begin); // a helper without the clocks
 bool WireDoneSize(ssize_t got) { return got == static_cast<ssize_t>(sizeof(WireDone)) || got == static_cast<ssize_t>(kWireDoneV1); }
-int g_hlx = -1; // connected socket
+std::atomic<int> g_hlx {-1}; // connected socket
 // KYTY_HLX_EARLY_RELEASE=1: on the helper's "submitted" note the boundary's rest goes to the GPU at once, its CS waiting in
 // the kernel for the helper's job (the fence on the shared output image, DMA_BUF_IOCTL_EXPORT_SYNC_FILE), instead of
 // after the helper's Done and two CPU wake-ups. A dup of the output image's dma-buf; -1 when off.
@@ -461,10 +545,131 @@ bool EarlyReleaseWanted() {
 // vkd3d pools and the networks keep it), a switch to the title's FSR3 or an HLX failure stops it: it never holds
 // two networks, and nothing when HLX is not in use.
 pid_t                 g_hlx_pid = 0;
-std::vector<uint64_t> g_hlx_imports;              // KFD handles of the imported shared textures
+struct HlxImport { uint64_t handle; bool mapped; };
+std::vector<HlxImport> g_hlx_imports; // includes a partial import until startup rollback
 std::atomic<int>      g_hlx_backend {-1};         // the network the running helper serves (-1: none yet)
 std::atomic<bool>     g_hlx_retire {false};       // stop the helper once no HLX frame is in flight
 std::atomic<double>   g_hlx_last_release {0.0};   // when the last HLX boundary was released (its unpack follows)
+std::atomic<int64_t>  g_hlx_spawn_time {0};       // when SpawnHlxServer started the running helper (time(), 0: not by us)
+
+// HLX FSR 4's running shader set when HelixSR's skip list made it leave out one it tries first (HlxSkip::Note, e.g.
+// "tier 1 (skip list)": GTA VI 10.4 instead of 5.0 ms a frame), for the menu's status line. Read from HLX_FSR.log next to
+// the DLL once per helper start, right after the layout reply (the context exists then, and the log's line with it);
+// a log not yet written for this start (older than the spawn) or without a running tier is looked at again from Status()
+// at most every 3 s, kHlxTierTries times in all. Cleared when the helper stops. Never on the frame path.
+// (This tree: one helper serves both networks and the PS menu switches them live, so a helper spawned for DLSS arms
+// the read the first time Status() sees it serving HLX FSR 4; the spawn-time check still skips an older log.)
+constexpr int kHlxTierTries = 10;
+std::mutex    g_hlx_tier_mutex;
+std::string   g_hlx_tier_note;          // empty: tier 0, no skip list, or not known
+int           g_hlx_tier_tries = 0;     // reads left for this helper start
+double        g_hlx_tier_next  = 0.0;
+bool          g_hlx_tier_armed = false; // reads were started for this helper
+// Caller holds g_hlx_tier_mutex.
+void HlxTierRead() {
+	g_hlx_tier_tries = std::max(g_hlx_tier_tries - 1, 0);
+	g_hlx_tier_next  = MonoSec() + 3.0;
+	const char* home = std::getenv("KYTY_HLX_HOME");
+	if (home == nullptr) {
+		g_hlx_tier_tries = 0;
+		return;
+	}
+	const std::string path = std::string(home) + "/dlls/hlx/HLX_FSR.log";
+	struct stat       st {};
+	if (stat(path.c_str(), &st) != 0 || static_cast<int64_t>(st.st_mtime) < g_hlx_spawn_time.load()) {
+		return; // none yet, or a previous load's
+	}
+	const HlxSkip::LogFacts f = HlxSkip::Parse(HlxSkip::ReadTail(path.c_str()));
+	if (f.active_tier < 0) {
+		return;
+	}
+	g_hlx_tier_tries = 0;
+	g_hlx_tier_note  = HlxSkip::Note(f);
+	std::string set, skipped;
+	for (char c: f.active_set.substr(0, 64)) set += (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '_' || c == '.') ? c : '?';
+	for (int t: f.skipped) skipped += (skipped.empty() ? "" : ",") + std::to_string(t);
+	LogJson("{\"event\":\"hlx_tier\",\"tier\":%d,\"set\":\"%s\",\"skip_list\":[%s]}", f.active_tier, set.c_str(), skipped.c_str());
+}
+void HlxTierStart() { // a helper serving HLX FSR 4 is connected
+	std::lock_guard lock(g_hlx_tier_mutex);
+	g_hlx_tier_note.clear();
+	g_hlx_tier_tries = kHlxTierTries;
+	g_hlx_tier_armed = true;
+	HlxTierRead();
+}
+void HlxTierStop() {
+	std::lock_guard lock(g_hlx_tier_mutex);
+	g_hlx_tier_note.clear();
+	g_hlx_tier_tries = 0;
+	g_hlx_tier_armed = false;
+}
+std::string HlxTierNote() { // from Status() (the menu) while HLX FSR 4 is chosen, never per frame
+	std::lock_guard lock(g_hlx_tier_mutex);
+	if (!g_hlx_tier_armed && g_hlx >= 0) { // (a live switch from DLSS on a running helper: its FSR 4 context loads now)
+		g_hlx_tier_armed = true;
+		g_hlx_tier_tries = kHlxTierTries;
+		g_hlx_tier_next  = 0.0;
+	}
+	if (g_hlx_tier_tries > 0 && MonoSec() >= g_hlx_tier_next) {
+		HlxTierRead();
+	}
+	return g_hlx_tier_note;
+}
+
+// KYTY_UPSCALER_FIT=1 (default off; upscaler memory diet, upscaler-memory-diet.md): the six shared textures, and with
+// them every server's context (all three size theirs from the layout), take the job's extents instead of
+// max(extent, output, 3840x2160): inputs the title's own render target (a dynamic-resolution title moves its viewport
+// inside it), the output its output target. Measured, no game (native_fsr3_bench, 2026-12-12): FSR 3.1 (Kyty)
+// 706 -> 334 MiB, HLX FSR 4 677 -> 477 MiB for Demon's Souls' 2560x1440 job.
+// A later frame larger than the layout keeps the title's own output (as without the switch) and is counted; after
+// kFitMisses consecutive ones the server is retired (TeardownHlx frees everything first) and the next invocation sets
+// it up again at max(old, needed), rounded up to the 128x72 grid. Grows only, never shrinks; after kFitMaxGrows grows the
+// next one takes the layout the switch replaces, so the worst case is today's memory.
+bool FitOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_UPSCALER_FIT");
+		return v != nullptr && v[0] != '\0' && v[0] != '0';
+	}();
+	return on;
+}
+constexpr int         kFitMisses = 8, kFitMaxGrows = 2;
+std::atomic<uint32_t> g_fit_need_in {0};   // (w << 16) | h: the input capacity a grow asks for (0: none)
+std::atomic<uint32_t> g_fit_need_out {0};  // the same for the output
+std::atomic<int>      g_fit_misses {0};    // consecutive invocations a too-small layout kept the title's output
+std::atomic<int>      g_fit_grows {0};     // grows requested this session
+std::atomic<bool>     g_fit_full {false};  // past kFitMaxGrows: the layout without the switch
+std::atomic<bool>     g_fit_out_extent {false}; // the output region took the output target's extent (no output setting)
+uint32_t FitRound(uint32_t v, uint32_t step) {
+	return std::min<uint32_t>(8192, (v + step - 1) / step * step);
+}
+void FitRaise(std::atomic<uint32_t>& need, uint32_t w, uint32_t h) {
+	uint32_t old = need.load();
+	for (;;) {
+		const uint32_t nw = std::max(old >> 16u, FitRound(w, 128)), nh = std::max(old & 0xffffu, FitRound(h, 72));
+		const uint32_t v  = (nw << 16u) | nh;
+		if (v == old || need.compare_exchange_weak(old, v)) return;
+	}
+}
+void FitFitted() {
+	if (FitOn()) g_fit_misses.store(0, std::memory_order_relaxed);
+}
+long MemAvailableMiB(); // (below)
+void RequestHlxRetirement(); // (below)
+// A frame the layout is too small for: `w`x`h` is what the region would need (`output`: the output region).
+void FitMisfit(bool output, uint32_t w, uint32_t h, uint32_t have_w, uint32_t have_h) {
+	if (!FitOn() || g_fit_full.load() || g_hlx_retire.load()) return;
+	FitRaise(output ? g_fit_need_out : g_fit_need_in, w, h);
+	if (g_fit_misses.fetch_add(1) + 1 < kFitMisses) return;
+	g_fit_misses.store(0);
+	const int grows = g_fit_grows.fetch_add(1) + 1;
+	if (grows > kFitMaxGrows) g_fit_full.store(true);
+	LogJson("{\"event\":\"upscaler_fit_grow\",\"region\":\"%s\",\"need\":[%u,%u],\"had\":[%u,%u],\"grow\":%d,\"full_layout\":%d,"
+	        "\"available_mib\":%ld}",
+	        output ? "output" : "inputs", w, h, have_w, have_h, grows, g_fit_full.load() ? 1 : 0, MemAvailableMiB());
+	// TeardownHlx between frames; the next invocation runs InitDevice with the new needs. Through RequestHlxRetirement:
+	// the worker sleeps until notified, and a misfit frame queues it no work that would wake it.
+	RequestHlxRetirement();
+}
 
 // Maps one of the server's shared textures (a DMA-BUF of RADV's) into this process's GPU VM through
 // KFD, far above Kyty's own KFD allocations, and builds its T# from the image descriptor RADV keeps in
@@ -518,11 +723,12 @@ bool ImportTexture(int fd, uint64_t va, uint64_t size, uint32_t format, uint32_t
 	m.handle               = a.handle;
 	m.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
 	m.n_devices            = 1;
-	if (ioctl(kfd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &m) != 0) {
+	const int mapped = ioctl(kfd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &m);
+	g_hlx_imports.push_back({a.handle, m.n_success == 1});
+	if (mapped != 0 || m.n_success != 1) {
 		LogJson("{\"event\":\"error\",\"what\":\"kfd map imported\",\"errno\":%d}", errno);
 		return false;
 	}
-	g_hlx_imports.push_back(a.handle);
 	t.fields[0] = static_cast<uint32_t>(va >> 8u);
 	t.fields[1] = (t.fields[1] & ~0xffu) | static_cast<uint32_t>((va >> 40u) & 0xffu);
 	*out        = t;
@@ -532,10 +738,25 @@ bool ImportTexture(int fd, uint64_t va, uint64_t size, uint32_t format, uint32_t
 	return true;
 }
 
+// HLX FSR 4 Full (UpscalerKind::HlxFull): the DLL and its hlx_fsr4.ini (DeepReuse) from the HelixSR release's HelixSR
+// Scaler folder, in dlls/hlx-full/ (kytyps5-run.sh hlx_full_setup, the beta packaging's HelixSR import). A release or
+// import without it: no such DLL, the upscaler is not offered and a request for it falls back to HLX FSR 4. Checked
+// once a run (both unpack before the game).
+bool HlxFullMissing() {
+	static const bool missing = [] {
+		const char* home = std::getenv("KYTY_HLX_HOME");
+		return home == nullptr || access((std::string(home) + "/dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll").c_str(), R_OK) != 0;
+	}();
+	return missing;
+}
+// The FSR 4 DLL the last spawned helper was given: HLX FSR 4 Full's (1) or HLX FSR 4's (0); -1 none yet. The helper loads
+// it once, so a helper given the other one is retired (Decide) while it is connected.
+std::atomic<int> g_hlx_spawned_full {-1};
+
 // Starts helper/hlx_server.exe.so under the validated Proton 11.0 runtime (the server checks its Wine version
 // itself). Paths: KYTY_HLX_HOME (the experiment directory: helper/, dlls/hlx/, wine-prefix/, cache/) and
 // KYTY_HLX_PROTON. The server exits when this process closes the socket.
-std::string SpawnHlxServer() {
+std::string SpawnHlxServer(UpscalerKind backend) {
 	const char* home   = std::getenv("KYTY_HLX_HOME");
 	const char* proton = std::getenv("KYTY_HLX_PROTON");
     if (!home || !*home || !proton || !*proton) {
@@ -546,14 +767,24 @@ std::string SpawnHlxServer() {
     const std::string w = std::string(proton) + "/bin/wine";
 	const char*       run  = std::getenv("XDG_RUNTIME_DIR");
 	const std::string sock = std::string(run != nullptr ? run : "/tmp") + "/kyty-hlx-" + std::to_string(getpid()) + ".sock";
-	std::string       dll  = "Z:" + h + "/dlls/hlx/amd_fidelityfx_upscaler_dx12.dll";
+	// HLX FSR 4 Full: the same helper, wire and FidelityFX calls as HLX FSR 4, its own DLL. The helper looks for a Vulkan
+	// DLL next to it (amd_fidelityfx_upscaler_vk.dll; Full ships none) and otherwise runs the D3D12 DLL on vkd3d-proton.
+	// KYTY_HLX_VK_DLL (a forced Vulkan FSR 4 DLL) is not passed on then: it would run HLX FSR 4 under Full's name.
+	const bool full = backend == UpscalerKind::HlxFull;
+	g_hlx_spawned_full.store(full ? 1 : 0);
+	std::string       dll  = "Z:" + h + (full ? "/dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll" : "/dlls/hlx/amd_fidelityfx_upscaler_dx12.dll");
 	for (char& c: dll) {
 		if (c == '/') c = '\\';
 	}
+	LogJson("{\"event\":\"hlx_spawn_dll\",\"fsr4_dll\":\"%s\"}", full ? "hlx-full" : "hlx");
 	std::vector<std::string> env;
 	for (char** e = environ; *e != nullptr; e++) {
 		const std::string_view entry = *e;
+		if (full && entry.starts_with("KYTY_HLX_VK_DLL=")) {
+			continue;
+		}
 		if (entry.starts_with("WINE") || entry.starts_with("KYTY_HLX_SOCKET=") ||
+		    entry.starts_with("KYTY_UPSCALER=") ||
 		    entry.starts_with("ENABLE_GAMESCOPE_WSI=") || entry.starts_with("DISABLE_GAMESCOPE_WSI=") ||
 		    entry.starts_with("GAMESCOPE_LIMITER_FILE=") || entry.starts_with("GAMESCOPE_WAYLAND_DISPLAY=") ||
 		    entry.starts_with("vk_xwayland_wait_ready=")) {
@@ -571,6 +802,12 @@ std::string SpawnHlxServer() {
 	env.push_back("VKD3D_SHADER_CACHE_PATH=" + h + "/cache/hlx-game/vkd3d");
 	env.push_back("MESA_SHADER_CACHE_DIR=" + h + "/cache/hlx-game/mesa");
 	env.push_back("KYTY_HLX_SOCKET=" + sock);
+	// The launcher environment describes the initial choice, not a later PS-menu
+	// switch. The helper uses this value for Vulkan queue selection, backend
+	// probing and prewarming before the first wire frame arrives.
+	const char* backend_key = backend == UpscalerKind::HlxDlss ? "hlx_dlss_e" : "hlx_fsr4";
+	env.emplace_back(std::string("KYTY_UPSCALER=") + backend_key);
+	LogJson("{\"event\":\"hlx_spawn_backend\",\"backend\":\"%s\"}", backend_key);
 	std::string        exe  = h + "/helper/hlx_server.exe.so";
 	std::string dlss = "Z:" + h + "/dlls/hlx-dlss/helixsr.dll", ngx = "Z:" + h + "/logs/ngx";
 	for (char& c: dlss) {
@@ -590,7 +827,7 @@ std::string SpawnHlxServer() {
 	// oom_score_adj needs no privilege.)
 	std::string sh = "/bin/sh", script = "echo 1000 > /proc/self/oom_score_adj; exec \"$0\" \"$@\"", dash_c = "-c";
 	std::vector<char*> argv = {sh.data(), dash_c.data(), script.data(), const_cast<char*>(w.c_str()), exe.data(), dll.data(), dlss.data(), nullptr};
-	const std::string log = (Common::QuietPlay() && std::getenv("KYTY_HLX_TIMING") == nullptr)
+	const std::string log = (Common::QuietPlay() && !UpscalerDiagnosticsWanted())
 	                            ? "/dev/null"
 	                            : h + "/logs/hlx_server-" + std::to_string(getpid()) + ".log";
 	posix_spawn_file_actions_t fa;
@@ -599,6 +836,7 @@ std::string SpawnHlxServer() {
 	posix_spawn_file_actions_adddup2(&fa, 1, 2);
 	pid_t      pid = 0;
 	LogJson("{\"event\":\"hlx_startup\",\"phase\":\"spawn\"}");
+	g_hlx_spawn_time.store(static_cast<int64_t>(std::time(nullptr))); // (HlxTierRead: HLX_FSR.log of this load only)
 	const int  r   = posix_spawn(&pid, sh.c_str(), &fa, nullptr, argv.data(), envp.data());
 	posix_spawn_file_actions_destroy(&fa);
 	g_hlx_pid = r == 0 ? pid : 0;
@@ -647,7 +885,7 @@ bool WarmHlxDlss(int socket, const WireLayout& layout) {
 	return ok;
 }
 
-bool ConnectHlx(uint64_t total, bool warm_dlss) {
+bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss) {
 	g_server_state = 1;
 	struct Result {
 		bool ok = false;
@@ -655,14 +893,16 @@ bool ConnectHlx(uint64_t total, bool warm_dlss) {
 	} result;
 	std::string spawned;
 	const char* path = std::getenv("KYTY_HLX_SOCKET"); // a server started by the launcher
+	g_hlx_spawn_time.store(0);                          // (SpawnHlxServer sets it for its own)
 	if (path == nullptr) {
-		spawned = SpawnHlxServer();
+		spawned = SpawnHlxServer(backend);
 		if (spawned.empty()) {
 			return false;
 		}
 		path = spawned.c_str();
 	}
 	int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (s < 0) return false;
 	sockaddr_un addr {};
 	addr.sun_family = AF_UNIX;
 	std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
@@ -706,7 +946,7 @@ bool ConnectHlx(uint64_t total, bool warm_dlss) {
 		return false;
 	}
 	WireLayoutReply rep {};
-	char            ctl[CMSG_SPACE(sizeof(int) * 6)] {};
+	alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int) * 6)] {};
 	iovec           io {&rep, sizeof(rep)};
 	msghdr          m {};
 	m.msg_iov        = &io;
@@ -719,12 +959,8 @@ bool ConnectHlx(uint64_t total, bool warm_dlss) {
 	do {
 		received = recvmsg(s, &m, MSG_CMSG_CLOEXEC);
 	} while (received < 0 && errno == EINTR);
-	if (received == sizeof(rep) && rep.magic == kLayoutMagic && rep.status == 0) {
-		if (auto* c = CMSG_FIRSTHDR(&m); c != nullptr && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(fds))) {
-			std::memcpy(fds, CMSG_DATA(c), sizeof(fds));
-			got = true;
-		}
-	}
+	got = received >= 0 && TakeHlxDescriptors(m, fds) && received == sizeof(rep) &&
+	      rep.magic == kLayoutMagic && rep.status == 0;
 	LogJson("{\"event\":\"hlx_startup\",\"phase\":\"layout_reply\",\"ok\":%d}", got ? 1 : 0);
 	if (got && warm_dlss) {
 		got = WarmHlxDlss(s, l);
@@ -757,6 +993,9 @@ bool ConnectHlx(uint64_t total, bool warm_dlss) {
 	}
 	LogJson("{\"event\":\"hlx_startup\",\"phase\":\"textures_imported\"}");
 	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\"}", l.flags);
+	if (backend == UpscalerKind::Hlx) {
+		HlxTierStart(); // (HLX FSR 4 only: DLSS has no tiers; a DLSS helper switched live to FSR 4 arms in HlxTierNote)
+	}
 	result.ok = true;
 	return true;
 }
@@ -799,6 +1038,7 @@ bool EnsureControl() {
 	std::memcpy(control.cpu + kCodeDespeckle4G, k_upscaler_despeckle4g, sizeof(k_upscaler_despeckle4g));
 	std::memcpy(control.cpu + kCodeGlintTaa, k_upscaler_despeckle4gs, sizeof(k_upscaler_despeckle4gs));
 	static_assert(sizeof(k_upscaler_fg_guides) <= 0x800);
+	std::memcpy(control.cpu + kCodeHlxFgGuides, k_upscaler_hlx_fg_guides, sizeof(k_upscaler_hlx_fg_guides));
 	std::memcpy(control.cpu + kCodeFgGuides, k_upscaler_fg_guides, sizeof(k_upscaler_fg_guides));
 	static_assert(sizeof(k_upscaler_scale4_a0) <= 0x1000 && kCodeScale4A0 + 0x1000 <= kControlSize);
 	std::memcpy(control.cpu + kCodeScale4A0, k_upscaler_scale4_a0, sizeof(k_upscaler_scale4_a0));
@@ -836,6 +1076,19 @@ bool InitDevice(const Snapshot& s) {
 	// up to 4K): its network and its output texture at that size, scaled into the title's 4K output (scale4_a0).
 	const auto target = TargetSize();
 	uint64_t   at     = 0;
+	// KYTY_UPSCALER_FIT: job-sized extents (FitOn); at_full is what the layout without the switch would take (the log).
+	const bool     fit      = FitOn() && GetMode() == Mode::Hlx && !g_fit_full.load();
+	const uint32_t need_in  = g_fit_need_in.load(), need_out = g_fit_need_out.load();
+	uint64_t       at_full  = 0;
+	auto           fit_size = [](auto& r, uint32_t w, uint32_t h, uint32_t need) {
+		r.w = std::max<uint32_t>(w, need >> 16u);
+		r.h = std::max<uint32_t>(h, need & 0xffffu);
+	};
+	auto full_bytes = [&](uint32_t w, uint32_t h, uint32_t bpp) {
+		const uint32_t pitch = ((w * bpp + 255u) & ~255u) / bpp;
+		at_full              = (at_full + static_cast<uint64_t>(pitch) * h * bpp + 0xffffu) & ~0xffffull;
+	};
+	g_fit_out_extent.store(false); // (set below only when this layout's output took the target's extent)
 	for (unsigned i = 0; i < kResCount; i++) {
 		// A TAA title supplies no reactive / composition masks: HLX gets its own, cleared every frame (clear1.s).
 		const bool mask = GetMode() == Mode::Hlx && Prof().taa && (i == kReactive || i == kComposition) && !s.res[i].present;
@@ -856,6 +1109,9 @@ bool InitDevice(const Snapshot& s) {
 				r.w = 1;
 				r.h = 1;
 			}
+			full_bytes(r.w, r.h, 1);
+			// (a 1x1 mask means "no mask" to the helper: only a colour-sized one takes the colour's extent)
+			if (fit && !fixed && r.w > 1) fit_size(r, s.res[kColor].t.Width5() + 1u, s.res[kColor].t.Height5() + 1u, need_in);
 			r.format = 1; // 8_UNORM
 			r.bpp    = 1;
 			r.pitch  = ((r.w * r.bpp + 255u) & ~255u) / r.bpp;
@@ -870,6 +1126,7 @@ bool InitDevice(const Snapshot& s) {
 			r.w = std::max<uint32_t>(r.w, 3840);
 			r.h = std::max<uint32_t>(r.h, 2160);
 		}
+		const uint32_t base_w = r.w, base_h = r.h; // (before a preset or the output setting sizes it)
 		if (fixed && i != kOutput) {
 			r.w = level.first;
 			r.h = level.second;
@@ -883,17 +1140,39 @@ bool InitDevice(const Snapshot& s) {
 		// through their real descriptors, avoiding a redundant 32 MiB at maximum resolution.
 		if (Prof().taa_raster && i == kMotion && r.format == 71u) r.format = 29u;
 		r.bpp    = BytesPerElement(r.format);
+		full_bytes(r.w, r.h, r.bpp);
+		// A final-composite route (GTA VI, etc.) reconstructs at TargetSize(), not the intermediate
+		// TAA descriptor's render-sized extent. This is also true when TargetSize() equals base_w/base_h
+		// (the default 4K output); comparing extents alone cannot detect an explicit reconstruction target.
+		const bool composite_output = i == kOutput && Prof().taa_startup_presets && Prof().taa_composite_hash != 0 &&
+		                              level.first != 0 && target.first != 0 && target.second != 0;
+		if (composite_output && GetMode() == Mode::Hlx) {
+			r.w = target.first;
+			r.h = target.second;
+		}
+		// FIT may shrink a genuine title output extent, never a final-composite reconstruction target.
+		if (fit && !composite_output && (r.w == base_w && r.h == base_h) && !(fixed && i != kOutput)) {
+			fit_size(r, s.res[i].t.Width5() + 1u, s.res[i].t.Height5() + 1u, i == kOutput ? need_out : need_in);
+			if (i == kOutput) g_fit_out_extent.store(true);
+		}
 		r.pitch  = ((r.w * r.bpp + 255u) & ~255u) / r.bpp;
 		r.offset = at;
 		r.bytes  = static_cast<uint64_t>(r.pitch) * r.h * r.bpp;
 		at       = (at + r.bytes + 0xffffu) & ~0xffffull;
 	}
+	if (fit) {
+		LogJson("{\"event\":\"upscaler_fit\",\"bytes\":%llu,\"bytes_without\":%llu,\"saved_mib\":%.1f,\"color\":[%u,%u],\"output\":[%u,%u],"
+		        "\"output_from_extent\":%d,\"grows\":%d}",
+		        static_cast<unsigned long long>(at), static_cast<unsigned long long>(at_full),
+		        (static_cast<double>(at_full) - static_cast<double>(at)) / 1048576.0, g_dev.region[kColor].w, g_dev.region[kColor].h,
+		        g_dev.region[kOutput].w, g_dev.region[kOutput].h, g_fit_out_extent.load() ? 1 : 0, g_fit_grows.load());
+	}
 	if (GetMode() == Mode::Off) {
 		at = 0; // frame generation alone: its guide buffer is its own (FgInit)
 	} else if (GetMode() == Mode::Hlx) {
-		const bool warm_dlss = fixed && Prof().taa_startup_presets &&
-		                       g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss);
-		if (at == 0 || !ConnectHlx(at, warm_dlss)) {
+		const auto backend = static_cast<UpscalerKind>(g_upscaler.load());
+		const bool warm_dlss = fixed && Prof().taa_startup_presets && backend == UpscalerKind::HlxDlss;
+		if (at == 0 || !ConnectHlx(at, backend, warm_dlss)) {
 			LogJson("{\"event\":\"error\",\"what\":\"hlx server\",\"bytes\":%llu}", static_cast<unsigned long long>(at));
 			return false;
 		}
@@ -1100,6 +1379,15 @@ struct Work {
 std::mutex              g_work_mutex;
 std::condition_variable g_work_cv;
 std::deque<Work>        g_work;
+void StartWorker();
+void RequestHlxRetirement() {
+	StartWorker(); // an initialized helper may never have received a frame
+	{
+		std::lock_guard lock(g_work_mutex);
+		g_hlx_retire.store(true, std::memory_order_release);
+	}
+	g_work_cv.notify_one();
+}
 bool HlxPrerecordWanted() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_HLX_PRERECORD");
@@ -1355,8 +1643,21 @@ MemState ReadMemState(bool gpu) {
 // A GPU-buffer allocation of `need_mib` would stay below the ceiling with a margin (unknown: assumed fine).
 // Frame generation's GPU memory: kFgGpuMiB, and the HUD-less frames when the profile has them (three 4K slots in GTT
 // and the presenter's copy: ~135 MB).
+// Live GTA FG lazily allocates fixed 1080p working buffers. Off drains the exact FG work and
+// releases private allocations outside the translator lock. Other titles keep their lifetime policy.
+bool LiveFrameGenOptIn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN_LIVE");
+		return v != nullptr && std::strcmp(v, "1") == 0 && VerifiedGtaGuideTitle();
+	}();
+	return on;
+}
+// Keep the verified 1080p interpolation size stable throughout a live GTA session.
+// Guide packing retains the actual render extent, jitter and motion scale; no Helix input changes.
+uint32_t LiveFgLines() { return 1080u; }
 // Opt-in guide capacity for the lightweight-FG experiment. Leave other titles' defaults unchanged.
 uint32_t FgGuideLimit() {
+    if (LiveFrameGenOptIn()) return LiveFgLines();
     static const uint32_t lines = [] {
         const char* v = std::getenv("KYTY_FRAMEGEN_GUIDE_HEIGHT");
         const unsigned n = v != nullptr ? static_cast<unsigned>(std::atoi(v)) : 720u;
@@ -1372,6 +1673,7 @@ bool FgStrictHudless() {
     return on && Prof().taa_hl_rgba8;
 }
 uint32_t FgWorkingHeight() {
+	if (LiveFrameGenOptIn()) return LiveFgLines();
 	static const uint32_t h = [] {
 		const char* v = std::getenv("KYTY_FRAMEGEN_WORKING_HEIGHT");
 		const unsigned n = v != nullptr ? static_cast<unsigned>(std::atoi(v)) : 0u;
@@ -1395,7 +1697,7 @@ void SetFgStatus(const std::string& s) {
 	g_fg_status = s;
 }
 struct FgState {
-	std::atomic<int>                      state {0}; // 0 none, 1 allocating (own thread), 2 ready, -1 failed
+	std::atomic<int>                      state {0}; // 0 none, 1 allocating, 2 ready, 3 draining, 4 reclaiming, -1 alloc failed, -2 reclaim failed
 	KfdBuffer                             buf;
 	uint32_t                              cap_w = 0, cap_h = 0, pitch = 0; // per plane; pitch in 4-byte elements
 	uint64_t                              plane_bytes = 0;
@@ -1443,10 +1745,16 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 	}
 	// Planes are 1/factor of the render size with factor = ceil(height / 720): never more than 720 lines, and
 	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up).
-	const uint32_t rw = std::clamp<uint32_t>(render_w, 64, 8192), rh = std::clamp<uint32_t>(render_h, 64, 8192);
+	const uint32_t rw = std::clamp<uint32_t>(render_w, 64, 8192);
+	const uint32_t rh = std::clamp<uint32_t>(render_h, 64, 8192);
 	const uint32_t lines = GuideLines(); // (720; GTA VI 1080 while calibrating: full-resolution planes for the image-measured jitter)
 	g_fg.cap_h       = std::min<uint32_t>(rh, lines);
 	g_fg.cap_w       = std::min<uint32_t>(rw, static_cast<uint32_t>((static_cast<uint64_t>(lines) * rw + rh - 1) / rh) + 2);
+	if (LiveFrameGenOptIn() && !Calibrating()) {
+		const auto factor = FrameGenGuard::GuideFactor(rh, lines);
+		g_fg.cap_w = FrameGenGuard::PackedExtent(rw, factor);
+		g_fg.cap_h = FrameGenGuard::PackedExtent(rh, factor);
+	}
 	g_fg.pitch       = ((g_fg.cap_w * 4u + 255u) & ~255u) / 4u;
 	g_fg.plane_bytes = (static_cast<uint64_t>(g_fg.pitch) * g_fg.cap_h * 4u + 0xffffu) & ~0xffffull;
 	// The HUD-less slots (titles whose profile names their UI composite): output-sized, 4 bytes a pixel, pitch = width.
@@ -1467,7 +1775,7 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 		}
 		g_fg.hl_bytes = (static_cast<uint64_t>(g_fg.hl_w) * g_fg.hl_h * 4u + 0xffffu) & ~0xffffull;
 	}
-	if (!g_fg.buf.Create(g_fg.hl_base + g_fg.hl_bytes * g_fg.hl_id.size(), false)) {
+	if (!g_fg.buf.Create(g_fg.hl_base + g_fg.hl_bytes * g_fg.hl_id.size(), false, Calibrating())) {
 		LogJson("{\"event\":\"error\",\"what\":\"frame generation guide buffer\"}");
 		return false;
 	}
@@ -1479,6 +1787,7 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 // Never allocates on the translation worker (see DeviceReady): the buffer comes from its own thread.
 bool FgReady(const Snapshot& s) {
 	int st = g_fg.state.load(std::memory_order_acquire);
+
 	if (st == 0 && FgGuidesWanted()) {
 		g_fg.state.store(1, std::memory_order_release);
 		const uint32_t out_w = Prof().taa_hl_hash != 0 ? std::max(3840u, s.Field<uint32_t>(0x700)) : s.Field<uint32_t>(0x700);
@@ -1492,6 +1801,110 @@ bool FgReady(const Snapshot& s) {
 		std::thread([w, h, out_w, out_h] { g_fg.state.store(FgInit(w, h, out_w, out_h) ? 2 : -1, std::memory_order_release); }).detach();
 	}
 	return st == 2;
+}
+// ---- Live FG off: retire only after the presenter and native writes are finished ----
+// State 3 drains submitted guides, 4 is exclusive ownership by the reclaim worker.
+// Do not hold the translator or guide mutex across memory-unmap ioctls: GPU work may need the translator.
+constexpr uint64_t kFgRetireFlips   = 30;
+constexpr double   kFgRetireSeconds = 2.0;
+std::atomic<uint64_t> g_gpu_flips {0};
+std::atomic<bool>     g_fg_compute_emits {false};
+std::atomic<uint64_t> g_fg_retire_flip {0};
+std::atomic<double>   g_fg_retire_time {0.0};
+std::atomic<bool>     g_fg_retire_running {false};
+std::atomic<bool>     g_fg_presenter_busy {false}; // presenter has submitted work not yet retired
+std::atomic<uint64_t> g_fg_retired {0}; // completed retires (status, tests of repeated toggles)
+void FgClearDisplayRecords(); // (with the display watch below)
+void FgDropEarlySetLocked();  // (with the composite route's early guides below; caller holds g_mutex)
+void FgRetireFinish();
+// The tracker thread, at every GPU-reached flip.
+void FgRetireOnFlip() {
+	if (!LiveFrameGenOptIn()) return;
+	int st = g_fg.state.load(std::memory_order_acquire);
+	if (st != 2 && st != 3) return;
+	const bool off = g_framegen.load(std::memory_order_acquire) == static_cast<int>(FrameGenMode::Off);
+    if (st == 2 && !off) return;
+	// Count only while draining. Both GPU-order flip paths may report one flip.
+	const uint64_t flips = g_gpu_flips.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (st == 2) {
+		if (!off || Calibrating() || g_fg_compute_emits.load(std::memory_order_relaxed)) return;
+		g_fg_retire_flip.store(flips, std::memory_order_relaxed);
+		g_fg_retire_time.store(MonoSec(), std::memory_order_relaxed);
+		if (g_fg.state.compare_exchange_strong(st, 3, std::memory_order_acq_rel)) {
+			LogJson("{\"event\":\"framegen_retire\",\"phase\":\"writers_stopped\",\"flip\":%llu}", static_cast<unsigned long long>(flips));
+		}
+		return;
+	}
+	if (st != 3) return;
+	if (!off) { // back on before reclaim: the same buffer, same render size
+		if (g_fg.state.compare_exchange_strong(st, 2, std::memory_order_acq_rel)) {
+			LogJson("{\"event\":\"framegen_retire\",\"phase\":\"cancelled\",\"flip\":%llu}", static_cast<unsigned long long>(flips));
+		}
+		return;
+	}
+	if (flips < g_fg_retire_flip.load(std::memory_order_relaxed) + kFgRetireFlips ||
+	    MonoSec() - g_fg_retire_time.load(std::memory_order_relaxed) < kFgRetireSeconds) {
+		return;
+	}
+	if (g_fg_presenter_busy.load(std::memory_order_acquire)) return;
+	for (const auto& slot: g_fg.set) {
+		const int state = slot.load(std::memory_order_acquire);
+		if (state == 1 || state == 3) return; // rechecked under both producer locks
+	}
+	if (!g_fg_retire_running.exchange(true, std::memory_order_acq_rel)) {
+		std::thread([] { // (never on the tracker thread: clears guide records under lock, then releases memory outside it)
+			FgRetireFinish();
+			g_fg_retire_running.store(false, std::memory_order_release);
+		}).detach();
+	}
+}
+void FgRetireFinish() {
+    KfdBuffer retired;
+	{
+		std::lock_guard g(g_mutex); // the translator's producers (FgEmit, early guide sets) run under it
+		int st = 3;
+		if (g_framegen.load(std::memory_order_acquire) != static_cast<int>(FrameGenMode::Off)) return; // FgRetireOnFlip restores it
+		if (g_fg_presenter_busy.load(std::memory_order_acquire)) return; // presenter's submissions must have completed
+		std::lock_guard f(g_fg.mutex);
+		for (unsigned k = 0; k < kFgSets; k++) {
+			const int s = g_fg.set[k].load(std::memory_order_acquire);
+			if (s == 1 || s == 3) return; // a copy still queued on the GPU, or held by the presenter: retry on a later flip
+		}
+		if (!g_fg.state.compare_exchange_strong(st, 4, std::memory_order_acq_rel)) return;
+		FgDropEarlySetLocked();
+		for (unsigned k = 0; k < kFgSets; k++) {
+			g_fg.set[k].store(0, std::memory_order_relaxed);
+			g_fg.frame[k] = {};
+			g_fg.hl_id[k].store(0, std::memory_order_relaxed);
+			g_fg.hl_fw[k] = g_fg.hl_fh[k] = 0;
+		}
+		g_fg.hl_last.store(0, std::memory_order_relaxed);
+		g_fg_translated.store(0, std::memory_order_relaxed);
+        retired = g_fg.buf;
+        g_fg.buf = {};
+        g_fg.generation.fetch_add(1,std::memory_order_acq_rel);
+    }
+    FgClearDisplayRecords();
+    // No translator/presenter lock is held. Page-table completion may need guest GPU progress.
+    const auto before=ReadMemState(true);
+    std::fprintf(stderr,"[live FG] native reclaim begin: %llu bytes, GTT=%ld MiB\n",(unsigned long long)retired.size,before.gpu);
+    auto* gem=Libs::LibKernel::Memory::GetGemBacking();
+    if (!gem || !gem->TryFreeDrainedKfdBuffer(retired.handle,retired.fd,retired.kfd)) {
+        { std::lock_guard f(g_fg.mutex); g_fg.buf=retired; }
+        g_fg.state.store(-2,std::memory_order_release);
+        g_framegen.store(static_cast<int>(FrameGenMode::Off),std::memory_order_release);
+        SetFgStatus("Frame generation unavailable: guide memory release failed; restart required.");
+        std::fprintf(stderr,"[live FG] native reclaim failed; buffer quarantined until exit\n");
+        return;
+    }
+    if (retired.cpu) munmap(retired.cpu,retired.size);
+    const auto after=ReadMemState(true);
+    g_fg.state.store(0,std::memory_order_release);
+    const auto n=g_fg_retired.fetch_add(1)+1;
+    std::fprintf(stderr,"[live FG] native reclaim complete: %llu bytes, GTT=%ld->%ld MiB (whole process/system)\n",
+                 (unsigned long long)retired.size,before.gpu,after.gpu);
+    LogJson("{\"event\":\"framegen_retire\",\"phase\":\"freed\",\"count\":%llu,\"available_mib\":%ld}",
+            static_cast<unsigned long long>(n),after.available);
 }
 // The title's depth and motion vectors into a free set: two pack dispatches after the accumulate dispatch.
 // Caller holds g_mutex. Sets s.fg_set on success.
@@ -1526,8 +1939,10 @@ void EmitCalLuma(const ShaderTextureResource& t, uint64_t table_off, uint64_t of
 	ib.push_back(1u);
 	ib.push_back(1u | (1u << 2u) | (1u << 6u));
 }
-void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std::vector<uint32_t>& ib,
-            bool for_composite = false, bool publish_translated = true) {
+// Returns true only if this dispatch also writes both HLX inputs.
+bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std::vector<uint32_t>& ib,
+            bool for_composite = false) {
+	if (compute_ring) g_fg_compute_emits.store(true, std::memory_order_relaxed); // (no live retire: not drained by gfx flips)
 	const auto& d = s.res[kDepth];
 	const auto& m = s.res[kMotion];
 	// (a statically discovered TAA: any plain 2D formats, fg_guides.s reads them through image_load)
@@ -1558,11 +1973,12 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 			        s.dims[kMotion][0], s.dims[kMotion][1], nonzero, first, m.t.fields[0], m.t.fields[1], m.t.fields[2], m.t.fields[3],
 			        m.t.fields[4], m.t.fields[5], m.t.fields[6], m.t.fields[7]);
 		}
-		return;
+		return false;
 	}
 	const uint32_t w = s.dims[kDepth][0], h = s.dims[kDepth][1];
-	const uint32_t fit_factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
-	if ((w + fit_factor - 1) / fit_factor > g_fg.cap_w || (h + fit_factor - 1) / fit_factor > g_fg.cap_h || s.dims[kMotion] != s.dims[kDepth] ||
+	const uint32_t factor = FrameGenGuard::GuideFactor(h, GuideLines());
+	const uint32_t ow = FrameGenGuard::PackedExtent(w, factor), oh = FrameGenGuard::PackedExtent(h, factor);
+	if (!ow || !oh || ow > g_fg.cap_w || oh > g_fg.cap_h || s.dims[kMotion] != s.dims[kDepth] ||
 	    table + 2 > kTablesPerSlot) {
 		static std::atomic<unsigned> told {0};
 		if (told.fetch_add(1) < 3) {
@@ -1571,7 +1987,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 			        w, h, s.dims[kMotion][0], s.dims[kMotion][1], s.dims[kColor][0], s.dims[kColor][1], g_fg.cap_w, g_fg.cap_h,
 			        static_cast<unsigned>(d.t.Format()), static_cast<unsigned>(m.t.Format()));
 		}
-		return;
+		return false;
 	}
 	int k = -1;
 	{
@@ -1614,14 +2030,21 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	}
 	}
 	if (k < 0) {
-		return;
+		return false;
 	}
-	const uint32_t factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
-	const uint32_t ow = (w + factor - 1) / factor, oh = (h + factor - 1) / factor;
 	const uint64_t depth_off = static_cast<uint64_t>(g_fg.planes) * k * g_fg.plane_bytes, motion_off = depth_off + g_fg.plane_bytes;
 	// Table (two slots): depth T#, motion T#, then a V# over each plane (4-byte elements, untyped stores).
-	const uint64_t t = kTables + (slot * kTablesPerSlot + table) * 64u;
-	table += 2;
+	const uint64_t t = for_composite ? kEarlyTables + slot * kEarlyStride : kTables + (slot * kTablesPerSlot + table) * 64u;
+	if (!for_composite) table += 2;
+	static const bool share = [] {
+		const char* v = std::getenv("KYTY_HLX_FUSED_GUIDES");
+		return !v || v[0] != '0';
+	}();
+	const auto& hd = g_dev.region[kDepth];
+	const auto& hm = g_dev.region[kMotion];
+	const bool fused = for_composite && share && Prof().taa_composite_table &&
+	                   FrameGenGuard::CanShareGuides(factor, Prof().taa_depth_linear, w, h, s.dims[kColor][0], s.dims[kColor][1],
+	                                                 hd.w, hd.h, hd.format, hm.w, hm.h, hm.format);
 	{
 		auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + t);
 		for (unsigned i = 0; i < 8; i++) {
@@ -1641,8 +2064,10 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		p[26] = FgDepthFlags() & 1u;
 		p[27] = Prof().taa_depth_linear ? 1u : 0u; // fg_guides.s converts linear view depth
 	}
-	const uint64_t code = g_dev.control.va + kCodeFgGuides, tva = g_dev.control.va + t;
-	const uint32_t rsrc1 = ((20u / 4u) - 1u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u); // 20 VGPRs wave64, denorms, DX10_CLAMP, MEM_ORDERED
+	// Fused kernel consumes two destination T#s immediately after the FG table.
+	if (fused) WriteCopyTable(t + 128, g_dev.hlx[kDepth], g_dev.hlx[kMotion]);
+	const uint64_t code = g_dev.control.va + (fused ? kCodeHlxFgGuides : kCodeFgGuides), tva = g_dev.control.va + t;
+	const uint32_t rsrc1 = (((fused ? 8u : 20u) / 4u) - 1u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u); // 8 or 20 VGPRs wave64, denorms, DX10_CLAMP, MEM_ORDERED
 	const uint32_t rsrc2 = (6u << 1u) | (1u << 7u) | (1u << 8u);                          // 6 user SGPRs, TGID_X, TGID_Y
 	SetSh(ib, 0x20Cu, {static_cast<uint32_t>(code >> 8u), static_cast<uint32_t>(code >> 40u)});
 	SetSh(ib, 0x212u, {rsrc1, rsrc2});
@@ -1702,9 +2127,10 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		g_cal_planes[k]    = cp;
 	}
 	s.fg_set = k;
-	if (publish_translated) {
+	if (!for_composite) {
 		g_fg_translated.store(s.id, std::memory_order_release);
 	}
+	return fused;
 }
 // ---- TAA calibration (taa_static_v1, taaCalibration.h) --------------------------------------------------------------
 // While it runs the title's TAA stays (no HLX, no frame generation): each TAA invocation snapshots the constants the
@@ -2279,30 +2705,53 @@ bool EarlyRelease(const Snapshot& s) {
 }
 
 // Stops the helper: closes its socket (it exits), unmaps and frees the imported textures, waits for its process
-// to go, and leaves the device to be set up again (a new helper) when HLX is wanted next. Worker thread only.
-void TeardownHlx() {
+// to go, and leaves the device to be set up again (a new helper) when HLX is wanted next. Worker thread or unpublished startup rollback.
+void TeardownHlx(bool failed_start = false) {
 	if (g_hlx_out_fd >= 0) {
 		close(g_hlx_out_fd);
 		g_hlx_out_fd = -1;
 	}
 	const long before = MemAvailableMiB();
+	// Wine's loader can exit before the process that owns the Vulkan images.
+	// Wait on the connected peer only, without scanning unrelated processes.
+	int peer = -1;
 	if (g_hlx >= 0) {
+#ifdef SO_PEERPIDFD
+		socklen_t bytes = sizeof(peer);
+		if (getsockopt(g_hlx, SOL_SOCKET, SO_PEERPIDFD, &peer, &bytes) != 0) peer = -1;
+#endif
 		close(g_hlx);
 		g_hlx = -1;
 	}
 	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
 	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
-	for (const uint64_t h: g_hlx_imports) {
-		kfd_ioctl_unmap_memory_from_gpu_args um {};
-		um.handle               = h;
-		um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
-		um.n_devices            = 1;
-		ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um);
+	// Drain all imports even if one fails. Never reuse a VA with an uncertain mapping.
+	std::erase_if(g_hlx_imports, [&](HlxImport& resource) {
+		if (resource.mapped) {
+			kfd_ioctl_unmap_memory_from_gpu_args um {};
+			um.handle = resource.handle;
+			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
+			um.n_devices = 1;
+			int rc;
+			do { rc = ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um); }
+			while (rc < 0 && errno == EINTR && um.n_success == 0);
+			if (um.n_success != 1) return false;
+			resource.mapped = false;
+		}
 		kfd_ioctl_free_memory_of_gpu_args fr {};
-		fr.handle = h;
-		ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+		fr.handle = resource.handle;
+		int rc;
+		do { rc = ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr); } while (rc < 0 && errno == EINTR);
+		return rc == 0;
+	});
+	bool clean = g_hlx_imports.empty();
+	if (!clean) {
+		g_hlx_healthy.store(false);
+		std::fprintf(stderr, "[Helix] Failed to release %zu KFD imports. Restart required.\n", g_hlx_imports.size());
 	}
-	g_hlx_imports.clear();
+	g_dev.region = {};
+	g_dev.staging_need = 0;
+	g_start_ok.store(false);
 	g_dev.hlx = {};
 	g_dev.cleared_dims = {};
 	// The helper exits once its socket closes; its Wine process tree goes with it. Wait (5 s at most) so the next
@@ -2312,6 +2761,7 @@ void TeardownHlx() {
 		for (;;) {
 			int        status = 0;
 			const auto r      = waitpid(g_hlx_pid, &status, WNOHANG);
+			if (r < 0 && errno == EINTR) continue;
 			if (r == g_hlx_pid || r < 0) break;
 			if (MonoSec() - t0 > 5.0) {
 				kill(g_hlx_pid, SIGKILL);
@@ -2322,7 +2772,21 @@ void TeardownHlx() {
 		}
 		g_hlx_pid = 0;
 	}
-	for (bool alive = true; alive && MonoSec() - t0 < 5.0;) { // the server process proper (Wine's loader may differ)
+	if (peer >= 0) {
+		pollfd exited {peer, POLLIN, 0};
+		int result;
+		do {
+			const auto timeout = std::max(0, static_cast<int>((5.0 - (MonoSec() - t0)) * 1000));
+			result = poll(&exited, 1, timeout);
+		} while (result < 0 && errno == EINTR);
+		close(peer);
+		if (result <= 0 || !(exited.revents & (POLLIN | POLLHUP))) {
+			clean = false;
+			g_hlx_healthy.store(false);
+			std::fprintf(stderr, "[Helix] Helper exit unconfirmed. Restart required.\n");
+		}
+	}
+	for (bool alive = peer < 0; alive && MonoSec() - t0 < 5.0;) { // older kernels or failed startup
 		alive = false;
 		if (DIR* d = opendir("/proc")) {
 			while (dirent* e = readdir(d)) {
@@ -2335,14 +2799,20 @@ void TeardownHlx() {
 			}
 			closedir(d);
 		}
-		if (alive) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		if (alive) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			if (MonoSec() - t0 >= 5.0) clean = false;
+		}
 	}
 	g_completed_composite_size.store(0);
+	g_last_hlx_ms.store(0);
 	g_hlx_backend.store(-1);
+	HlxTierStop();
 	g_dev.ok = false;
-	g_server_state.store(0);
+	g_server_state.store(failed_start || !clean ? -1 : 0);
 	g_hlx_retire.store(false);
-	g_dev.state.store(0, std::memory_order_release); // set up again (a new helper) when HLX is wanted next
+	// -1 can be retried, -2 quarantines an import until process exit.
+	g_dev.state.store(!clean ? -2 : failed_start ? -1 : 0, std::memory_order_release);
 	LogJson("{\"event\":\"hlx_stopped\",\"ms\":%.0f,\"available_mib_before\":%ld,\"available_mib_after\":%ld}", (MonoSec() - t0) * 1e3,
 	        before, MemAvailableMiB());
 }
@@ -2385,6 +2855,7 @@ void Worker() {
 		return v != nullptr ? std::max(1u, static_cast<unsigned>(std::strtoul(v, nullptr, 10))) : 60u;
 	}();
 	unsigned dumped = 0;
+	WireFrame prepared_frame {};
 	uint64_t prepared_id = 0; // boundary id currently pre-recorded in hlx_server (0 if none)
 	uint64_t started_id  = 0; // KYTY_HLX_EARLY_START: the prepared id already sent with its fence (kGoFenceMagic)
 	auto build_wire_frame = [](Snapshot& s, uint32_t magic) -> WireFrame {
@@ -2429,10 +2900,16 @@ void Worker() {
 		Work w;
 		{
 			std::unique_lock lock(g_work_mutex);
-			if (!g_work_cv.wait_for(lock, std::chrono::milliseconds(100), [] { return !g_work.empty(); })) {
+			// Sleep indefinitely between jobs. Only an outstanding drain needs a timed retry.
+			if (!g_hlx_retire.load()) {
+				g_work_cv.wait(lock, [] { return !g_work.empty() || g_hlx_retire.load(); });
+			} else if (g_work.empty()) {
+				g_work_cv.wait_for(lock, std::chrono::milliseconds(100), [] { return !g_work.empty(); });
+			}
+			if (g_work.empty()) {
 				lock.unlock();
-				if (prepared_id != 0 && g_hlx < 0) prepared_id = 0;
 				MaybeRetireHlx();
+				if (g_hlx < 0) prepared_id = started_id = 0;
 				continue;
 			}
 			w = g_work.front();
@@ -2499,7 +2976,7 @@ void Worker() {
 			continue;
 		}
 		if (w.prepare_only) {
-			// Translate-time hint: pre-record hlx_server's D3D12 command list while the GPU renders the 3D scene.
+			// Translate-time hint: pre-record the helper's commands while the GPU renders the 3D scene.
 			// Keep at most one prepared frame at a time and skip first-frame/switch initialization.
 			if (prepared_id != 0 || g_hlx < 0 || !g_hlx_healthy.load() || GetMode() != Mode::Hlx) continue;
 			std::shared_ptr<Snapshot> s;
@@ -2518,6 +2995,7 @@ void Worker() {
 				sent = send(g_hlx, &f, sizeof(f), MSG_NOSIGNAL);
 			} while (sent < 0 && errno == EINTR);
 			if (sent == sizeof(f)) {
+				prepared_frame = f;
 				prepared_id = s->id;
 			}
 			continue;
@@ -2591,11 +3069,17 @@ void Worker() {
 		if (mode == Mode::Hlx) {
 			static double   sum_rt = 0, sum_gpu = 0, sum_hlx = 0, max_rt = 0;
 			static unsigned n = 0, failures = 0;
-			const double    t0 = MonoSec();
-			WireFrame       f  = build_wire_frame(*s, kFrameMagic);
+			const bool measure = UpscalerDiagnosticsWanted();
+			const double    t0 = MonoSec(); // elapsed time is needed even on a failed frame
+			// A prepared job already owns its exact parameters. Rebuilding
+			// would also consume any reset requested after PREP for the next job.
+			const uint32_t backend = g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss) ? 1u : 0u;
+			const bool prepared = prepared_id == s->id && prepared_frame.backend == backend && g_hlx >= 0 &&
+			                      static_cast<int>(backend) == g_hlx_backend.load();
+			const WireFrame f = prepared ? prepared_frame : build_wire_frame(*s, kFrameMagic);
 			WireDone        d {};
 			const bool      first      = static_cast<int>(f.backend) != g_hlx_backend.load();
-			const bool      use_go     = !first && prepared_id == s->id && g_hlx >= 0;
+			const bool      use_go     = prepared;
 			const bool      started    = use_go && started_id == s->id; // KYTY_HLX_EARLY_START: already submitted
 			if (!use_go && prepared_id != 0) cancel_prepared();
 			if (use_go) prepared_id = 0;
@@ -2607,6 +3091,9 @@ void Worker() {
 			auto    io = [](ssize_t r) { return r; };
 			ssize_t sent;
 			bool    ok = false;
+			bool send_ok = true;
+			int io_errno = 0;
+			ssize_t last_got = 1;
 			if (started) {
 				ok = true; // its note and Done come on the socket as usual
 			} else if (use_go) {
@@ -2615,11 +3102,15 @@ void Worker() {
 					sent = send(g_hlx, &go, sizeof(go), MSG_NOSIGNAL);
 				} while (sent < 0 && errno == EINTR);
 				ok = sent == sizeof(go);
+				send_ok = ok;
+				if (!ok) io_errno = sent < 0 ? errno : 0;
 			} else {
 				do {
 					sent = g_hlx >= 0 ? send(g_hlx, &f, sizeof(f), MSG_NOSIGNAL) : -1;
 				} while (sent < 0 && errno == EINTR);
 				ok = sent == sizeof(f);
+				send_ok = ok;
+				if (!ok) io_errno = sent < 0 ? (g_hlx < 0 ? EBADF : errno) : 0;
 			}
 			// The first frame of a network (start, or a switch: the history reset) builds its pipelines and, for
 			// HLX DLSS, its NGX feature: seconds once. Every other frame keeps the 0.5 s limit.
@@ -2633,6 +3124,8 @@ void Worker() {
 				do {
 					got = io(recv(g_hlx, &d, sizeof(d), 0));
 				} while (got < 0 && errno == EINTR);
+				last_got = got;
+				if (got < 0) io_errno = errno;
 				// KYTY_HLX_EARLY_RELEASE: the helper submitted this frame's job: its rest goes now and waits on the GPU.
 				if (got == static_cast<ssize_t>(sizeof(WireSubmitted)) && d.magic == kSubmittedMagic) {
 					if (EarlyStartOn() && (d.status & 2) != 0 && !g_start_ok.exchange(true)) {
@@ -2653,30 +3146,37 @@ void Worker() {
 				setsockopt(g_hlx, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof(normal));
 				LogJson("{\"event\":\"hlx_startup\",\"phase\":\"first_game_result\",\"ok\":%d}", ok ? 1 : 0);
 			}
-			const double rt = (MonoSec() - t0) * 1e3;
+			const double rt = measure && ok ? (MonoSec() - t0) * 1e3 : 0.0;
 			if (ok) {
 				// Ready means a completed frame, not merely a request sent to the helper.
 				g_hlx_backend.store(static_cast<int>(f.backend));
-				g_last_hlx_ms = d.gpu_ms_hlx;
-				Libs::Graphics::PerformanceOverlayRecordHelixGpuMs(static_cast<float>(d.gpu_ms_hlx),
-				                                                   static_cast<float>(d.gpu_ms_total));
-				g_hlx_job_ts[s->id % kSlots] = {d.gpu_ts_begin, d.gpu_ts_end};
+                if (first) LogJson(R"({"event":"live_backend_result","backend":%u,"reset":%u,"render":[%u,%u],"output":[%u,%u],"mono":%.6f})",
+                    f.backend,unsigned(f.reset),f.rw,f.rh,f.ow,f.oh,MonoSec());
+				if (d.gpu_ms_hlx > 0) {
+					g_last_hlx_ms = d.gpu_ms_hlx;
+					Libs::Graphics::PerformanceOverlayRecordHelixGpuMs(d.gpu_ms_hlx, d.gpu_ms_total);
+				}
+				if (StallWanted()) g_hlx_job_ts[s->id % kSlots] = {d.gpu_ts_begin, d.gpu_ts_end};
                 if (s->stage == 5 && f.rw && f.rh && f.ow && f.oh &&
                     f.rw <= 65535 && f.rh <= 65535 && f.ow <= 65535 && f.oh <= 65535) {
                     const uint64_t packed = (uint64_t(f.rw) << 48) | (uint64_t(f.rh) << 32) |
                                             (uint64_t(f.ow) << 16) | uint64_t(f.oh);
-                    if (g_completed_composite_size.exchange(packed) != packed)
+                    if (g_completed_composite_size.load(std::memory_order_relaxed) != packed) {
+                        g_completed_composite_size.store(packed, std::memory_order_release);
                         LogJson("{\"event\":\"menu_resolution\",\"render\":[%u,%u],\"output\":[%u,%u]}", f.rw, f.rh, f.ow, f.oh);
+                    }
                 }
-				n++;
-				sum_rt += rt;
-				sum_gpu += d.gpu_ms_total;
-				sum_hlx += d.gpu_ms_hlx;
-				max_rt = std::max(max_rt, rt);
-			} else {
+				if (measure) {
+					n++;
+					sum_rt += rt;
+					sum_gpu += d.gpu_ms_total;
+					sum_hlx += d.gpu_ms_hlx;
+					max_rt = std::max(max_rt, rt);
+				}
+			} else if (measure) {
 				failures++;
 			}
-			if (!ok || n % 300 == 1) {
+			if (measure && (!ok || n % 300 == 1)) {
 				LogJson("{\"event\":\"hlx\",\"invocation\":%llu,\"ok\":%d,\"frames\":%u,\"failures\":%u,\"roundtrip_ms_mean\":%.3f,"
 				        "\"roundtrip_ms_max\":%.3f,\"gpu_ms_total_mean\":%.3f,\"gpu_ms_hlx_mean\":%.3f,\"render\":[%u,%u],\"output\":[%u,%u]}",
 				        static_cast<unsigned long long>(s->id), ok ? 1 : 0, n, failures, n ? sum_rt / n : 0.0, max_rt,
@@ -2688,7 +3188,15 @@ void Worker() {
 			}
 			if (!ok) {
 				const long avail = MemAvailableMiB();
-				LogJson("{\"event\":\"hlx_failed\",\"invocation\":%llu,\"available_mib\":%ld}", static_cast<unsigned long long>(s->id), avail);
+				const char* why = !send_ok ? "send" :
+                    last_got < 0 ? (io_errno == EAGAIN || io_errno == EWOULDBLOCK ? "timeout" : "recv_error") :
+                    last_got == 0 ? "closed" :
+                    !WireDoneSize(last_got) || d.magic != kDoneMagic ? "bad_reply" :
+                    d.id != s->id ? "other_frame" : "status";
+                LogJson("{\"event\":\"hlx_failed\",\"invocation\":%llu,\"available_mib\":%ld,\"why\":\"%s\",\"errno\":%d,\"status\":%d,"
+                        "\"reply_id\":%llu,\"waited_ms\":%.1f,\"limit_ms\":%d}",
+                        static_cast<unsigned long long>(s->id), avail, why, io_errno, static_cast<int>(d.status),
+                        static_cast<unsigned long long>(d.id), (MonoSec()-t0)*1e3, first ? 15000 : 500);
 				if (avail >= 0 && avail < 200) {
 					std::lock_guard lock(g_up_note_mutex);
 					g_up_note = std::string(UpscalerName(static_cast<UpscalerKind>(g_upscaler.load()))) +
@@ -2696,7 +3204,7 @@ void Worker() {
 				}
 				g_hlx_healthy.store(false); // FSR3 runs again from the next invocation on
 				g_hlx_good.store(0);
-				g_hlx_retire.store(true);  // and the helper's memory goes
+				RequestHlxRetirement();  // and the helper's memory goes
 			} else if (g_hlx_good.fetch_add(1) + 1 >= 180) {
 				PoolDemoteAsync(); // FSR3's working memory has been idle for ~3 s
 			}
@@ -2780,12 +3288,23 @@ constexpr double  kFgAutoBelowFps = 50.0;
 // KYTY_NATIVE_UPSCALER_DRS_INDEX (experiment launcher) override. Nothing is written by Kyty.
 void LoadSettings() {
 	if (const char* u = std::getenv("KYTY_UPSCALER")) {
-		g_upscaler = std::strcmp(u, "hlx_fsr4") == 0 ? 1 : std::strcmp(u, "hlx_dlss_e") == 0 ? 2 : 0;
+		g_upscaler = std::strcmp(u, "hlx_fsr4") == 0        ? static_cast<int>(UpscalerKind::Hlx)
+		             : std::strcmp(u, "hlx_dlss_e") == 0    ? static_cast<int>(UpscalerKind::HlxDlss)
+		             : std::strcmp(u, "hlx_fsr4_full") == 0 ? static_cast<int>(UpscalerKind::HlxFull)
+		                                                    : static_cast<int>(UpscalerKind::Game);
 		if (std::strcmp(u, "auto") == 0) {
 			g_auto = true;
 			const char* a = std::getenv("KYTY_UPSCALER_AUTO");
-			g_auto_upscaler = a != nullptr && std::strcmp(a, "hlx_dlss_e") == 0 ? static_cast<int>(UpscalerKind::HlxDlss)
-			                                                                    : static_cast<int>(UpscalerKind::Hlx);
+			g_auto_upscaler = a != nullptr && std::strcmp(a, "hlx_dlss_e") == 0      ? static_cast<int>(UpscalerKind::HlxDlss)
+			                  : a != nullptr && std::strcmp(a, "hlx_fsr4_full") == 0 ? static_cast<int>(UpscalerKind::HlxFull)
+			                                                                         : static_cast<int>(UpscalerKind::Hlx);
+		}
+		// HLX FSR 4 Full without its DLL (a HelixSR release or import without it): HLX FSR 4, which takes the same inputs.
+		for (auto* a: {&g_upscaler, &g_auto_upscaler}) {
+			if (a->load() == static_cast<int>(UpscalerKind::HlxFull) && HlxFullMissing()) {
+				a->store(static_cast<int>(UpscalerKind::Hlx));
+				LogJson("{\"event\":\"settings\",\"hlx_full_missing\":\"dlls/hlx-full\",\"upscaler\":\"HLX FSR 4\"}");
+			}
 		}
 	}
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT")) { // 2160 (or native) | 1800 | 1440 | 1080: HLX's output resolution
@@ -2850,6 +3369,7 @@ void ApplyLevel() {
 	auto*       entry   = reinterpret_cast<volatile uint32_t*>(Prof().drs_table + 15 * 8);
 	auto*       over    = reinterpret_cast<volatile int32_t*>(Prof().drs_override);
 	int         level   = g_level.load(std::memory_order_relaxed);
+    if (const int requested=g_yotei_live_level.load(std::memory_order_acquire); requested>=0) level=requested;
 	// The table is the 4K output's; another output (1080p through resolution detection) keeps the game's choice
 	// until its own table is mapped.
 	const uint32_t out = g_last_output.load(std::memory_order_relaxed);
@@ -2893,7 +3413,14 @@ const char* PresetName(Preset p) {
 }
 const char* UpscalerName(UpscalerKind u) {
 	// (The title's own upscaler: its FSR3, or its TAA for a taa_paths_v1 profile.)
+	if (u == UpscalerKind::HlxFull) return "HLX FSR 4 Full";
 	return u == UpscalerKind::Hlx ? "HLX FSR 4" : u == UpscalerKind::HlxDlss ? "HLX DLSS (Model E)" : Prof().taa ? "Game TAA" : "Game FSR3";
+}
+bool UpscalerAvailable(UpscalerKind u) {
+	return u != UpscalerKind::HlxFull || !HlxFullMissing();
+}
+bool LiveUpscalerTarget(UpscalerKind u) {
+	return u != UpscalerKind::HlxFull;
 }
 namespace {
 // The output height presets are relative to: HLX's chosen output resolution, else the title's (4K) output.
@@ -2960,8 +3487,15 @@ std::pair<uint32_t, uint32_t> TargetSize() {
 	}
 	return {static_cast<uint32_t>(h) * 16u / 9u, static_cast<uint32_t>(h)};
 }
+namespace {
+uint32_t ObservedOutput() {
+    // The title's TAA writes an intermediate at render size before the display composite.
+    const uint32_t gta_output=GtaLiveRender::g.output_size.load(std::memory_order_acquire);
+    return gta_output ? gta_output : g_last_output.load();
+}
+} // namespace
 std::pair<uint32_t, uint32_t> OutputSize() {
-	const uint32_t o = g_last_output.load();
+	const uint32_t o = ObservedOutput();
 	return o != 0 ? std::pair<uint32_t, uint32_t> {o >> 16u, o & 0xffffu} : std::pair<uint32_t, uint32_t> {3840, 2160};
 }
 
@@ -3064,12 +3598,20 @@ void ApplySettings(const Settings& in) {
 		const char* v = std::getenv("KYTY_HLX_MEMORY_GUARD");
 		return v != nullptr && v[0] == '1';
 	}();
+	if (!UpscalerAvailable(in.upscaler)) { // (HLX FSR 4 Full without dlls/hlx-full: the menu does not offer it then)
+		{
+			std::lock_guard lock(g_up_note_mutex);
+			g_up_note = std::string(UpscalerName(in.upscaler)) + " is not in this HelixSR release (no dlls/hlx-full).";
+		}
+		LogJson("{\"event\":\"settings\",\"refused\":\"%s\",\"why\":\"missing\"}", UpscalerName(in.upscaler));
+		return;
+	}
 	if (in.upscaler != UpscalerKind::Game && static_cast<int>(in.upscaler) != g_upscaler.load() &&
 	    g_dev.state.load(std::memory_order_acquire) != 2) {
 		const MemState ms       = ReadMemState(true);
 		const long     free_mib = ms.headroom; // (free, plus what Linux can swap out of other programs)
 		const long     need     = HlxNeedMiB(in.output_h);
-		const long fg_gtt = FgWanted() ? FgGpuMiB() : 0; // (it steps aside while the helper starts)
+		const long fg_gtt = FgWanted() && !LiveFrameGenOptIn() ? FgGpuMiB() : 0; // do not credit FG memory before reclamation actually completes
 		if (!GpuRoomFor(ms, need - (ReclaimWanted() && !PoolBlocksFsr3() ? 224 : 0) - fg_gtt)) { // (FSR3's histories go first: 224 MB)
 			char why[256];
 			std::snprintf(why, sizeof(why), "%s would take GPU buffers past the kernel's limit (%ld of %ld MB in use, about %ld MB more needed).",
@@ -3113,11 +3655,11 @@ void ApplySettings(const Settings& in) {
 	const int output_h = (in.output_h == 1800 || in.output_h == 1440 || in.output_h == 1080) ? in.output_h : 0;
 	const int level    = in.preset == Preset::Custom ? in.level : PresetLevelFor(in.preset, PresetTargetHeight(in.upscaler, output_h));
 	if (static_cast<int>(in.upscaler) != g_upscaler.load() && g_dev.state.load(std::memory_order_acquire) == 2 && g_hlx >= 0) {
-		g_hlx_retire.store(true); // the running helper goes: another network gets a fresh one, the title's FSR3 none
+		RequestHlxRetirement(); // the running helper goes: another network gets a fresh one, the title's FSR3 none
 	}
 	if (in.upscaler != UpscalerKind::Game && g_dev.state.load(std::memory_order_acquire) == 2 && g_hlx >= 0 &&
 	    (level != g_level.load() || output_h != g_output_h.load())) {
-		g_hlx_retire.store(true); // the helper's textures and network are sized for the render and output sizes
+		RequestHlxRetirement(); // the helper's textures and network are sized for the render and output sizes
 	}
 	if (in.upscaler != UpscalerKind::Game && static_cast<int>(in.upscaler) != g_upscaler.load()) {
 		g_hlx_healthy.store(true); // a new attempt after a failure
@@ -3129,6 +3671,7 @@ void ApplySettings(const Settings& in) {
 	if (level != g_level.load() || output_h != g_output_h.load() ||
 	    static_cast<int>(in.upscaler) != g_upscaler.load()) {
 		g_completed_composite_size.store(0);
+		g_last_hlx_ms.store(0);
 	}
 	g_upscaler = static_cast<int>(in.upscaler);
 	g_preset   = static_cast<int>(in.preset);
@@ -3296,6 +3839,98 @@ void NoteFailure(bool mismatch, std::string why) {
 	}
 }
 
+// This only describes the bindings seen at the reconstruction boundary. DRS can use a smaller active
+// rect inside larger textures, so report both and keep the eye-visible and scene-target checks separate.
+void TraceRenderBindings(const Snapshot& s) {
+    if (!RenderBindingTraceEnabled()) return;
+    static unsigned samples=0;
+    if (samples>=48) return;
+    const uint32_t w=s.Field<uint32_t>(0x6f8), h=s.Field<uint32_t>(0x6fc);
+    const uint32_t ow=s.Field<uint32_t>(0x700), oh=s.Field<uint32_t>(0x704);
+    const auto extent=[&](unsigned i) {
+        const auto& r=s.res[i];
+        return r.present ? std::array{r.t.Width5()+1u,r.t.Height5()+1u} : std::array{0u,0u};
+    };
+    const auto c=extent(kColor), d=extent(kDepth), m=extent(kMotion), out=extent(kOutput);
+    const std::array shape {w,h,ow,oh,c[0],c[1],d[0],d[1],m[0],m[1],out[0],out[1]};
+    static auto previous=decltype(shape){}, logged=decltype(shape){};
+    static unsigned consecutive=0;
+    const bool settled=consecutive>=3;
+    consecutive=shape==previous ? std::min(consecutive+1,3u) : 1;
+    previous=shape;
+    // Interleaved scene and menu passes can alternate sizes every invocation.
+    // Sample after either side settles without losing the first frame of a stable size change.
+    if (samples!=0 && s.id%300!=0 && !(shape!=logged && (settled || consecutive==3))) return;
+    logged=shape;
+    ++samples;
+    LogJson(R"({"event":"render_bindings","pid":%ld,"invocation":%llu,"flip":%llu,"render":[%u,%u],"output":[%u,%u],"color":[%u,%u],"depth":[%u,%u],"motion":[%u,%u],"output_view":[%u,%u],"motion_scale":[%.6g,%.6g],"history_reset":%u})",
+            static_cast<long>(getpid()),static_cast<unsigned long long>(s.id),
+            static_cast<unsigned long long>(g_live_probe_eop.load()),w,h,ow,oh,c[0],c[1],d[0],d[1],m[0],m[1],out[0],out[1],
+            s.Field<float>(0x6f0),s.Field<float>(0x6f4),static_cast<unsigned>(s.Field<uint8_t>(0x718)));
+}
+
+// Private first test of the existing Yotei DRS adapter. The title's next prepare_inputs invocation
+// applies the already verified fixed-level override in ApplyLevel. One downshift and restoration per run.
+void YoteiRoundTripTick(const Snapshot& s) {
+    const char* trigger=YoteiRoundTripTrigger();
+    if (!trigger || !RuntimeVerified()) return;
+    static const bool eligible=[] {
+        const char* up=std::getenv("KYTY_UPSCALER");
+        const char* fg=std::getenv("KYTY_FRAMEGEN");
+        return Prof().drs && !Prof().taa &&
+               Prof().sha256=="0c5377bb5fa74e80d57d4d9589430550721cac658ee4f259b837e371b2c99ca6" &&
+               up && std::strcmp(up,"game")==0 && fg && std::strcmp(fg,"off")==0 && EnvMode()==Mode::Off &&
+               !std::getenv("KYTY_NATIVE_UPSCALER_DRS") && !std::getenv("KYTY_NATIVE_UPSCALER_RENDER");
+    }();
+    if (!eligible) return;
+    enum class Phase { Baseline, Downshift, Restore, Finished };
+    static Phase phase=Phase::Baseline;
+    static unsigned stable=0;
+    static uint64_t phase_flip=0;
+    static double deadline=0;
+    static bool downshift_confirmed=false;
+    if (phase==Phase::Finished || GetMode()!=Mode::Off || FrameGen()!=FrameGenMode::Off) return;
+    const uint32_t w=s.Field<uint32_t>(0x6f8), h=s.Field<uint32_t>(0x6fc);
+    const auto fits=[&](unsigned i) {
+        const auto& r=s.res[i];
+        return r.present && r.t.Width5()+1u>=w && r.t.Height5()+1u>=h;
+    };
+    const bool output=s.Field<uint32_t>(0x700)==3840 && s.Field<uint32_t>(0x704)==2160;
+    const bool valid=output && fits(kColor) && fits(kDepth) && fits(kMotion);
+    const uint64_t flip=g_live_probe_eop.load(std::memory_order_acquire);
+    const auto target=phase==Phase::Downshift ? LevelSize(15) : LevelSize(10);
+    stable=valid && w==target.first && h==target.second ? std::min(stable+1,60u) : 0;
+    const auto select=[&](Preset preset, Phase next, const char* event) {
+        auto settings=CurrentSettings();
+        settings.preset=preset;
+        ApplySettings(settings);
+        phase=next;stable=0;phase_flip=flip;deadline=MonoSec()+20.0;
+        LogJson(R"({"event":"yotei_render_test","phase":"%s","pid":%ld,"flip":%llu,"before":[%u,%u],"level":%d})",
+                event,static_cast<long>(getpid()),static_cast<unsigned long long>(flip),w,h,g_level.load());
+    };
+    switch (phase) {
+    case Phase::Baseline:
+        if (stable>=60 && g_level.load()==10 && s.id%30==0 && access(trigger,F_OK)==0)
+            select(Preset::Performance,Phase::Downshift,"request_1080");
+        break;
+    case Phase::Downshift:
+        downshift_confirmed=stable>=60 && flip-phase_flip>=60;
+        if (downshift_confirmed || MonoSec()>deadline)
+            select(Preset::Quality,Phase::Restore,downshift_confirmed?"confirm_1080_request_1440":"1080_unconfirmed_restore");
+        break;
+    case Phase::Restore:
+        if ((stable>=60 && flip-phase_flip>=60) || MonoSec()>deadline) {
+            LogJson(R"({"event":"yotei_render_test","phase":"finished","pid":%ld,"downshift_confirmed":%d,"restore_confirmed":%d,"render":[%u,%u],"flip":%llu})",
+                    static_cast<long>(getpid()),downshift_confirmed?1:0,stable>=60 && flip-phase_flip>=60?1:0,w,h,
+                    static_cast<unsigned long long>(flip));
+            phase=Phase::Finished;
+        }
+        break;
+    case Phase::Finished:
+        break;
+    }
+}
+
 // Caller holds g_mutex. A complete invocation (all four jobs' bindings matched).
 void NoteInvocation(const Snapshot& s) {
 	const std::string why = Implausible(s);
@@ -3313,6 +3948,8 @@ void NoteInvocation(const Snapshot& s) {
 		g_runtime_verified.store(true, std::memory_order_release);
 		OnVerified();
 	}
+    TraceRenderBindings(s);
+    YoteiRoundTripTick(s);
 }
 } // namespace
 
@@ -3353,20 +3990,26 @@ std::string Status() {
 			return g_up_note;
 		}
 	}
+	char timing[32] {};
+	if (const float ms = g_last_hlx_ms.load(); ms > 0) std::snprintf(timing, sizeof(timing), ", %.1f ms", double(ms));
+	// "HLX FSR 4 on tier 1 (skip list), ...": HelixSR left out a faster set (HLX_FSR_skip.txt). Only while HLX FSR 4 is the
+	// chosen network (the wire's backend follows g_upscaler) and a helper is connected.
+	const std::string tier = static_cast<UpscalerKind>(g_upscaler.load()) == UpscalerKind::Hlx && g_hlx.load() >= 0 ? HlxTierNote() : std::string();
+	const std::string on   = tier.empty() ? std::string() : " on " + tier;
     // The title's intermediate TAA target is not the final-composite HLX output.
     if (CompositeRouteWanted()) {
         uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
         if (CompletedCompositeSize(rw, rh, ow, oh)) {
             char line[256];
-            std::snprintf(line, sizeof(line), "%s, %ux%u -> %ux%u, %.1f ms",
-                          UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())),
-                          rw, rh, ow, oh, static_cast<double>(g_last_hlx_ms.load()));
+            std::snprintf(line, sizeof(line), "%s%s, %ux%u -> %ux%u%s",
+                          UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())), on.c_str(),
+                          rw, rh, ow, oh, timing);
             return line;
         }
-        if (g_hlx_healthy.load() && g_dev.state.load() != -1 && g_server_state.load() != -1 && !Calibrating())
+        if (g_hlx_healthy.load() && g_dev.state.load() >= 0 && g_server_state.load() != -1 && !Calibrating())
             return "Helix final composite: waiting for first successful frame.";
     }
-	const uint32_t r = g_last_render.load(), o = g_last_output.load();
+	const uint32_t r = g_last_render.load(), o = ObservedOutput();
 	const char*    hlx = UpscalerName(static_cast<UpscalerKind>(g_upscaler.load()));
 	const auto     target = TargetSize();
 	char           size[96];
@@ -3383,14 +4026,14 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s, %s", UpscalerName(UpscalerKind::Game), size);
 	} else if (!g_hlx_healthy.load()) {
 		std::snprintf(line, sizeof(line), "%s stopped after an error; game FSR3 is running (%s)", hlx, size);
-	} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
+	} else if (g_server_state.load() == -1 || g_dev.state.load() < 0) {
 		std::snprintf(line, sizeof(line), "%s could not start (see logs/hlx_server-*.log); game FSR3 is running", hlx);
 	} else if (Calibrating()) {
 		std::snprintf(line, sizeof(line), "%s: measuring this game's TAA (first run only, about a minute of play): game TAA meanwhile", hlx);
 	} else if (g_dev.state.load() != 2) {
 		std::snprintf(line, sizeof(line), "Starting %s (first start compiles shaders)...", hlx);
 	} else {
-		std::snprintf(line, sizeof(line), "%s, %s, %.1f ms", hlx, size, static_cast<double>(g_last_hlx_ms.load()));
+		std::snprintf(line, sizeof(line), "%s%s, %s%s", hlx, on.c_str(), size, timing);
 	}
 	return line;
 }
@@ -3947,6 +4590,10 @@ uint64_t                  g_early_mask      = 0; // same-frame game history-cont
 uint64_t                  g_early_guides    = 0; // the TAA invocation whose depth/motion HLX's regions hold, under g_mutex
 uint64_t                  g_early_fg_id     = 0; // TAA invocation whose fg_guides.s ran early (before post), under g_mutex
 int                       g_early_fg_set    = -1; // guide set reserved by early fg_guides.s, adopted at TakeComposite
+void FgDropEarlySetLocked() {
+	g_early_fg_set = -1;
+	g_early_fg_id  = 0;
+}
 // KYTY_HLX_EARLY_GUIDES=0: the composite copies depth and motion itself, as before (the title has reused them by then).
 bool GameHistoryMaskWanted() {
     static const bool enabled = [] {
@@ -4798,14 +5445,17 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
             mask.handle = at;
             mask.present = true;
         }
-        static std::atomic<uint64_t> valid {0}, invalid {0};
-        const auto n = mask.present ? valid.fetch_add(1) + 1 : invalid.fetch_add(1) + 1;
-        if (n == 1 || n % 600 == 0) {
-            std::fprintf(stderr, "GTA history mask: descriptor %s valid=%llu invalid=%llu base=0x%llx %ux%u\n",
-                         mask.present ? "valid" : "unavailable", static_cast<unsigned long long>(valid.load()),
-                         static_cast<unsigned long long>(invalid.load()),
-                         static_cast<unsigned long long>(mask.present ? mask.t.Base40() : 0),
-                         mask.present ? mask.t.Width5() + 1u : 0, mask.present ? mask.t.Height5() + 1u : 0);
+        if (UpscalerDiagnosticsWanted()) {
+            static std::atomic<uint64_t> valid {0}, invalid {0};
+            const auto n = mask.present ? valid.fetch_add(1, std::memory_order_relaxed) + 1 :
+                                          invalid.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n == 1 || n % 600 == 0) {
+                std::fprintf(stderr, "GTA history mask: descriptor %s valid=%llu invalid=%llu base=0x%llx %ux%u\n",
+                             mask.present ? "valid" : "unavailable", static_cast<unsigned long long>(valid.load()),
+                             static_cast<unsigned long long>(invalid.load()),
+                             static_cast<unsigned long long>(mask.present ? mask.t.Base40() : 0),
+                             mask.present ? mask.t.Width5() + 1u : 0, mask.present ? mask.t.Height5() + 1u : 0);
+            }
         }
     }
 	float    jitter[2] {};
@@ -4936,8 +5586,12 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		}
 	}
 	NoteInvocation(s);
+	std::shared_ptr<Snapshot> capture;
 	if (CompositeRouteWanted() && rw == s.res[kOutput].t.Width5() + 1u && rh == s.res[kOutput].t.Height5() + 1u) {
 		g_composite_taa = std::make_shared<Snapshot>(s);
+		// The table composite consumes exactly one armed TAA. Share its capture
+		// until the TAA boundary takes it out of the pending queue.
+		if (P.taa_composite_table) capture = g_composite_taa;
 	}
 	// (diagnostic) The depth input's values at two moments of play: device depth lies in [0, 1], linear depth does not.
 	if (!Common::QuietPlay() && (s.id == 2000 || s.id == 3000) && s.res[kDepth].present && static_cast<uint32_t>(s.res[kDepth].t.Format()) == 13u) {
@@ -5021,7 +5675,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		return;
 	}
 	if (g_pending.size() >= 32) g_pending.pop_front();
-	g_pending.push_back(std::make_shared<Snapshot>(s));
+	g_pending.push_back(capture ? std::move(capture) : std::make_shared<Snapshot>(s));
 	g_pending_count.store(static_cast<uint32_t>(g_pending.size()), std::memory_order_release);
 }
 
@@ -5099,13 +5753,28 @@ bool DeviceReady(const Snapshot& s) {
     if (st==0 && Prof().taa_composite_hash_hdr && CompositeRouteWanted() && g_composite_seen.load()<0) return false;
 	if (st == 0) {
 		g_dev.state.store(1, std::memory_order_release);
-		std::thread([copy = s] { g_dev.state.store(InitDevice(copy) ? 2 : -1, std::memory_order_release); }).detach();
+		std::thread([copy = s] {
+			if (InitDevice(copy)) {
+				g_dev.state.store(2, std::memory_order_release);
+			} else if (g_server_state.load() == -1) {
+				TeardownHlx(true);
+			} else {
+				g_dev.state.store(-1, std::memory_order_release);
+			}
+		}).detach();
 	}
 	return st == 2;
 }
 // Whether HLX handles this invocation; once per invocation, so the four jobs agree. Caller holds g_mutex.
 bool Decide(Snapshot& s) {
 	if (s.use_hlx < 0) {
+		// A connected helper given the other FSR 4 DLL (HLX FSR 4 vs Full, which it loads once) goes; the next one gets the
+		// chosen DLL. (ApplySettings retires it at the switch already; this covers a helper spawned in between.)
+		if (const int up = g_upscaler.load(), full = g_hlx_spawned_full.load();
+		    g_hlx.load() >= 0 && full >= 0 && (up == static_cast<int>(UpscalerKind::Hlx) || up == static_cast<int>(UpscalerKind::HlxFull)) &&
+		    full != (up == static_cast<int>(UpscalerKind::HlxFull) ? 1 : 0) && !g_hlx_retire.load()) {
+			RequestHlxRetirement();
+		}
 		// (Only once the runtime self-check has passed: until then the title's FSR3 runs untouched.)
 		const bool hlx_wanted = GetMode() == Mode::Hlx && g_hlx_healthy.load() && !g_hlx_retire.load() && RuntimeVerified();
 		if (!hlx_wanted || !DeviceReady(s)) { // (no helper is started while HLX is not wanted: after a failure, a stop)
@@ -5115,6 +5784,13 @@ bool Decide(Snapshot& s) {
 			// (A frame larger than the textures, e.g. before the preset's level applies, keeps the whole FSR3.)
 			const bool fits = s.Field<uint32_t>(0x6f8) <= g_dev.region[kColor].w && s.Field<uint32_t>(0x6fc) <= g_dev.region[kColor].h;
 			s.use_hlx       = (g_dev.state.load(std::memory_order_acquire) == 2 && active && fits) ? 1 : 0;
+			if (!fits && active && g_dev.state.load(std::memory_order_acquire) == 2) { // (KYTY_UPSCALER_FIT: a grow, after a few)
+				// (the colour target's whole extent, so a dynamic resolution climbing inside it needs one grow, not several)
+				const auto& t  = s.res[kColor].t;
+				const bool  tx = s.res[kColor].present && Plain2D(t);
+				FitMisfit(false, std::max(s.Field<uint32_t>(0x6f8), tx ? t.Width5() + 1u : 0u), std::max(s.Field<uint32_t>(0x6fc), tx ? t.Height5() + 1u : 0u),
+				          g_dev.region[kColor].w, g_dev.region[kColor].h);
+			}
 		}
 		// FSR3's released memory comes back when FSR3 is really wanted (not while a helper restarts for the
 		// other network: the picture holds meanwhile).
@@ -5160,6 +5836,499 @@ bool SkipFsr3Dispatch(uint64_t packet) {
 	return false;
 }
 
+// ---- Live render resolution: title adapters ----
+// An adapter resizes the title's own render targets on the title's own terms and reports the size it applied; the
+// transaction (LiveSwitchTick) owns everything around it: retiring a Helix helper first, confirming the new size on
+// the GPU, and restarting Helix at it. Adapters never touch Helix resources.
+namespace {
+struct LiveRenderAdapter {
+    std::span<const Preset> presets;      // sizes already validated through this title's resize path
+    bool (*available)();
+    uint32_t (*max_height)();             // largest live preset height the title holds
+    void (*request)(uint32_t h);          // start the title-side resize
+    int (*poll)(uint32_t* w, uint32_t* h); // 1 applied (title's size), 0 in progress, -1 refused or failed
+    int (*reason)();                      // positive: refused before resize, negative: size is uncertain
+    void (*cancel_pending)();             // drop an unclaimed request after a host timeout
+    bool (*matches)(const Snapshot& s, uint32_t w, uint32_t h);
+};
+// Live-resolution port onto 0.1.5: the checks below came from later guide work. 0.1.5 has no GTA guide capture
+// directory and no explicit exposure texture, so both are off; the title check is the same as on the source branch.
+const char* GtaCaptureDir() { return nullptr; }
+bool ExplicitExposureEnabled() { return false; }
+bool VerifiedGtaGuideTitle() {
+    static const bool matches = [] {
+        std::string title, version;
+        return Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull && // GtaTemporal::kTaa
+               Loader::SystemContentParamSfoGetString("TITLE_ID", &title) && title == "PPSA38500" &&
+               Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
+    }();
+    return matches;
+}
+// GTA VI (PPSA38500 01.002.001): the loader's executor raises the title's render-thread reset
+// (loader/gtaRenderScaleProbe.h); 2560x1440 (Quality) is the cap: the title's own base PS5 size, inside its fixed
+// 728 MiB render-target pool. Ultra Quality (2944x1656) is not offered: it needs ~864 MiB and stops the title.
+constexpr uint32_t kGtaLiveMaxHeight = 1440;
+constexpr Preset kGtaLivePresets[] = {Preset::UltraPerformance, Preset::Performance, Preset::Balanced, Preset::Quality};
+uint64_t g_gta_replies_at = 0;
+bool GtaLiveAvailable() {
+    using GtaLiveRender::Engine;
+    const int e = GtaLiveRender::g.engine.load(std::memory_order_acquire);
+    return VerifiedGtaGuideTitle() && Prof().sha256 == GtaLiveRender::kSelfSha256 &&
+           GtaLiveRender::g.output_size.load(std::memory_order_acquire)==((3840u<<16u)|2160u) &&
+           e != static_cast<int>(Engine::Unavailable) &&
+           e != static_cast<int>(Engine::TimedOut) && GtaLiveRender::g.max_h.load() != 0;
+}
+uint32_t GtaLiveMaxHeight() { return std::min(GtaLiveRender::g.max_h.load(std::memory_order_acquire), kGtaLiveMaxHeight); }
+void GtaLiveRequest(uint32_t h) {
+    g_gta_replies_at = GtaLiveRender::g.replies.load(std::memory_order_acquire);
+    GtaLiveRender::g.request_h.store(h, std::memory_order_release);
+}
+int GtaLivePoll(uint32_t* w, uint32_t* h) {
+    using GtaLiveRender::Engine;
+    auto& g = GtaLiveRender::g;
+    if (g.replies.load(std::memory_order_acquire) == g_gta_replies_at) return 0;
+    const int e = g.engine.load(std::memory_order_acquire);
+    if (e == static_cast<int>(Engine::Rejected) || e == static_cast<int>(Engine::TimedOut)) return -1;
+    if (e == static_cast<int>(Engine::Idle)) {
+        *w = g.engine_w.load(std::memory_order_acquire);
+        *h = g.engine_h.load(std::memory_order_acquire);
+        return 1;
+    }
+    return 0;
+}
+int GtaLiveReason() {
+    return GtaLiveRender::g.engine.load() == static_cast<int>(GtaLiveRender::Engine::TimedOut) ? -1 : GtaLiveRender::g.reject.load();
+}
+void GtaLiveCancelPending() { GtaLiveRender::g.request_h.exchange(0,std::memory_order_acq_rel); }
+bool GtaLiveMatches(const Snapshot& s, uint32_t w, uint32_t h) {
+    if (!Implausible(s).empty() || s.Field<uint32_t>(0x6f8)!=w || s.Field<uint32_t>(0x6fc)!=h ||
+        s.Field<uint32_t>(0x700)!=w || s.Field<uint32_t>(0x704)!=h) return false;
+    const auto& color=s.res[kColor].t;
+    const auto& depth=s.res[kDepth].t;
+    const auto& motion=s.res[kMotion].t;
+    return color.Width5()+1u==w && color.Height5()+1u==h &&
+           depth.Width5()+1u>=w && depth.Height5()+1u>=h &&
+           motion.Width5()+1u>=w && motion.Height5()+1u>=h;
+}
+const LiveRenderAdapter kGtaAdapter {kGtaLivePresets, GtaLiveAvailable, GtaLiveMaxHeight, GtaLiveRequest, GtaLivePoll,
+                                     GtaLiveReason, GtaLiveCancelPending, GtaLiveMatches};
+constexpr Preset kYoteiLivePresets[] = {Preset::Performance, Preset::Quality};
+bool YoteiLiveAvailable() {
+    static const bool matched=[] {
+        std::string title, version;
+        return YoteiLiveOptIn() && !YoteiRoundTripTrigger() && Prof().drs && !Prof().taa &&
+               Prof().sha256=="0c5377bb5fa74e80d57d4d9589430550721cac658ee4f259b837e371b2c99ca6" &&
+               Loader::SystemContentParamSfoGetString("TITLE_ID",&title) && title=="PPSA26344" &&
+               Loader::SystemContentParamSfoGetString("APP_VER",&version) && version=="02.002.000" &&
+               !std::getenv("KYTY_NATIVE_UPSCALER_DRS") && !std::getenv("KYTY_NATIVE_UPSCALER_RENDER");
+    }();
+    return matched && GetMode()==Mode::Off && RuntimeVerified() && g_last_output.load()==((3840u<<16u)|2160u);
+}
+void YoteiLiveRequest(uint32_t h) {
+    g_yotei_live_level.store(h==1080 ? 15 : 10,std::memory_order_release);
+}
+int YoteiLivePoll(uint32_t* w,uint32_t* h) {
+    const auto size=g_last_render.load(std::memory_order_acquire);
+    *w=size>>16u; *h=size&0xffffu;
+    return LevelSize(g_yotei_live_level.load(std::memory_order_acquire))==std::pair{*w,*h} ? 1 : 0;
+}
+void YoteiLiveCancelPending() { g_yotei_live_level.store(-1,std::memory_order_release); }
+bool YoteiLiveMatches(const Snapshot& s,uint32_t w,uint32_t h) {
+    if (!Implausible(s).empty() || s.Field<uint32_t>(0x6f8)!=w || s.Field<uint32_t>(0x6fc)!=h ||
+        s.Field<uint32_t>(0x700)!=3840 || s.Field<uint32_t>(0x704)!=2160) return false;
+    for (unsigned i: {kColor,kDepth,kMotion}) {
+        const auto& t=s.res[i].t;
+        if (t.Width5()+1u!=w || t.Height5()+1u!=h) return false;
+    }
+    return true;
+}
+const LiveRenderAdapter kYoteiAdapter {kYoteiLivePresets,YoteiLiveAvailable,[] { return 1440u; },YoteiLiveRequest,YoteiLivePoll,
+                                       [] { return 0; },YoteiLiveCancelPending,YoteiLiveMatches};
+const LiveRenderAdapter* LiveAdapter() {
+    if (!LiveSwitchOptIn()) return nullptr;
+    if (kGtaAdapter.available()) return &kGtaAdapter;
+    if (kYoteiAdapter.available()) return &kYoteiAdapter;
+    return nullptr;
+}
+// The presets a live transition may target, at the title's 4K output: never DLAA (native), never above the adapter's
+// cap. Without an adapter only the measured fixed size of the live upscaler test (Performance) qualifies.
+bool LiveLevelAllowed(int level) {
+    if (level < 0) return false;
+    const auto* a = LiveAdapter();
+    if (!a) return level == 15;
+    for (Preset p: a->presets) {
+        const int l = PresetLevelFor(p, 2160);
+        if (l == level && LevelSize(l).second <= a->max_height()) return true;
+    }
+    return false;
+}
+bool LiveSessionAvailable() {
+    // Live GTA FG can be suspended by the transaction; other titles must still have FG off.
+    // Actual retirement is required in FgDrain before the Helix or title resources are touched.
+    if (!LiveSwitchOptIn() || !RuntimeVerified() || Calibrating() ||
+        ((FrameGen()!=FrameGenMode::Off || FgBusy()) && !LiveFrameGenOptIn()) || g_auto.load() || EnvMode()!=Mode::Off || !LiveLevelAllowed(g_level.load()) ||
+        g_output_h.load()!=0 || g_live_phase.load()==LivePhase::Failed ||
+        GtaCaptureDir() || std::getenv("KYTY_GTA_HLX_GHOST") ||
+        std::getenv("KYTY_GTA_HLX_REJECTION_GAIN") ||
+        ExplicitExposureEnabled()) return false;
+    const auto size=LevelSize(g_level.load());
+    return g_last_render.load()==((size.first<<16u)|size.second);
+}
+} // namespace
+
+// GTA's composite path has its own verified live backend transitions. Yotei's live DRS path
+// currently runs only with the title's own FSR3.
+bool LiveSwitchAvailable() {
+    return LiveSessionAvailable() && VerifiedGtaGuideTitle() && (kGtaAdapter.available() || GtaFixedLiveOptIn());
+}
+int LiveSwitchPending() { return LiveBackend(g_live_request.load(std::memory_order_acquire)); }
+bool RequestLiveUpscaler(UpscalerKind target) {
+    if (!LiveSwitchAvailable() || target<UpscalerKind::Game || target>=UpscalerKind::Count ||
+        !LiveUpscalerTarget(target) || !UpscalerAvailable(target) || CurrentSettings().upscaler==target) return false;
+    uint32_t expected=kNoLiveRequest;
+    return g_live_request.compare_exchange_strong(expected,EncodeLiveRequest(target),std::memory_order_acq_rel);
+}
+bool LiveRenderAvailable() { return LiveAdapter() != nullptr && LiveSessionAvailable(); }
+std::vector<Preset> LiveRenderPresets() {
+    std::vector<Preset> out;
+    const auto* a = LiveAdapter();
+    if (!a) return out;
+    for (Preset p: a->presets) {
+        const int l = PresetLevelFor(p, 2160);
+        if (l > 0 && LevelSize(l).second <= a->max_height()) out.push_back(p);
+    }
+    return out;
+}
+// The API boundary: only a listed preset height, only when nothing else is in flight. An unsupported height (GTA
+// VI's Ultra Quality, any DLAA, a test value) is refused here, before the title is touched.
+bool RequestLiveRender(uint32_t height) {
+    if (!LiveRenderAvailable() || LiveSwitchPending() >= 0) return false;
+    bool listed = false;
+    for (Preset p: LiveRenderPresets()) listed = listed || LevelSize(PresetLevelFor(p, 2160)).second == height;
+    if (!listed) {
+        LogJson(R"({"event":"live_render","phase":"refused_unsupported","height":%u})", height);
+        return false;
+    }
+    if (LevelSize(g_level.load()).second == height) return false; // already there
+    uint32_t expected = kNoLiveRequest;
+    return g_live_request.compare_exchange_strong(expected, EncodeLiveRequest(CurrentSettings().upscaler, height),
+                                                  std::memory_order_acq_rel);
+}
+uint32_t LiveRenderRequested() { return g_live_request.load(std::memory_order_acquire) >> 8u; }
+std::pair<uint32_t, uint32_t> LiveRenderConfirmed() {
+    const uint32_t v = g_live_render_confirmed.load(std::memory_order_acquire);
+    return {v >> 16u, v & 0xffffu};
+}
+std::string LiveRenderStatus() {
+    char b[200];
+    const uint32_t req = LiveRenderRequested();
+    const auto conf = LiveRenderConfirmed();
+    if (req != 0) {
+        std::snprintf(b, sizeof(b), "Render: requested %u x %u; the title is %s.", req * 16u / 9u, req,
+                      g_live_phase.load() == LivePhase::Confirm ? "verifying the new size on the GPU" : "applying the change");
+        return b;
+    }
+    const int result = g_live_render_result.load(std::memory_order_acquire);
+    const int why = g_live_render_reason.load();
+    if (result < 0) {
+        const char* reason = why == -1 ? "the title did not confirm the resize in time" :
+                             why == -2 ? "GPU resources did not confirm the requested size" :
+                             why == -3 ? "the verified resize path became unavailable" :
+                             why == -4 ? "frame generation did not drain its work; resize was cancelled" : GtaLiveRender::RejectText(why);
+        std::snprintf(b, sizeof(b), "Render change failed: %s.", reason);
+        return b;
+    }
+    const auto seen=g_last_render.load(std::memory_order_acquire);
+    if (conf.first != 0 && seen==((conf.first<<16u)|conf.second)) {
+        std::snprintf(b, sizeof(b), "Render: %u x %u confirmed from game render buffers.", conf.first, conf.second);
+        return b;
+    }
+    return "";
+}
+std::string LiveSwitchStatus() {
+    switch(g_live_phase.load(std::memory_order_acquire)) {
+    case LivePhase::FgDrain: return "Live switch: suspending frame generation and draining its GPU work.";
+    case LivePhase::Drain: return "Live switch: native TAA while GPU work drains.";
+    case LivePhase::Retire: return "Live switch: retiring previous Helix helper.";
+    case LivePhase::NativeGap: return "Live switch: native TAA while resources settle.";
+    case LivePhase::Starting: return "Live switch: starting and verifying selected Helix network.";
+    case LivePhase::Resize: return "Live switch: the title is re-creating its render targets.";
+    case LivePhase::Confirm: return "Live switch: verifying the new render size on the GPU.";
+    case LivePhase::Failed: return "Live switching stopped. Restart to try again.";
+    case LivePhase::Idle: return LiveSwitchPending()>=0 ? "Live switch queued; waiting for a verified render frame." : "";
+    }
+    return "";
+}
+namespace {
+// Caller holds g_mutex at the serial graphics TAA boundary. In a drain,
+// only the stage-4 title TAA is allowed; an already-armed composite keeps
+// its original backend until its GPU work completes.
+bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
+    if (!LiveSwitchOptIn() || compute_ring || s.stage!=4) return false;
+    // Keep availability checks and clock/descriptor reads off the normal frame path.
+    // The scripted diagnostic still needs its per-frame counters.
+    static const bool scripted=[] {
+        const auto* v=std::getenv("KYTY_GTA_LIVE_UPSCALER_TEST");
+        return v && !std::strcmp(v,"1");
+    }();
+    if (!scripted && g_live_request.load(std::memory_order_acquire)==kNoLiveRequest) {
+        if (g_live_phase.load(std::memory_order_acquire)!=LivePhase::Failed) return false;
+        if (GetMode()!=Mode::Hlx) return true; // failed, already back on game reconstruction
+    }
+    static uint64_t phase_eop=0, frames=0, confirm_frames=0;
+    static double phase_time=0;
+    static const LiveRenderAdapter* resize_adapter=nullptr;
+    static double queued_at=0;
+    static FrameGenMode resume_fg=FrameGenMode::Off; // owned by this serial boundary under g_mutex
+    const auto eop=g_live_probe_eop.load(std::memory_order_acquire);
+    const auto now=MonoSec();
+    ++frames;
+    const uint32_t rw=s.Field<uint32_t>(0x6f8), rh=s.Field<uint32_t>(0x6fc);
+    const auto level_size=LevelSize(g_level.load());
+    const bool valid=(LiveSwitchAvailable() || LiveRenderAvailable()) && rw==level_size.first && rh==level_size.second;
+    // The test exercises the same request API used by the PS menu.
+    static unsigned test_step=0;
+    static uint64_t test_eop=0;
+    if (scripted && valid && LiveSwitchPending()<0 && g_live_phase.load()==LivePhase::Idle) {
+        const auto current=CurrentSettings().upscaler;
+        constexpr UpscalerKind sequence[]={UpscalerKind::HlxDlss,UpscalerKind::Hlx,UpscalerKind::HlxDlss,UpscalerKind::Game};
+        if (test_step<std::size(sequence) &&
+            (test_step==0 ? eop>=900 && frames>=240 :
+                eop-test_eop>=180 && (current==UpscalerKind::Game || g_hlx_good.load()>=180))) {
+            if (RequestLiveUpscaler(sequence[test_step])) {++test_step;test_eop=eop;}
+        }
+    }
+    const auto phase=g_live_phase.load(std::memory_order_acquire);
+    const uint32_t command=g_live_request.load(std::memory_order_acquire);
+    const int request=LiveBackend(command);
+    if (request<0) {
+        if (phase!=LivePhase::Failed) return false;
+        // Keep native TAA while previously translated composite work finishes, then switch the settings to Game.
+        if (GetMode()==Mode::Hlx && g_dev.state.load()!=1 && g_composite_armed==0 && g_inflight.empty() &&
+            eop-phase_eop>=60 && now-phase_time>=2.0) {
+            auto settings=CurrentSettings();
+            settings.upscaler=UpscalerKind::Game;
+            ApplySettings(settings);
+        }
+        return true;
+    }
+    const auto target=static_cast<UpscalerKind>(request);
+    const uint32_t render_h=command>>8u;
+    auto transition=[&](LivePhase next,const char* label) {
+        phase_eop=eop;phase_time=now;frames=0;
+        g_live_phase.store(next,std::memory_order_release);
+        std::fprintf(stderr,"[live transition] %s target=%d height=%u render=%ux%u mono=%.3f fg=%d\n",label,request,render_h,rw,rh,now,static_cast<int>(FrameGen()));
+        LogJson(R"({"event":"live_switch","phase":"%s","target":%d,"render_h":%u,"render":[%u,%u],"level":%d,"eop":%llu,"mono":%.6f,"device":%d,"backend":%d,"good":%u})",
+            label,request,render_h,rw,rh,g_level.load(),(unsigned long long)eop,now,g_dev.state.load(),g_hlx_backend.load(),g_hlx_good.load());
+    };
+    auto finish=[&](bool ok,const char* label) {
+        // Only resume on a verified healthy Helix route, never during a failed/uncertain resize or native TAA.
+        if (ok && resume_fg!=FrameGenMode::Off && g_fg.state.load()!=-2 && GetMode()==Mode::Hlx && g_hlx_healthy.load() &&
+            g_dev.state.load()==2 && !g_hlx_retire.load()) {
+            SetFrameGen(resume_fg);
+            std::fprintf(stderr,"[live transition] FG restored, game=%u lines, FG=%u lines\n",LevelSize(g_level.load()).second,FgWorkingHeight());
+        }
+        resume_fg=FrameGenMode::Off;
+        transition(ok?LivePhase::Idle:LivePhase::Failed,label);
+        g_live_request.store(kNoLiveRequest,std::memory_order_release);
+        queued_at=0;
+        test_eop=eop;
+    };
+    // The title refused before changing its resources. The previous backend can resume at the verified old size.
+    auto render_refused=[&](int reason,const char* label) {
+        g_live_render_reason.store(reason,std::memory_order_release);
+        g_live_render_result.store(-1,std::memory_order_release);
+        if (target==UpscalerKind::Game) {
+            finish(true,label);
+        } else {
+            transition(LivePhase::NativeGap,label);
+            g_live_request.store(EncodeLiveRequest(target),std::memory_order_release);
+        }
+    };
+    auto render_failed=[&](int reason,const char* label) {
+        if (resize_adapter) resize_adapter->cancel_pending();
+        g_live_render_confirmed.store(0,std::memory_order_release);
+        g_live_render_reason.store(reason,std::memory_order_relaxed);
+        g_live_render_result.store(-1,std::memory_order_release);
+        finish(false,label);
+    };
+    auto start=[&] {
+        if (g_dev.state.load(std::memory_order_acquire)!=0 || g_hlx_retire.load() ||
+            !g_inflight.empty() || g_composite_armed!=0 || GetMode()!=Mode::Off) {
+            finish(false,"start_not_idle");return;
+        }
+        // Do not rely on an optional environment memory guard for live starts.
+        const MemState ms=ReadMemState(true);
+        if (ms.gpu<0 || ms.gpu_limit<=0 || ms.headroom<HlxNeedMiB(0)+256 ||
+            !GpuRoomFor(ms,HlxNeedMiB(0))) {
+            {
+                std::lock_guard lock(g_up_note_mutex);
+                g_up_note="Helix start refused by the memory guard. Game reconstruction is active.";
+            }
+            LogJson(R"({"event":"live_memory_guard","available_mib":%ld,"swappable_mib":%ld,"gpu_mib":%ld,"gpu_limit_mib":%ld,"need_mib":%ld})",
+                    ms.available,ms.swappable,ms.gpu,ms.gpu_limit,HlxNeedMiB(0)+256);
+            finish(true,"memory_guard");return;
+        }
+        g_hlx_good.store(0);g_composite_time=0;
+        g_composite_taa.reset();g_taa_good_valid=false;
+        g_hlx_reset.store(true);
+        auto settings=CurrentSettings();settings.upscaler=target;
+        ApplySettings(settings);
+        if (CurrentSettings().upscaler!=target) {finish(false,"start_refused");return;}
+        transition(LivePhase::Starting,"start_network");
+    };
+    auto begin_resize=[&] {
+        resize_adapter=nullptr;confirm_frames=0;
+        transition(LivePhase::Resize,"title_resize");
+    };
+    // If the actual render size/config changes, do not start a new backend. A resize in flight is the one case where
+    // the size may move. Once draining, keep bypassing new Helix work until teardown is complete.
+    if (!valid && (phase==LivePhase::Idle || phase==LivePhase::NativeGap)) {
+        finish(false,"configuration_changed");return true;
+    }
+    switch(phase) {
+    case LivePhase::Idle:
+        if (queued_at==0) queued_at=now;
+        if (render_h==0 && CurrentSettings().upscaler==target) {finish(true,"already_selected");return false;}
+        if (LiveFrameGenOptIn() && (FrameGen()!=FrameGenMode::Off || FgBusy())) {
+            resume_fg=FrameGen();
+            if (resume_fg!=FrameGenMode::Off) SetFrameGen(FrameGenMode::Off);
+            transition(LivePhase::FgDrain,"suspend_fg");
+            return false; // keep the current Helix backend producing real frames while FG drains
+        }
+        if (GetMode()==Mode::Off) {
+            if (render_h!=0) begin_resize();
+            else start();
+            return true;
+        }
+        if (!g_hlx_healthy.load() || g_dev.state.load()<0) {
+            finish(false,"old_backend_failed");return true;
+        }
+        if (g_dev.state.load()==2 && g_hlx_good.load()>0 && !g_hlx_retire.load() && g_composite_armed==0) {
+            transition(LivePhase::Drain,"drain_old");
+            return true;
+        }
+        if (now-queued_at>65.0) {finish(false,"old_backend_not_ready");return true;}
+        return false;
+    case LivePhase::FgDrain:
+        if (!FgBusy()) {
+            // Old FG work has drained and the private allocations have been retired.
+            queued_at=0;
+            transition(LivePhase::Idle,"fg_drained");
+        } else if (now-phase_time>12.0) {
+            // Never resize while the old FG resources are owned; keep the working backend, and allow retry.
+            if (render_h!=0) {
+                g_live_render_reason.store(-4,std::memory_order_relaxed);
+                g_live_render_result.store(-1,std::memory_order_release);
+            }
+            finish(true,"fg_drain_timeout");
+        }
+        return false;
+    case LivePhase::Drain:
+        if (now-phase_time>30.0) {finish(false,"drain_timeout");return true;}
+        if (frames>=60 && eop-phase_eop>=60 && now-phase_time>=2.0 &&
+            g_composite_armed==0 && g_inflight.empty()) {
+            RequestHlxRetirement();
+            transition(LivePhase::Retire,"retire_helper");
+        }
+        return true;
+    case LivePhase::Retire:
+        if (g_dev.state.load()<0) {finish(false,"retire_failed");return true;}
+        if (now-phase_time>30.0) {finish(false,"retire_timeout");return true;}
+        if (g_dev.state.load(std::memory_order_acquire)==0 && !g_hlx_retire.load()) {
+            auto settings=CurrentSettings();settings.upscaler=UpscalerKind::Game;
+            ApplySettings(settings);
+            g_composite_taa.reset();g_taa_good_valid=false;g_hlx_good.store(0);
+            if (render_h!=0) begin_resize();
+            else if (target==UpscalerKind::Game) finish(true,"native_active");
+            else transition(LivePhase::NativeGap,"native_gap");
+        }
+        return true;
+    case LivePhase::Resize: {
+        // The title's TAA runs meanwhile; no Helix device exists (retired above, or never started).
+        if (!resize_adapter) {
+            resize_adapter=LiveAdapter();
+            if (!resize_adapter) {render_failed(-3,"adapter_gone");return true;}
+            resize_adapter->request(render_h);return true;
+        }
+        // Continue polling the same adapter even if its availability changes after accepting the request.
+        uint32_t ew=0,eh=0;
+        const int r=resize_adapter->poll(&ew,&eh);
+        if (r<0) {
+            const int reason=resize_adapter->reason();
+            if (reason<=0) render_failed(-1,"title_timeout");
+            else render_refused(reason,"title_refused");
+            return true;
+        }
+        if (r==0 && now-phase_time>60.0) {
+            render_failed(-1,"title_timeout");return true;
+        }
+        if (r>0) {
+            if (eh!=render_h || ew!=render_h*16u/9u) {
+                // The title applied another size than asked: stop, never relabel it.
+                render_failed(-2,"title_size_mismatch");return true;
+            }
+            transition(LivePhase::Confirm,"title_resized");
+        }
+        return true;
+    }
+    case LivePhase::Confirm:
+        // GPU-derived: the title's TAA reads colour (and depth, motion) at the new size, frame after frame.
+        if (resize_adapter->matches(s,render_h*16u/9u,render_h)) {
+            ++confirm_frames;
+        } else {
+            confirm_frames=0;
+        }
+        if (now-phase_time>20.0) {
+            render_failed(-2,"gpu_size_unconfirmed");return true;
+        }
+        if (confirm_frames>=30 && eop-phase_eop>=30) {
+            Preset preset=Preset::Custom;
+            for (Preset p: resize_adapter->presets) if (LevelSize(PresetLevelFor(p,2160)).second==render_h) preset=p;
+            auto settings=CurrentSettings();
+            settings.upscaler=UpscalerKind::Game;settings.preset=preset;
+            ApplySettings(settings);
+            const auto now_size=LevelSize(g_level.load());
+            if (now_size.first!=rw || now_size.second!=rh) {render_failed(-2,"level_mismatch");return true;}
+            resize_adapter->cancel_pending();
+            g_live_render_confirmed.store((rw<<16u)|rh,std::memory_order_release);
+            g_live_render_result.store(1,std::memory_order_release);
+            g_live_render_reason.store(0,std::memory_order_release);
+            g_hlx_reset.store(true);
+            if (target==UpscalerKind::Game) finish(true,"render_confirmed");
+            else {
+                transition(LivePhase::NativeGap,"render_confirmed_native_gap");
+                g_live_request.store(EncodeLiveRequest(target),std::memory_order_release);
+            }
+        }
+        return true;
+    case LivePhase::NativeGap:
+        // Retire already verified the helper exit and KFD teardown. Require a second
+        // of real GPU progress, then recheck available RAM and GTT in start().
+        if (frames>=30 && eop-phase_eop>=30 && now-phase_time>=1.0) {start();return true;}
+        return false;
+    case LivePhase::Starting: {
+        if (!g_hlx_healthy.load() || g_dev.state.load()<0 || now-phase_time>65.0) {
+            finish(false,"backend_failed_or_timeout");return true;
+        }
+        uint32_t cw=0,ch=0,ow=0,oh=0;
+        if (g_hlx_backend.load()==(target==UpscalerKind::HlxDlss?1:0) &&
+            g_hlx_good.load()>0 && CompletedCompositeSize(cw,ch,ow,oh) &&
+            cw==level_size.first && ch==level_size.second && ow==3840 && oh==2160) {
+            finish(true,"network_active");
+        }
+        return false;
+    }
+    case LivePhase::Failed: return false;
+    }
+    return false;
+}
+} // namespace
+
+// Caller holds g_mutex. Both a captured dispatch and a final composite
+// can submit their owned snapshot directly.
+static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_ring, Boundary* out);
+
 bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary* out) {
 	if (!Enabled() || g_pending_count.load(std::memory_order_acquire) == 0) {
 		return false;
@@ -5169,10 +6338,15 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	if (it == g_pending.end()) {
 		return false;
 	}
-	auto s = *it;
-	s->compute_ring = compute_ring;
+	auto s = std::move(*it);
 	g_pending.erase(it);
 	g_pending_count.store(static_cast<uint32_t>(g_pending.size()), std::memory_order_release);
+	return TakeBoundaryLocked(s, compute_ring, out);
+}
+
+static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_ring, Boundary* out) {
+	s->compute_ring = compute_ring;
+	if (LiveSwitchTick(*s, compute_ring)) return false;
 	const Mode mode = GetMode();
 	if (CompositeRouteWanted() && s->stage != 5 && !Calibrating()) {
 		// The game post-processes at render size. Leave an exposed, jittered scene
@@ -5197,7 +6371,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		if (!logged_first) {
 			logged_first = true;
 			LogJson("{\"event\":\"hlx_startup\",\"phase\":\"replace_game_taa\",\"packet\":\"0x%llx\"}",
-			        static_cast<unsigned long long>(packet));
+			        static_cast<unsigned long long>(s->packet));
 		}
 		const uint32_t slot = static_cast<uint32_t>(s->id % kSlots);
 		const uint64_t tab = kPassthroughTables + slot * 128u;
@@ -5210,7 +6384,9 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		g_composite_armed = s->id; // (this frame's composite reconstructs with exactly these inputs)
 		// Early guides: depth and motion vectors are copied here, where the title's TAA reads them. By the final composite
 		// GTA VI has reused their memory for other targets; the composite points HLX and frame generation at these copies.
-		std::vector<uint32_t> early;
+		auto& early = out->before;
+		early.clear();
+		early.reserve(192);
 		g_early_guides = 0;
 		g_early_mask = 0;
 		if (g_early_fg_set >= 0) { // previous TAA never reached TakeComposite: free its unused guide set
@@ -5221,39 +6397,53 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		}
 		if (EarlyGuidesWanted() && s->res[kDepth].present && s->res[kMotion].present && g_dev.region[kDepth].bytes != 0 &&
 		    g_dev.region[kMotion].bytes != 0) {
-			unsigned k = 0;
-			for (unsigned i: {kDepth, kMotion}) {
-				const uint64_t et   = kEarlyTables + (slot * 3u + k++) * 64u;
-				const uint64_t code = i == kDepth && Prof().taa_depth_linear ? kCodeCopy1Rz : CopyCode(g_dev.region[i].format);
-				WriteCopyTable(et, s->res[i].t, g_dev.hlx[i]);
-				EmitDispatch(early, code, et, g_dev.region[i], std::min(w, g_dev.region[i].w), std::min(h, g_dev.region[i].h), compute_ring);
+			const uint64_t base = kEarlyTables + slot * kEarlyStride;
+			bool fused = false;
+			if (FgGuidesWanted() && RuntimeVerified() &&
+				(g_fg.state.load(std::memory_order_acquire) == 2 || (LiveFrameGenOptIn() && FgReady(*s))) &&
+				g_dev.control.cpu != nullptr) {
+				s->dims[kDepth]  = {std::min(s->res[kDepth].t.Width5() + 1u, w), std::min(s->res[kDepth].t.Height5() + 1u, h)};
+				s->dims[kMotion] = {std::min(s->res[kMotion].t.Width5() + 1u, w), std::min(s->res[kMotion].t.Height5() + 1u, h)};
+				s->dims[kColor]  = {w, h};
+				unsigned early_table = 0;
+				fused = FgEmit(*s, slot, early_table, compute_ring, early, true);
+				if (s->fg_set >= 0) {
+					static bool noted = false;
+					if (!noted && UpscalerDiagnosticsWanted()) {
+						noted = true;
+						LogJson("{\"event\":\"early_framegen\",\"fused\":%d}", fused ? 1 : 0);
+					}
+					g_early_fg_set = s->fg_set;
+					g_early_fg_id  = s->id;
+				}
 			}
-            g_early_guides = s->id;
-            if (GameHistoryMaskWanted() && s->res[kReactive].present && g_dev.region[kReactive].bytes != 0 &&
-                g_dev.region[kReactive].format == 1u && w <= g_dev.region[kReactive].w &&
-                h <= g_dev.region[kReactive].h) {
-                const uint64_t et = kEarlyTables + (slot * 3u + 2u) * 64u;
-                WriteCopyTable(et, s->res[kReactive].t, g_dev.hlx[kReactive]);
-                EmitDispatch(early, kCodeCopy1, et, g_dev.region[kReactive], w, h, compute_ring);
-                g_early_mask = s->id;
-                g_dev.cleared_dims[kReactive] = 0; // next zero-fallback frame must clear again
-            }
-            // Emit fg_guides.s here while depth/motion are hot in L2 cache instead of delaying TakeComposite's Helix EOP.
-            if (FgGuidesWanted() && RuntimeVerified() && g_fg.state.load(std::memory_order_acquire) == 2 &&
-                g_dev.control.cpu != nullptr) {
-                s->dims[kDepth]  = {std::min(s->res[kDepth].t.Width5() + 1u, w), std::min(s->res[kDepth].t.Height5() + 1u, h)};
-                s->dims[kMotion] = {std::min(s->res[kMotion].t.Width5() + 1u, w), std::min(s->res[kMotion].t.Height5() + 1u, h)};
-                s->dims[kColor]  = {w, h};
-                unsigned early_table = 0;
-                FgEmit(*s, slot, early_table, compute_ring, early, true, false);
-                if (s->fg_set >= 0) {
-                    g_early_fg_set = s->fg_set;
-                    g_early_fg_id  = s->id;
-                }
-            }
-			static std::atomic<unsigned> told {0};
-			if (told.fetch_add(1) < 2) {
-				LogJson("{\"event\":\"early_guides\",\"invocation\":%llu,\"render\":[%u,%u]}", static_cast<unsigned long long>(s->id), w, h);
+			// Reduced or unavailable FG guides still need both full-size HLX inputs.
+			if (!fused) {
+				unsigned k = 0;
+				for (unsigned i: {kDepth, kMotion}) {
+					const auto& region = g_dev.region[i];
+					const uint64_t et = base + 128 + k++ * 64u;
+					const uint64_t code = i == kDepth && Prof().taa_depth_linear ? kCodeCopy1Rz : CopyCode(region.format);
+					WriteCopyTable(et, s->res[i].t, g_dev.hlx[i]);
+					EmitDispatch(early, code, et, region, std::min(w, region.w), std::min(h, region.h), compute_ring);
+				}
+			}
+			g_early_guides = s->id;
+			if (GameHistoryMaskWanted() && s->res[kReactive].present && g_dev.region[kReactive].bytes != 0 &&
+				g_dev.region[kReactive].format == 1u && w <= g_dev.region[kReactive].w &&
+				h <= g_dev.region[kReactive].h) {
+				const uint64_t et = base + 256;
+				WriteCopyTable(et, s->res[kReactive].t, g_dev.hlx[kReactive]);
+				EmitDispatch(early, kCodeCopy1, et, g_dev.region[kReactive], w, h, compute_ring);
+				g_early_mask = s->id;
+				g_dev.cleared_dims[kReactive] = 0; // next zero-fallback frame must clear again
+			}
+			if (UpscalerDiagnosticsWanted()) {
+				static unsigned told = 0; // under g_mutex
+				if (told < 2) {
+					++told;
+					LogJson("{\"event\":\"early_guides\",\"invocation\":%llu,\"render\":[%u,%u]}", static_cast<unsigned long long>(s->id), w, h);
+				}
 			}
 		}
 		const bool keep_taa = CompositeKeepsTaa() || s->keep_taa;
@@ -5263,13 +6453,11 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 			out->id            = 0;
 			out->gate          = 0;
 			out->skip_dispatch = false;
-			out->before        = std::move(early);
 			return true;
 		}
 		out->id = 0; // a GPU-only replacement, no helper or FG boundary here
 		out->gate = 0;
 		out->skip_dispatch = true;
-		out->before = std::move(early);
 		Region region {};
 		if (const uint32_t rank = GlintRank(); rank != 0) {
 			*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab + 68) = rank;
@@ -5333,10 +6521,10 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		}
 		s->dims[i] = {w, h};
 	}
-	auto fits = [&](unsigned i) {
+	auto fits = [&](unsigned i, bool ignore_extent = false) {
 		const auto& r = g_dev.region[i];
 		const auto& t = s->res[i].t;
-		return s->res[i].present && Plain2D(t) && r.bytes != 0 && s->dims[i][0] <= r.w && s->dims[i][1] <= r.h &&
+		return s->res[i].present && Plain2D(t) && r.bytes != 0 && (ignore_extent || (s->dims[i][0] <= r.w && s->dims[i][1] <= r.h)) &&
 		       (static_cast<uint32_t>(t.Format()) == r.format ||
 		        (Prof().taa_raster && i == kMotion && static_cast<uint32_t>(t.Format()) == 71u && r.format == 29u) ||
 		        // (a table_bicubic_v1 composite's scene, GTA VI's 2_10_10_10: copy4 converts it into the RGBA16F colour region)
@@ -5377,8 +6565,17 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		auto synthetic_mask = [&](unsigned i) {
 			return (i == kReactive || i == kComposition) && !s->res[i].present && Prof().taa && g_dev.region[i].bytes != 0;
 		};
+		// KYTY_UPSCALER_FIT: a region that fails on its extent alone asks for a grow (after a few such invocations).
+		auto extent_misfit = [&](unsigned i, bool output) {
+			if (FitOn() && fits(i, true)) {
+				const auto& t = s->res[i].t;
+				FitMisfit(output, std::max(s->dims[i][0], t.Width5() + 1u), std::max(s->dims[i][1], t.Height5() + 1u), g_dev.region[i].w,
+				          g_dev.region[i].h);
+			}
+		};
 		for (unsigned i: {kColor, kDepth, kMotion, kReactive, kComposition}) {
 			if (!synthetic_mask(i) && !fits(i)) {
+				extent_misfit(i, false);
 				return guides_only(); // all or nothing: the title's FSR3 output stays
 			}
 		}
@@ -5387,6 +6584,11 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		// A larger allocation is capacity, not an upscale request. HLX dispatches only the active output
 		// rectangle when a raster title changes it between scenes.
 		const bool  scaled = out_r.w < s->dims[kOutput][0] || out_r.h < s->dims[kOutput][1];
+		if (g_fit_out_extent.load() && !fits(kOutput)) { // (KYTY_UPSCALER_FIT: a larger output target is a misfit, not a scale)
+			extent_misfit(kOutput, true);
+			return guides_only();
+		}
+		FitFitted();
 		if (scaled ? !(s->res[kOutput].present && Plain2D(s->res[kOutput].t) && out_r.bytes != 0 && out_r.format == 71 &&
 		               static_cast<uint32_t>(s->res[kOutput].t.Format()) == 71 && out_r.w < s->dims[kOutput][0] &&
 		               out_r.h < s->dims[kOutput][1] && table + 7 <= kTablesPerSlot)
@@ -5555,7 +6757,7 @@ bool CompositeShaderMatch(uint64_t ps) {
         g_composite_seen.store(variant,std::memory_order_release);
         if (ready && g_layout_hdr.load()!=variant) {
             // Do not process a frame with incompatible colour flags. Drain helper before restart.
-            g_hlx_retire.store(true);
+            RequestHlxRetirement();
             return false;
         }
     }
@@ -5640,35 +6842,42 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	float dimensions[2] {};
 	std::memcpy(dimensions, globals, sizeof(dimensions));
 	if (std::fabs(dimensions[0] - width) > 0.1f || std::fabs(dimensions[1] - height) > 0.1f) return reject("source dimensions", dimensions[0], dimensions[1], width, height);
-	Snapshot frame {};
+	uint64_t frame_id;
 	{
 		std::lock_guard lock(g_mutex);
-		if (!g_composite_taa) return false;
+		if (!g_composite_taa || !Enabled()) return false;
 		// Only the composite of a frame whose TAA the route replaced: a frame that kept the title's TAA (its capture
 		// failed, or the route was not ready) shows the title's own image, never HLX over another frame's inputs.
 		if (P.taa_composite_table && (g_composite_armed == 0 || g_composite_taa->id != g_composite_armed)) return false;
 		g_composite_armed = 0;
-		frame = *g_composite_taa;
-		if (g_early_guides != 0 && g_early_guides == g_composite_taa->id) { // the TAA pass's copies, not the reused memory
+		const auto taa_id = g_composite_taa->id;
+		// Other composites can reuse a capture. The single-use table route
+		// transfers it to the worker without allocating or copying it again.
+		auto snapshot = P.taa_composite_table ? std::move(g_composite_taa) : std::make_shared<Snapshot>(*g_composite_taa);
+		auto& frame = *snapshot;
+		frame.fg_set = -1; // adopt only a still-reserved set for this exact TAA
+		if (g_early_guides != 0 && g_early_guides == taa_id) { // the TAA pass's copies, not the reused memory
 			frame.res[kDepth].t       = g_dev.hlx[kDepth];
 			frame.res[kDepth].handle  = 0;
 			frame.res[kMotion].t      = g_dev.hlx[kMotion];
 			frame.res[kMotion].handle = 0;
 		}
         if (GameHistoryMaskWanted()) {
-            const bool fresh = g_early_mask != 0 && g_early_mask == g_composite_taa->id && frame.res[kReactive].present;
+            const bool fresh = g_early_mask != 0 && g_early_mask == taa_id && frame.res[kReactive].present;
             if (fresh) {
                 frame.res[kReactive].t = g_dev.hlx[kReactive];
                 frame.res[kReactive].handle = 0;
             } else {
                 frame.res[kReactive].present = false;
             }
-            static std::atomic<uint64_t> supplied {0}, cleared {0};
-            const auto n = fresh ? supplied.fetch_add(1) + 1 : cleared.fetch_add(1) + 1;
-            if (n == 1 || n % 600 == 0)
-                std::fprintf(stderr, "GTA history mask: HLX %s supplied=%llu cleared=%llu\n",
-                             fresh ? "same-frame guide" : "zero fallback", static_cast<unsigned long long>(supplied.load()),
-                             static_cast<unsigned long long>(cleared.load()));
+            if (UpscalerDiagnosticsWanted()) {
+                static uint64_t supplied = 0, cleared = 0; // under g_mutex
+                const auto n = fresh ? ++supplied : ++cleared;
+                if (n == 1 || n % 600 == 0)
+                    std::fprintf(stderr, "GTA history mask: HLX %s supplied=%llu cleared=%llu\n",
+                                 fresh ? "same-frame guide" : "zero fallback", static_cast<unsigned long long>(supplied),
+                                 static_cast<unsigned long long>(cleared));
+            }
         }
 		if (frame.Field<uint32_t>(0x6f8) != width || frame.Field<uint32_t>(0x6fc) != height) return false;
 		frame.id = ++g_sequence;
@@ -5691,7 +6900,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		SetField<uint8_t>(frame, 0x718, elapsed == 0 || elapsed > 0.1 ? 1 : 0);
 		g_composite_time = now;
 		// Adopt early fg_guides.s set (already emitted at TAA time while depth/motion were hot in L2).
-		if (g_early_fg_set >= 0 && g_early_fg_id == g_composite_taa->id) {
+		if (g_early_fg_set >= 0 && g_early_fg_id == taa_id) {
 			const int fk   = g_early_fg_set;
 			g_early_fg_set = -1;
 			g_early_fg_id  = 0;
@@ -5711,10 +6920,9 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 			}
 			g_fg_translated.store(frame.id, std::memory_order_release);
 		}
-		g_pending.push_back(std::make_shared<Snapshot>(frame));
-		g_pending_count.store(static_cast<uint32_t>(g_pending.size()), std::memory_order_release);
+		frame_id = frame.id;
+		if (!TakeBoundaryLocked(snapshot, false, out)) return false;
 	}
-	if (!TakeBoundary(packet, ps, false, out)) return false;
 	const float output_dimensions[4] = {static_cast<float>(g_dev.region[kOutput].w), static_cast<float>(g_dev.region[kOutput].h),
 	                                    1.0f / g_dev.region[kOutput].w, 1.0f / g_dev.region[kOutput].h};
 	uint32_t bits[4];
@@ -5722,7 +6930,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	if (P.taa_composite_table) {
 		// A private copy of the table (HLX's output as its scene) pointing at a private copy of the constants (the
 		// source size = HLX's output size; the output's inverse size, the dither and the rest stay the title's).
-		const uint64_t slot_off = kCompositeWideTables + (frame.id % kSlots) * kCompositeWideBytes;
+		const uint64_t slot_off = kCompositeWideTables + (frame_id % kSlots) * kCompositeWideBytes;
 		static_assert(kCompositeWideTables + kSlots * kCompositeWideBytes <= kControlSize);
 		auto*          tcopy    = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + slot_off);
 		auto*          ccopy    = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + slot_off + 64u);
@@ -5738,7 +6946,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	} else {
 		// Clone this verified composite's globals. Its cubic source dimensions become
 		// 4K, so its normalized scene lookup is 1:1; UI and mirror/crop constants stay.
-		const uint64_t table = kCompositeTables + (frame.id % kSlots) * 128u;
+		const uint64_t table = kCompositeTables + (frame_id % kSlots) * 128u;
 		static_assert(kCompositeTables + kSlots * 128u <= kControlSize);
 		auto* copy = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table);
 		const uint64_t global_address = g_dev.control.va + table + 32u;
@@ -5754,16 +6962,16 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	// This composite's explicit U transform cancels the vertex shader's X
 	// reversal. Its displayed scene and guides use the native render orientation.
 	// (A display-referred scene, GTA VI's, is already encoded: the HUD-less copy takes it as it is.)
-	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false, CompositeLdr());
+	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame_id, out->after, false, CompositeLdr());
 	static std::atomic<unsigned> logged {0};
 	const unsigned seen = logged.fetch_add(1);
 	if (seen == 0) {
 		LogJson("{\"event\":\"hlx_startup\",\"phase\":\"first_composite\",\"invocation\":%llu}",
-		        static_cast<unsigned long long>(frame.id));
+		        static_cast<unsigned long long>(frame_id));
 	}
-	if (seen < 3 || frame.id % 600 == 0) {
+	if (seen < 3 || frame_id % 600 == 0) {
 		LogJson("{\"event\":\"hlx_composite\",\"invocation\":%llu,\"render\":[%u,%u],\"output\":[%u,%u],\"scene_va\":\"0x%llx\",\"sampled_va\":\"0x%llx\",\"user_data\":%u}",
-		        static_cast<unsigned long long>(frame.id), width, height, g_dev.region[kOutput].w, g_dev.region[kOutput].h,
+		        static_cast<unsigned long long>(frame_id), width, height, g_dev.region[kOutput].w, g_dev.region[kOutput].h,
 		        static_cast<unsigned long long>(scene.Base40()), static_cast<unsigned long long>(g_dev.hlx[kOutput].Base40()), cu);
 	}
 	return true;
@@ -5779,6 +6987,7 @@ bool CompositeDrawCount(uint32_t count) {
 FrameGenMode FrameGen() {
 	return static_cast<FrameGenMode>(g_framegen.load());
 }
+bool FgRequiresHudless() { return FgStrictHudless(); }
 bool FgHasHudless() {
 	return Prof().taa_hl_hash != 0;
 }
@@ -5793,12 +7002,14 @@ uint32_t FgDepthFlags() {
 	}
 	return 1u; // Yotei's FSR3 context flags 0x49: inverted, finite (YOTEI_FSR3_HOST_INTERFACE_FINDINGS.md)
 }
+static std::mutex g_fg_mode_mutex;
 void SetFrameGen(FrameGenMode m) {
 	if (!TitleSupported()) return;
 	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
+	const MemState ms = m == FrameGenMode::Off ? MemState {} : ReadMemState(true);
+	std::lock_guard lock(g_fg_mode_mutex);
 	g_fg_changes.fetch_add(1);
-	const MemState ms     = ReadMemState(m != FrameGenMode::Off);
 	const bool     memory = ms.headroom >= 0 && ms.headroom < kFgResumeMiB;
 	const bool     paused = m != FrameGenMode::Off && memory;
 	g_fg_paused           = paused;
@@ -5814,21 +7025,63 @@ void SetFrameGen(FrameGenMode m) {
 	        "\"gpu_limit_mib\":%ld}",
 	        FrameGenName(m), paused ? 1 : 0, ms.available, ms.swappable, ms.stall, ms.gpu, ms.gpu_limit);
 }
-namespace {
-void FgMemoryTickRun() {
-	static int        low = 0, high = 0;
-	static FrameGenGuard::Wait last_wait = FrameGenGuard::Wait::None;
-	static const bool guard = [] {
-		const char* v = std::getenv("KYTY_FRAMEGEN_MEMORY_GUARD");
-		return v == nullptr || v[0] != '0';
-	}();
-	if (!guard || FrameGen() == FrameGenMode::Off) {
-		low = high = 0;
-		last_wait = FrameGenGuard::Wait::None;
-		return;
+uint32_t FgPresenterWorkingHeight() {
+	return FgWorkingHeight();
+}
+bool LiveFrameGenSession() {
+	return LiveFrameGenOptIn() && TitleSupported();
+}
+void FgPresenterInUse(bool busy) {
+    if (LiveFrameGenOptIn()) g_fg_presenter_busy.store(busy,std::memory_order_release);
+}
+bool FgPresenterCanStart() {
+    return g_fg.state.load(std::memory_order_acquire)==2;
+}
+bool FgBusy() {
+	const int st = g_fg.state.load(std::memory_order_acquire);
+	return st == 1 || st == 3 || st == 4 || (LiveFrameGenOptIn() && (st == 2 || g_fg_presenter_busy.load(std::memory_order_acquire)));
+}
+// Live FG (menu): the verified GTA VI live session, Helix reconstructing (the tested FG route), no live render or backend
+// transition in flight or queued, and the title's reset executor idle. Live render / backend requests in turn need FG off
+// and its work drained (FgBusy), so the two never overlap.
+bool LiveFrameGenAvailable() {
+	if (!LiveFrameGenOptIn() || !TitleSupported() || !RuntimeVerified() || g_auto.load() || Calibrating()) return false;
+	if (g_live_phase.load(std::memory_order_acquire) != LivePhase::Idle || LiveSwitchPending() >= 0 ||
+	    GtaLiveRender::g.request_h.load(std::memory_order_acquire) != 0) return false;
+	return FrameGen() != FrameGenMode::Off || // (switching off is always allowed while nothing else is in flight)
+	       (GetMode() == Mode::Hlx && CurrentSettings().upscaler != UpscalerKind::Game && g_hlx_healthy.load() &&
+	        g_dev.state.load(std::memory_order_acquire) == 2 && !g_hlx_retire.load());
+}
+bool RequestLiveFrameGen(FrameGenMode m) {
+	if (m == FrameGenMode::Fsr3Dynamic) m = FrameGenMode::Fsr3; // (dynamic is not offered live)
+	if (FrameGen() == m) return true;                          // idempotent
+	if (!LiveFrameGenAvailable()) return false;
+	if (m != FrameGenMode::Off) {
+        if (g_fg.state.load(std::memory_order_acquire)==-2) return false;
+		int failed = -1; // a failed allocation is retried by an explicit ON (never automatically)
+		g_fg.state.compare_exchange_strong(failed, 0, std::memory_order_acq_rel);
 	}
+	SetFrameGen(m);
+	LogJson("{\"event\":\"framegen_live\",\"mode\":\"%s\",\"native_state\":%d,\"render_h\":%u}", FrameGenName(FrameGen()),
+	        g_fg.state.load(), LevelSize(g_level.load()).second);
+	return true;
+}
+std::string LiveFrameGenStatus() {
+	if (!LiveFrameGenOptIn()) return {};
+	const int st = g_fg.state.load(std::memory_order_acquire);
+	const bool on = FrameGen() != FrameGenMode::Off;
+	if (on && st == -1) return "Frame generation could not allocate its guide buffers. Select On to retry.";
+	if (st == -2) return "FG memory release failed; restart required.";
+    if (on && (st == 0 || st == 1 || st == 3 || st == 4)) return "Frame generation: starting (1080p working buffers).";
+	if (!on && (st == 3 || st == 4)) return "Frame generation off: draining and releasing GPU memory.";
+	if (!on && st == 2) return "Frame generation off.";
+	return {};
+}
+namespace {
+void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wait& last_wait) {
 	const MemState ms = ReadMemState(true);
-	if (ms.headroom < 0) return;
+	std::lock_guard lock(g_fg_mode_mutex);
+	if (ms.headroom < 0 || generation != g_fg_changes.load() || FrameGen() == FrameGenMode::Off) return;
 	// While HLX starts or changes network (a new helper), frame generation steps aside: its GPU buffers go to the
 	// helper, and it comes back once the helper runs and there is room (the user accepts a pause on a switch).
 	const bool hlx_starting = GetMode() == Mode::Hlx && g_hlx_healthy.load() && (g_dev.state.load() != 2 || g_hlx_retire.load() ||
@@ -5836,11 +7089,10 @@ void FgMemoryTickRun() {
 	if (hlx_starting) g_fg_paused = true;
 	if (!g_fg_paused.load()) {
 		// (Running, its own GPU buffers are already in the total.)
-		static int stalled = 0;
 		stalled           = ms.stall > kFgStallPause ? stalled + 1 : 0;
 		const bool memory = ms.headroom < kFgPauseMiB || stalled >= kFgStallChecks;
 		if (memory) { // at once: its buffers stand between a load spike and the OOM killer
-			low = high = 0;
+			high = 0;
 			g_fg_paused = true;
 			char why[256];
 			if (stalled >= kFgStallChecks) {
@@ -5858,7 +7110,7 @@ void FgMemoryTickRun() {
 		const auto wait = FrameGenGuard::ResumeWait(hlx_starting, ms.headroom, ms.stall,
 		                                               kFgResumeMiB, kFgStallResume, kFgResumeChecks, high);
 		if (wait == FrameGenGuard::Wait::None) {
-			low = high = 0;
+			high = 0;
 			g_fg_paused = false;
 			SetFgStatus("");
 			LogJson("{\"event\":\"framegen\",\"paused\":0,\"available_mib\":%ld,\"swappable_mib\":%ld,\"stall\":%.1f,\"gtt_mib\":%ld}",
@@ -5891,15 +7143,24 @@ void FgMemoryTickRun() {
 		}
 		last_wait = wait;
 	}
-	(void)low;
 }
 std::atomic<bool> g_fg_mem_tick_running {false};
 } // namespace
 bool FgMemoryTick() {
-	// Never block the presenter thread on /proc and sysfs reads: run the 250 ms sample off-thread.
-	if (!g_fg_mem_tick_running.exchange(true, std::memory_order_acq_rel)) {
-		std::thread([] {
-			FgMemoryTickRun();
+	// One sampler per uninterrupted FG session. The presenter can restart it
+	// after a toggle. A sample from an older session cannot pause its successor.
+	static const bool guard = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN_MEMORY_GUARD");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (guard && !g_fg_mem_tick_running.exchange(true, std::memory_order_acq_rel)) {
+		std::thread([generation = g_fg_changes.load()] {
+			int high = 0, stalled = 0;
+			auto last_wait = FrameGenGuard::Wait::None;
+			while (generation == g_fg_changes.load() && FrameGen() != FrameGenMode::Off) {
+				FgMemoryTickRun(generation, high, stalled, last_wait);
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			}
 			g_fg_mem_tick_running.store(false, std::memory_order_release);
 		}).detach();
 	}
@@ -5920,12 +7181,14 @@ const char* FrameGenName(FrameGenMode m) {
 		default: return "?";
 	}
 }
-int FgBufferFd(uint64_t* size, uint64_t* generation) {
-	if (g_fg.state.load(std::memory_order_acquire) != 2) {
+int FgBufferFd(const FgFrame& frame, uint64_t* size) {
+	std::lock_guard lock(g_fg.mutex);
+	if (g_fg.state.load(std::memory_order_acquire) != 2 || frame.buffer_generation != g_fg.generation ||
+	    frame.set < 0 || static_cast<unsigned>(frame.set) >= kFgSets ||
+	    g_fg.set[frame.set].load(std::memory_order_acquire) != 3 || g_fg.frame[frame.set].seq != frame.seq) {
 		return -1;
 	}
-	*size       = g_fg.buf.size;
-	*generation = g_fg.generation.load();
+	*size = g_fg.buf.size;
 	return ::fcntl(g_fg.buf.fd, F_DUPFD_CLOEXEC, 0);
 }
 namespace {
@@ -5933,7 +7196,13 @@ std::atomic<uint64_t>                 g_last_boundary {0}; // the newest boundar
 std::array<std::atomic<uint64_t>, 16> g_flip_boundary {};  // by display buffer index
 } // namespace
 void FgNoteFlip(int index) {
+	static const bool trace = YoteiRoundTripTrigger() || RenderBindingTraceEnabled() ||
+	                          std::getenv("KYTY_GTA_LIVE_UPSCALER_TEST") != nullptr;
+	if (trace || g_live_request.load(std::memory_order_relaxed) != kNoLiveRequest ||
+	    (g_live_phase.load(std::memory_order_relaxed) == LivePhase::Failed && GetMode() == Mode::Hlx))
+		g_live_probe_eop.fetch_add(1, std::memory_order_relaxed);
 	g_flip_boundary[static_cast<unsigned>(index) & 15u].store(g_last_boundary.load(std::memory_order_acquire), std::memory_order_release);
+	FgRetireOnFlip(); // (live FG only: a static check otherwise)
 }
 uint64_t FgFlipBoundary(int index) {
 	return index >= 0 ? g_flip_boundary[static_cast<unsigned>(index) & 15u].load(std::memory_order_acquire) : 0;
@@ -5947,6 +7216,10 @@ struct FgDisplayRecord {
 };
 std::mutex                       g_fg_display_mutex;
 std::array<FgDisplayRecord, 16> g_fg_display {};
+void FgClearDisplayRecords() { // (the retired buffer's boundaries must never pair with a new one's flips)
+	std::lock_guard lock(g_fg_display_mutex);
+	g_fg_display = {};
+}
 // The title's video-out buffers (registration order; written before `addr` is published).
 std::array<std::atomic<uint64_t>, 16> g_disp_addr {}, g_disp_size {};
 std::atomic<uint32_t>                 g_disp_count {0};
@@ -6056,6 +7329,8 @@ bool FgNoteDisplayWrite(uint64_t target) {
 // get their own frame's guides, not the next one's; the tag alone is the fallback.
 uint64_t FgFlipGuides(uint64_t buffer, int index) {
 	const uint64_t tag   = FgFlipBoundary(index);
+	const int state = g_fg.state.load(std::memory_order_acquire);
+	if (state != 2 && state != 3) return tag; // no allocation with guide sets that a presenter can still take
 	const uint64_t limit = tag != 0 ? tag : g_last_boundary.load(std::memory_order_acquire);
 	uint64_t       image = 0;
 	std::lock_guard lock(g_fg_display_mutex);
@@ -6070,35 +7345,35 @@ uint64_t FgFlipGuides(uint64_t buffer, int index) {
 		}
 		break;
 	}
-	auto& p = g_fg_pairing;
-	p.flips++;
 	// An image far behind the flip's own tag is stale: the title has stopped drawing this buffer in a way the watch
 	// sees (Marvel's Wolverine's gameplay, after its menus), and its guides were recycled long ago. Asking for them
 	// would stop frame generation for good; the tag stands in, as it does when there is no image.
-	if (image != 0 && tag != 0 && image + 8 < tag) {
-		image = 0;
-		p.stale++;
-	}
-	p.no_tag += tag == 0 ? 1 : 0;
-	p.no_image += image == 0 ? 1 : 0;
-	if (image != 0 && tag != 0) {
-		p.same += image == tag ? 1 : 0;
-		p.earlier += image < tag ? 1 : 0;
-		p.later += image > tag ? 1 : 0;
-	}
-	if (p.flips <= 6 || p.flips % 600 == 0) {
-		LogJson("{\"event\":\"framegen_pairing\",\"flips\":%llu,\"buffer\":\"0x%llx\",\"index\":%d,\"tag\":%llu,\"image\":%llu,"
-		        "\"same\":%llu,\"image_earlier\":%llu,\"image_later\":%llu,\"no_image\":%llu,\"no_tag\":%llu,\"stale\":%llu}",
-		        static_cast<unsigned long long>(p.flips), static_cast<unsigned long long>(buffer), index,
-		        static_cast<unsigned long long>(tag), static_cast<unsigned long long>(image), static_cast<unsigned long long>(p.same),
-		        static_cast<unsigned long long>(p.earlier), static_cast<unsigned long long>(p.later),
-		        static_cast<unsigned long long>(p.no_image), static_cast<unsigned long long>(p.no_tag), static_cast<unsigned long long>(p.stale));
+	const bool stale = image != 0 && tag != 0 && image + 8 < tag;
+	if (stale) image = 0;
+	if (UpscalerDiagnosticsWanted()) {
+		auto& p = g_fg_pairing;
+		p.flips++;
+		p.stale += stale;
+		p.no_tag += tag == 0;
+		p.no_image += image == 0;
+		p.same += image != 0 && image == tag;
+		p.earlier += image != 0 && tag != 0 && image < tag;
+		p.later += image != 0 && tag != 0 && image > tag;
+		if (p.flips <= 6 || p.flips % 600 == 0) {
+			LogJson("{\"event\":\"framegen_pairing\",\"flips\":%llu,\"buffer\":\"0x%llx\",\"index\":%d,\"tag\":%llu,\"image\":%llu,"
+			        "\"same\":%llu,\"image_earlier\":%llu,\"image_later\":%llu,\"no_image\":%llu,\"no_tag\":%llu,\"stale\":%llu}",
+			        static_cast<unsigned long long>(p.flips), static_cast<unsigned long long>(buffer), index,
+			        static_cast<unsigned long long>(tag), static_cast<unsigned long long>(image), static_cast<unsigned long long>(p.same),
+			        static_cast<unsigned long long>(p.earlier), static_cast<unsigned long long>(p.later),
+			        static_cast<unsigned long long>(p.no_image), static_cast<unsigned long long>(p.no_tag), static_cast<unsigned long long>(p.stale));
+		}
 	}
 	return image != 0 ? image : tag;
 }
 bool FgTake(uint64_t after, FgFrame* out, uint64_t want) {
 	if (FgStrictHudless() && want == 0) return false;
 	std::lock_guard lock(g_fg.mutex);
+	if (g_fg.state.load(std::memory_order_acquire)!=2 || !FgWanted()) return false;
 	int best = -1;
 	for (int i = 0; i < kFgSets; i++) {
 		if (g_fg.set[i].load() != 2 || g_fg.frame[i].seq <= after) continue;
@@ -6115,8 +7390,9 @@ bool FgTake(uint64_t after, FgFrame* out, uint64_t want) {
 	}
 	int expect = 2;
 	if (best < 0 || !g_fg.set[best].compare_exchange_strong(expect, 3)) {
-		static std::atomic<unsigned> misses {0};
-		if (misses.fetch_add(1) < 12) { // (diagnostic: why a flip found no guides)
+		static unsigned misses = 0; // under g_fg.mutex
+		if (UpscalerDiagnosticsWanted() && misses < 12) { // why a flip found no guides
+			++misses;
 			std::string sets;
 			for (int i = 0; i < kFgSets; i++) {
 				char b[48];
@@ -6130,28 +7406,32 @@ bool FgTake(uint64_t after, FgFrame* out, uint64_t want) {
 		return false;
 	}
 	*out = g_fg.frame[best];
+	out->buffer_generation = g_fg.generation.load(std::memory_order_relaxed);
 	out->hudless_ok = false;
-	for (unsigned i = 0; i < g_fg.hl_id.size() && g_fg.hl_bytes != 0; i++) {
-		if (g_fg.hl_id[i].load(std::memory_order_acquire) == out->seq) {
-			out->hudless    = {g_fg.hl_base + i * g_fg.hl_bytes, g_fg.hl_fw[i], g_fg.hl_fh[i], g_fg.hl_fw[i]};
+	if (Prof().taa_hl_rgba8) {
+		// GTA owns exactly one HUD-less plane per held guide set.
+		const bool same = g_fg.hl_bytes != 0 && g_fg.hl_id[best].load(std::memory_order_acquire) == out->seq;
+		if (UpscalerDiagnosticsWanted()) {
+			static uint64_t accepted = 0, missing = 0;
+			++(same ? accepted : missing);
+			if (accepted + missing <= 4 || (accepted + missing) % 600 == 0)
+				LogJson(R"({"event":"fg_hud_pairing","matched":%llu,"missing":%llu})",
+				        (unsigned long long)accepted, (unsigned long long)missing);
+		}
+		if (!same && FgStrictHudless()) {
+			g_fg.set[best].store(0, std::memory_order_release);
+			return false;
+		}
+		out->hudless_ok = same;
+		if (same) out->hudless = {g_fg.hl_base + best * g_fg.hl_bytes, g_fg.hl_fw[best], g_fg.hl_fh[best], g_fg.hl_fw[best]};
+	} else if (g_fg.hl_bytes != 0) {
+		for (unsigned i = 0; i < g_fg.hl_id.size(); i++) {
+			if (g_fg.hl_id[i].load(std::memory_order_acquire) != out->seq) continue;
+			out->hudless = {g_fg.hl_base + i * g_fg.hl_bytes, g_fg.hl_fw[i], g_fg.hl_fh[i], g_fg.hl_fw[i]};
 			out->hudless_ok = true;
+			break;
 		}
 	}
-    if (Prof().taa_hl_rgba8) {
-        // The HUD-less plane belongs to this guide set until FgRelease.
-        const bool same = g_fg.hl_bytes != 0 && g_fg.hl_id[best].load(std::memory_order_acquire) == out->seq;
-        out->hudless_ok = same;
-        if (same) out->hudless = {g_fg.hl_base + best * g_fg.hl_bytes, g_fg.hl_fw[best], g_fg.hl_fh[best], g_fg.hl_fw[best]};
-        static uint64_t accepted = 0, missing = 0;
-        if (same) ++accepted; else ++missing;
-        if (accepted + missing <= 4 || (accepted + missing) % 600 == 0)
-            LogJson("{\"event\":\"fg_hud_pairing\",\"matched\":%llu,\"missing\":%llu}",
-                (unsigned long long)accepted, (unsigned long long)missing);
-        if (!same && FgStrictHudless()) {
-            g_fg.set[best].store(0, std::memory_order_release);
-            return false;
-        }
-    }
 	return true;
 }
 void FgRelease(int set) {
@@ -6245,11 +7525,27 @@ Settings CurrentSettings() {
 	return {};
 }
 void        ApplySettings(const Settings&) {}
+bool LiveSwitchAvailable() {return false;}
+int LiveSwitchPending() {return -1;}
+bool RequestLiveUpscaler(UpscalerKind) {return false;}
+std::string LiveSwitchStatus() {return {};}
+bool LiveRenderAvailable() {return false;}
+std::vector<Preset> LiveRenderPresets() {return {};}
+bool RequestLiveRender(uint32_t) {return false;}
+uint32_t LiveRenderRequested() {return 0;}
+std::pair<uint32_t, uint32_t> LiveRenderConfirmed() {return {0, 0};}
+std::string LiveRenderStatus() {return {};}
 const char* PresetName(Preset) {
 	return "";
 }
 const char* UpscalerName(UpscalerKind) {
 	return "";
+}
+bool UpscalerAvailable(UpscalerKind u) {
+	return u != UpscalerKind::HlxFull; // (Game always is: the menu's cycle ends)
+}
+bool LiveUpscalerTarget(UpscalerKind u) {
+	return u != UpscalerKind::HlxFull;
 }
 int PresetLevel(Preset) {
 	return -1;
@@ -6278,6 +7574,7 @@ bool BoundaryGated(uint64_t) {
 FrameGenMode FrameGen() {
 	return FrameGenMode::Off;
 }
+bool FgRequiresHudless() { return false; }
 bool FgHasHudless() {
 	return false;
 }
@@ -6285,6 +7582,14 @@ uint32_t FgDepthFlags() {
 	return 1u;
 }
 void        SetFrameGen(FrameGenMode) {}
+bool        LiveFrameGenSession() { return false; }
+bool        LiveFrameGenAvailable() { return false; }
+bool        RequestLiveFrameGen(FrameGenMode) { return false; }
+std::string LiveFrameGenStatus() { return {}; }
+void        FgPresenterInUse(bool) {}
+bool        FgPresenterCanStart() { return false; }
+bool        FgBusy() { return false; }
+uint32_t    FgPresenterWorkingHeight() { return 0; }
 bool        FgMemoryTick() {
 	return false;
 }
@@ -6297,7 +7602,7 @@ std::string FrameGenStatus() {
 const char* FrameGenName(FrameGenMode) {
 	return "Off";
 }
-int FgBufferFd(uint64_t*, uint64_t*) {
+int FgBufferFd(const FgFrame&, uint64_t*) {
 	return -1;
 }
 void FgNoteFlip(int) {}

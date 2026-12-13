@@ -7,6 +7,7 @@
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "libs/padPorts.h"
 
 #include <algorithm>
 #include <array>
@@ -970,8 +971,14 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 			switch (audioout2_port_type_to_audio_out_type(port_state->port_type)) {
 				case AUDIO_OUT_PORT_TYPE_VOICE:
 				case AUDIO_OUT_PORT_TYPE_PERSONAL: state->output = 0x40; break;
+				// Advertising pad audio to a DS4 can stall its Bluetooth input (PPSA38500).
+				// Steam grips accept vibration and optionally the speaker stream.
 				case AUDIO_OUT_PORT_TYPE_PADSPK:
-				case AUDIO_OUT_PORT_TYPE_VIBRATION: state->output = 4; break;
+					state->output = Controller::ActivePadPorts() == Controller::PadPorts::SpeakerAndVibration ? 4 : 1;
+					break;
+				case AUDIO_OUT_PORT_TYPE_VIBRATION:
+					state->output = Controller::ActivePadPorts() != Controller::PadPorts::None ? 4 : 1;
+					break;
 				case AUDIO_OUT_PORT_TYPE_AUX: state->output = 0x80; break;
 				default: state->output = 1; break;
 			}
