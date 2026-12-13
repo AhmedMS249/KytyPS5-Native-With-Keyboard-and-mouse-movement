@@ -101,6 +101,7 @@ constexpr uint32_t R_CONTEXT_STATE  = 0x1A; // Kyty's marker for Agc context-sta
 constexpr uint32_t R_DISPATCH_RESET = 0x09;
 constexpr uint32_t R_PUSH_MARKER    = 0x0B;
 constexpr uint32_t R_POP_MARKER     = 0x0C;
+constexpr uint32_t R_PSSR           = 0x1B; // libPsml's PSSR dispatch (graphics/guest_gpu/pssr.h)
 
 // kFlipPadMagic and kWaitFlipPadMagic (the padding NOPs of libSceAgc's SetFlip and WaitUntilSafeForRendering) are in
 // nativePm4.h.
@@ -6573,6 +6574,25 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 					context_state_op(bptr[0]);
 					reg_write = true;
+				} else if (op == IT_NOP && marker == R_PSSR) {
+					// A PSSR dispatch (PS5 Pro titles): the GPU's CP skips the NOP, so nothing writes its output unless
+					// the native upscaler does (KYTY_NATIVE_PSSR, upscaler/pssrBridge.h). Never silently: noted once.
+					NoteOnce(49, "a PSSR packet (R_PSSR): the native GPU does not run it; its output image is not written "
+					             "unless KYTY_NATIVE_PSSR=linear (KYTY_NATIVE_PSSR=probe logs each kind)");
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+					uint32_t                 left = 0;
+					NativeUpscaler::Boundary pssr;
+					if (NativeUpscaler::PssrPacket(source_va(static_cast<uint32_t>(dw), &left), bptr, body_count, m_compute_ring,
+					                               cond.active, labels && m_fence_va != 0, &pssr)) {
+						// The colour may come from draws: their colour/depth metadata leaves the CB/DB caches before the
+						// texture unit reads it (as for a display copy), then the boundary's full barriers.
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2eu); // FLUSH_AND_INV_CB_META
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2cu); // FLUSH_AND_INV_DB_META
+						emit_upscaler_boundary(pssr);
+					}
+#endif
 				}
 				// A plain NOP (AgcCbNop, workload markers) runs in place with direct runs, as the PS5's CP skips
 				// it: dropping it cut the title's run in two (ASTRO BOT: 44k -> 63k dwords a flip run from the

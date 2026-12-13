@@ -131,6 +131,13 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 // From the translator at every DISPATCH_DIRECT: true for the title's prepare_inputs, prepare_reactivity and
 // luma_instability dispatches of an invocation HLX replaces (KYTY_NATIVE_UPSCALER_SKIP_FSR3=1, hlx mode).
 bool SkipFsr3Dispatch(uint64_t packet);
+// From the translator at libPsml's R_PSSR NOP (`body`: its `count` body dwords, the Request and, version 2, the
+// Extension; graphics/guest_gpu/pssr.h). KYTY_NATIVE_PSSR (upscaler/pssrBridge.h): unset, nothing; probe, a bounded log
+// line per packet kind; linear, also a boundary (no gate, nothing after it) that writes a spatial upscale of the colour
+// into the output through the title's T#s, when the packet passes the linear checks. `barrier`: the translator can
+// emit its full barrier (fence). True when *out holds work to emit.
+bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
+                Boundary* out);
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).
 void GpuComplete(uint64_t id, bool reached);
 // KYTY_HLX_EARLY_START=1: the boundary's job was submitted; `fence_fd` (a sync_file of that job, or -1; taken) lets the

@@ -1,0 +1,174 @@
+#pragma once
+// PSSR (libScePsml / libScePsml_mfsr2) on the BC-250 native GPU path.
+//
+// libPsml.cpp writes each dispatch as an R_PSSR NOP (pssr.h: the Request, and the Extension in a version 2 packet)
+// into the title's command buffer. Kyty's host command processor runs it on the host Vulkan renderer
+// (renderPssr.cpp); on the native path the GPU's CP skips a NOP, so without this the PSSR output image is never
+// written and the title's next passes read whatever it held. KYTY_NATIVE_PSSR picks what the translator does at the
+// packet (nativeUpscaler.cpp, PssrPacket):
+//   unset / 0  nothing on the GPU, as before; the first packet is reported (never silently)
+//   probe      that, plus a bounded log line per packet kind: every input's descriptor and this file's verdict
+//   linear     probe, plus a spatial upscale of the colour into the output on the GPU when the linear checks pass
+//              (scale4_a0: the existing 5-tap bicubic, through the title's own T#s, behind full barriers)
+// A temporal (HLX) bridge is not implemented: Assess also reports what it would need (TemporalRefusals) so a run
+// shows whether the packets would qualify, without anything being claimed.
+//
+// Header-only and pure (no GPU, no guest memory), unit-tested in tests/NativeGpuPssrBridgeTests.cpp.
+#include "graphics/guest_gpu/pssr.h"
+#include "graphics/shader/shaderBindings.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+namespace NativeUpscaler::PssrBridge {
+
+namespace Pssr = Libs::Graphics::Pssr;
+namespace Gpu  = Libs::Graphics::Prospero;
+using Texture  = Libs::Graphics::ShaderTextureResource;
+
+enum class Mode : int { Off = 0, Probe = 1, Linear = 2 };
+inline Mode ParseMode(const char* v) {
+	if (v == nullptr) return Mode::Off;
+	if (std::strcmp(v, "probe") == 0) return Mode::Probe;
+	if (std::strcmp(v, "linear") == 0) return Mode::Linear;
+	return Mode::Off;
+}
+inline const char* ModeName(Mode m) {
+	switch (m) {
+		case Mode::Off: return "off";
+		case Mode::Probe: return "probe";
+		case Mode::Linear: return "linear";
+	}
+	return "?";
+}
+
+// Why the GPU-side spatial upscale cannot run for a packet (any bit: the packet stays a skipped NOP).
+enum Linear : uint32_t {
+	kShortPacket       = 1u << 0,  // no Request in the body
+	kComputeRing       = 1u << 1,  // only the gfx ring (where libPsml's packets are) is handled
+	kInCondExec        = 1u << 2,  // inside a COND_EXEC range: inserted work would not be skipped with it
+	kNoBarrier         = 1u << 3,  // the translator has no fence to wait on (no cache flush/invalidate possible)
+	kOutputNot2D       = 1u << 4,  // null, not a 2D image, or more than one level/layer
+	kOutputFormat      = 1u << 5,  // not 11_11_10 float (libPsml's contract)
+	kOutputTiling      = 1u << 6,  // not standard 256B (libPsml's contract)
+	kOutputCompressed  = 1u << 7,  // DCC metadata on: a shader store does not keep it coherent
+	kOutputSwizzle     = 1u << 8,  // RGB not stored in order (the host path remaps; the store here would not)
+	kColorNot2D        = 1u << 9,  // null, not a 2D image, or a selected level other than 0
+	kColorFormat       = 1u << 10, // not an IsColorFormat format
+	kRenderRect        = 1u << 11, // zero, past the colour image, or not at (0, 0) (scale4 reads the top-left)
+	kAliasing          = 1u << 12, // colour and output images start at the same address
+	kRenderTooLarge    = 1u << 13, // above Limits::max_render (memory scope: <= 1440p)
+	kOutputTooLarge    = 1u << 14, // above Limits::max_output
+};
+// What a temporal (HLX) bridge would additionally need; reported, never acted on.
+enum Temporal : uint32_t {
+	kSpatialOnly     = 1u << 0,  // the library marked the inputs as fitting no temporal upscaler
+	kNoDepth         = 1u << 1,
+	kNoMotion        = 1u << 2,
+	kDepthUnusable   = 1u << 3,  // Extension: kDepthInvalid (or not 2D / short of the rectangle here)
+	kMotionUnusable  = 1u << 4,
+	kMotionFormat    = 1u << 5,  // not two-channel 16/32-bit float
+	kDepthFormat     = 1u << 6,  // not 32-bit float or 16-bit unorm (HLX's depth region formats)
+	kNoExtension     = 1u << 7,  // a version 1 packet: the optional inputs and checks are unknown
+	kOptionalUnused  = 1u << 8,  // the title gave a previous depth or particle mask no backend may take yet
+	kOutputNot4K     = 1u << 9,  // HLX's layout: 3840x2160 output
+};
+
+struct Limits {
+	uint32_t max_render_w = 2560, max_render_h = 1440; // GTA VI's render-target pool (gta-live-render-scope)
+	uint32_t max_output_w = 3840, max_output_h = 2160;
+};
+
+struct Verdict {
+	uint32_t linear   = 0; // Linear bits
+	uint32_t temporal = 0; // Temporal bits (in addition to linear)
+	[[nodiscard]] bool LinearReady() const { return linear == 0; }
+	[[nodiscard]] bool TemporalReady() const { return linear == 0 && temporal == 0; }
+};
+
+inline Texture Tex(const uint32_t (&words)[8]) {
+	Texture t;
+	std::memcpy(t.fields, words, sizeof(t.fields));
+	return t;
+}
+inline bool Is2D(const Texture& t) {
+	return !t.IsNull() && (t.Type() == Gpu::ImageType::kColor2D || t.Type() == Gpu::ImageType::kColor2DArray);
+}
+inline uint32_t LevelWidth(const Texture& t) { return std::max(1u, (t.Width5() + 1u) >> t.BaseLevel()); }
+inline uint32_t LevelHeight(const Texture& t) { return std::max(1u, (t.Height5() + 1u) >> t.BaseLevel()); }
+// X, Y, Z read from components 0, 1, 2 (DST_SEL values 4..7 are X..W); W is free.
+inline bool RgbInOrder(const Texture& t) { return t.DstSelX() == 4 && t.DstSelY() == 5 && t.DstSelZ() == 6; }
+
+inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension* ext, bool compute_ring, bool cond_exec,
+                      bool barrier, const Limits& lim = {}) {
+	Verdict v;
+	if (!parsed) {
+		v.linear = kShortPacket;
+		return v;
+	}
+	if (compute_ring) v.linear |= kComputeRing;
+	if (cond_exec) v.linear |= kInCondExec;
+	if (!barrier) v.linear |= kNoBarrier;
+	const Texture out = Tex(r.output), color = Tex(r.input);
+	if (!Is2D(out) || out.BaseLevel() != 0 || out.LastLevel() != 0 || out.BaseArray5() != 0 || out.Depth() != 0) {
+		v.linear |= kOutputNot2D;
+	}
+	if (out.Format() != Gpu::BufferFormat::k11_11_10Float) v.linear |= kOutputFormat;
+	if (out.TileMode() != Gpu::TileMode::kStandard256B) v.linear |= kOutputTiling;
+	if (out.MetaCompress()) v.linear |= kOutputCompressed;
+	if (!RgbInOrder(out)) v.linear |= kOutputSwizzle;
+	// (scale4_a0 normalises by the image's level-0 size: a selected mip is refused)
+	if (!Is2D(color) || color.BaseLevel() != 0) v.linear |= kColorNot2D;
+	if (!Pssr::IsColorFormat(color.Format())) v.linear |= kColorFormat;
+	if (r.width == 0 || r.height == 0 || r.x != 0 || r.y != 0 || (Is2D(color) && (r.width > LevelWidth(color) || r.height > LevelHeight(color)))) {
+		v.linear |= kRenderRect;
+	}
+	if (!color.IsNull() && color.Base40() == out.Base40()) v.linear |= kAliasing;
+	if (r.width > lim.max_render_w || r.height > lim.max_render_h) v.linear |= kRenderTooLarge;
+	const uint32_t ow = out.Width5() + 1u, oh = out.Height5() + 1u;
+	if (ow > lim.max_output_w || oh > lim.max_output_h) v.linear |= kOutputTooLarge;
+
+	// The temporal view (informational).
+	if ((r.flags & Pssr::kSpatialOnly) != 0) v.temporal |= kSpatialOnly;
+	const Texture depth = Tex(r.depth), motion = Tex(r.motion);
+	if (depth.IsNull()) v.temporal |= kNoDepth;
+	if (motion.IsNull()) v.temporal |= kNoMotion;
+	const auto holds = [&](const Texture& t) { return Is2D(t) && r.x + r.width <= LevelWidth(t) && r.y + r.height <= LevelHeight(t); };
+	if (!depth.IsNull() && (!holds(depth) || (ext != nullptr && (ext->issues & Pssr::kDepthInvalid) != 0))) v.temporal |= kDepthUnusable;
+	if (!motion.IsNull() && (!holds(motion) || (ext != nullptr && (ext->issues & Pssr::kMotionInvalid) != 0))) v.temporal |= kMotionUnusable;
+	if (!motion.IsNull() && motion.Format() != Gpu::BufferFormat::k16_16Float && motion.Format() != Gpu::BufferFormat::k32_32Float) {
+		v.temporal |= kMotionFormat;
+	}
+	if (!depth.IsNull() && depth.Format() != Gpu::BufferFormat::k32Float && depth.Format() != Gpu::BufferFormat::k16UNorm) {
+		v.temporal |= kDepthFormat;
+	}
+	if (ext == nullptr) {
+		v.temporal |= kNoExtension;
+	} else if ((ext->present & (Pssr::kHasPreviousDepth | Pssr::kHasParticleMask)) != 0) {
+		v.temporal |= kOptionalUnused;
+	}
+	if (ow != 3840u || oh != 2160u) v.temporal |= kOutputNot4K;
+	return v;
+}
+
+// The probe's log policy: the first kFirst packets, then one in kEvery, and any packet whose kind changed.
+struct LogGate {
+	static constexpr uint64_t kFirst = 8, kEvery = 300;
+	uint64_t seen = 0, last_kind = ~0ull;
+	bool Take(uint64_t kind) {
+		const bool changed = kind != last_kind;
+		last_kind          = kind;
+		return ++seen <= kFirst || seen % kEvery == 0 || changed;
+	}
+};
+// A packet's kind for the gate: what would change a reader's conclusion (sizes, formats, flags, verdict).
+inline uint64_t Kind(const Pssr::Request& r, const Pssr::Extension* ext, const Verdict& v) {
+	uint64_t k = (static_cast<uint64_t>(r.width) << 48u) ^ (static_cast<uint64_t>(r.height) << 32u) ^ (static_cast<uint64_t>(v.linear) << 16u) ^
+	             v.temporal ^ (static_cast<uint64_t>(r.flags & ~Pssr::kReset) << 40u);
+	if (ext != nullptr) k ^= (static_cast<uint64_t>(ext->present) << 24u) ^ (static_cast<uint64_t>(ext->issues) << 8u);
+	return k;
+}
+
+} // namespace NativeUpscaler::PssrBridge

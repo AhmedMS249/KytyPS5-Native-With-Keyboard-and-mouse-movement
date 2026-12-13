@@ -11,6 +11,7 @@
 #include "graphics/native_gpu/upscaler/hlxDescriptors.h"
 #include "graphics/native_gpu/upscaler/hlxSkipNote.h"
 #include "graphics/native_gpu/upscaler/liveResizeGuard.h"
+#include "graphics/native_gpu/upscaler/pssrBridge.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
 #include "loader/gtaLiveRender.h"
 #include "loader/systemContent.h"
@@ -443,7 +444,10 @@ constexpr uint64_t kCompositeWideTables = 0x1A000;
 constexpr uint64_t kCompositeWideBytes  = 320;
 constexpr uint64_t kCodeDespeckle4G = 0x20000; // second-brightest neighbour clamp
 constexpr uint64_t kCodeGlintTaa = 0x20400; // pre-bloom ranked clamp and exposure copy
-constexpr uint64_t kControlSize = 0x21000;
+constexpr uint64_t kPssrTables  = 0x21000; // KYTY_NATIVE_PSSR=linear: scale4_a0 tables, a ring of kPssrTableCount
+constexpr uint32_t kPssrTableCount = 32;    // (128 bytes each; the translator runs at most a few frames ahead)
+constexpr uint64_t kControlSize = 0x22000;
+static_assert(kCodeGlintTaa + sizeof(k_upscaler_despeckle4gs) <= kPssrTables && kPssrTables + kPssrTableCount * 128u <= kControlSize);
 // Early TAA and final composite IDs advance independently. Never let a queued
 // composite overwrite an early dispatch's descriptors before the GPU reads them.
 // Per early slot: FG (128), HLX depth/motion (128), history mask (64).
@@ -5947,6 +5951,81 @@ bool Decide(Snapshot& s) {
 }
 } // namespace
 
+
+// ---- PSSR packets on the native path (upscaler/pssrBridge.h, KYTY_NATIVE_PSSR) ------------------------------------
+namespace {
+PssrBridge::Mode PssrMode() {
+	static const PssrBridge::Mode m = PssrBridge::ParseMode(std::getenv("KYTY_NATIVE_PSSR"));
+	return m;
+}
+struct PssrState {
+	std::mutex           m;
+	PssrBridge::LogGate  gate;
+	uint64_t             seen = 0, linear = 0, refused = 0, table = 0;
+};
+PssrState g_pssr;
+// A descriptor's shape for the log: no address (only whether it is present), nothing read from guest memory.
+std::string PssrDescribe(const uint32_t (&words)[8]) {
+	const auto t = PssrBridge::Tex(words);
+	if (t.IsNull()) return "null";
+	char b[192];
+	std::snprintf(b, sizeof(b), "{\"fmt\":%u,\"size\":[%u,%u],\"tile\":%u,\"type\":%u,\"levels\":[%u,%u],\"meta\":%u,\"dst\":%u}",
+	              static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u, static_cast<unsigned>(t.TileMode()),
+	              static_cast<unsigned>(t.Type()), static_cast<unsigned>(t.BaseLevel()), static_cast<unsigned>(t.LastLevel()),
+	              t.MetaCompress() ? 1u : 0u, t.DstSelXYZW());
+	return b;
+}
+} // namespace
+
+bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
+                Boundary* out) {
+	namespace Pssr = Libs::Graphics::Pssr;
+	const PssrBridge::Mode mode = PssrMode();
+	Pssr::Request          r {};
+	Pssr::Extension        e {};
+	bool                   has_ext = false;
+	const bool             parsed  = Pssr::ParsePacket(body, count, &r, &e, &has_ext);
+	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier);
+	const bool                act  = mode == PssrBridge::Mode::Linear && v.LinearReady();
+	std::lock_guard lock(g_pssr.m);
+	const uint64_t  seq = ++g_pssr.seen;
+	if (mode == PssrBridge::Mode::Off) {
+		if (seq == 1) {
+			LogJson("{\"event\":\"pssr_packet\",\"mode\":\"off\",\"seq\":1,\"action\":\"none\",\"note\":\"output not written natively\"}");
+		}
+		return false;
+	}
+	if (g_pssr.gate.Take(PssrBridge::Kind(r, has_ext ? &e : nullptr, v))) {
+		LogJson("{\"event\":\"pssr_packet\",\"mode\":\"%s\",\"seq\":%llu,\"version\":%d,\"source\":%u,\"ring\":\"%s\",\"render\":[%u,%u],"
+		        "\"rect\":[%u,%u],\"flags\":%u,\"title_flags\":%u,\"present\":%u,\"issues\":%u,\"jitter\":[%.5f,%.5f],"
+		        "\"motion_scale\":[%.5g,%.5g],\"pre_exposure\":%.6g,\"depth_range\":[%.6g,%.6g],\"motion_offset\":[%.5g,%.5g],"
+		        "\"motion_gamma\":%.5g,\"sharpness\":%.5g,\"particle_bits\":%u,\"encoding\":%u,\"color_space\":%u,\"context\":[%u,%u],"
+		        "\"output\":%s,\"color\":%s,\"depth\":%s,\"motion\":%s,\"exposure\":%s,\"previous_depth\":%s,\"particle_mask\":%s,"
+		        "\"linear_refusals\":%u,\"temporal_refusals\":%u,\"action\":\"%s\",\"counts\":{\"linear\":%llu,\"refused\":%llu}}",
+		        PssrBridge::ModeName(mode), static_cast<unsigned long long>(seq), has_ext ? 2 : 1, e.source, compute_ring ? "compute" : "gfx",
+		        r.width, r.height, r.x, r.y, r.flags, e.title_flags, e.present, e.issues, r.jitter[0], r.jitter[1], r.motion_scale[0],
+		        r.motion_scale[1], r.pre_exposure, e.depth_range[0], e.depth_range[1], e.motion_offset[0], e.motion_offset[1],
+		        e.motion_gamma, e.sharpness, e.particle_bits, e.encoding, e.color_space, e.context_width, e.context_height,
+		        PssrDescribe(r.output).c_str(), PssrDescribe(r.input).c_str(), PssrDescribe(r.depth).c_str(),
+		        PssrDescribe(r.motion).c_str(), PssrDescribe(r.exposure).c_str(), PssrDescribe(e.previous_depth).c_str(),
+		        PssrDescribe(e.particle_mask).c_str(), v.linear, v.temporal, act ? "linear" : "none",
+		        static_cast<unsigned long long>(g_pssr.linear), static_cast<unsigned long long>(g_pssr.refused));
+	}
+	if (!act || !EnsureControl()) {
+		g_pssr.refused++;
+		return false;
+	}
+	(void)packet;
+	const auto     color = PssrBridge::Tex(r.input), output = PssrBridge::Tex(r.output);
+	const uint32_t ow = output.Width5() + 1u, oh = output.Height5() + 1u;
+	const uint64_t t  = kPssrTables + (g_pssr.table++ % kPssrTableCount) * 128u;
+	WriteScaleTable(t, color, r.width, r.height, output, ow, oh);
+	*out = Boundary {};
+	EmitDispatch(out->before, kCodeScale4A0, t, Region {}, ow, oh, compute_ring, 64);
+	g_pssr.linear++;
+	return true;
+}
+
 uint64_t StallStampAddr(uint64_t id, unsigned which) {
 	if (!StallWanted() || g_dev.control.cpu == nullptr) return 0;
 	return g_dev.control.va + kStamps + (id % kSlots) * 16u + which * 8u;
@@ -7760,6 +7839,9 @@ bool CompositeShaderMatch(uint64_t) {
 	return false;
 }
 bool TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary*, uint64_t*) {
+	return false;
+}
+bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary*) {
 	return false;
 }
 bool SkipFsr3Dispatch(uint64_t) {
