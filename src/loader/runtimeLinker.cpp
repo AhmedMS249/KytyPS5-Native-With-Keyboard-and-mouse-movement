@@ -33,6 +33,11 @@
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 #include "loader/basicMenuOverlay.h"
+#include "loader/keroseneProbe.h"
+#include "loader/trainerPhone.h"
+#if defined(__linux__)
+#include <xxhash.h>
+#endif
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
@@ -1527,9 +1532,85 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 
 
 #if defined(__linux__)
+    // Exclusive selection, even for direct core launches outside the selector.
+    const char* path = std::getenv("KYTY_KEROSENE_PROBE_PATH");
+    const char* basic_path = std::getenv("KYTY_EXPERIMENTAL_BASIC_MENU_PRX");
+    const bool both = path && *path && basic_path && *basic_path;
+    if (both) std::printf("Offline trainer: competing hooks refused\n");
+    if (path && *path && !both) {
+        auto* main = m_programs.empty() ? nullptr : m_programs.front();
+        std::string title, version;
+        const bool compatible = main && main->mapped_size >= 0xe7c54e8 &&
+            SystemContentParamSfoGetString("TITLE_ID", &title) &&
+            SystemContentParamSfoGetString("APP_VER", &version) &&
+            title == "PPSA38500" && version == "01.002.001" &&
+            main->file_name.filename() == "eboot.bin" &&
+
+
+
+
+            !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled();
+        if (compatible) {
+            uint64_t text_size=0, text_offset=0;
+            const auto* h=main->elf->GetEhdr();
+            const auto* ph=main->elf->GetPhdr();
+            if(h&&ph)for(uint32_t i=0;i<h->e_phnum;++i)
+                if(ph[i].p_type==PT_LOAD && (ph[i].p_flags&1) && ph[i].p_vaddr==0) { text_size=ph[i].p_filesz; text_offset=ph[i].p_offset; }
+            // Hash original file-backed executable bytes, not patched guest memory.
+            // Stream only on opt-in, using the existing SELF/ELF reader.
+            bool exact = text_size == 0x8f692dc;
+            if (exact) {
+                auto hash = std::unique_ptr<XXH64_state_t, decltype(&XXH64_freeState)>(
+                    XXH64_createState(), &XXH64_freeState);
+                exact = hash && XXH64_reset(hash.get(), 0) == XXH_OK;
+                std::vector<uint8_t> buf(1u << 20);
+                for (uint64_t offset = 0; exact && offset < text_size; offset += buf.size()) {
+                    auto n = std::min<uint64_t>(text_size - offset, buf.size());
+                    main->elf->LoadSegment(reinterpret_cast<uint64_t>(buf.data()), text_offset + offset, n);
+                    exact = XXH64_update(hash.get(), buf.data(), n) == XXH_OK;
+                }
+                exact = exact && XXH64_digest(hash.get()) == 0xcfaba91b54f1c88dULL;
+            }
+            unsigned blocked = 0;
+            const auto cheats = GamePatch::ListCheats();
+            for (const auto& range: GamePatch::AppliedRanges()) {
+                const bool live = std::any_of(cheats.begin(), cheats.end(), [&](const auto& item) {
+                    return item.live && item.name == range.mod_name;
+                });
+                if (range.enabled || live)
+                    blocked |= KeroseneProbe::Conflict(range.rva, range.size, range.mod_name);
+            }
+            static uint64_t oxygen_address = 0;
+            oxygen_address = main->base_vaddr + 0x248edb4;
+            struct OriginalImage { Elf64* elf; uint64_t base, offset, size; };
+            OriginalImage original {main->elf, main->base_vaddr, text_offset, text_size};
+            const int rc = !exact ? -15 : KeroseneProbe::Install(
+                path, main->base_vaddr, text_size, []() -> void* { return TlsMainGetAddr(); },
+                [] { return !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled(); },
+                [](bool on) {
+                    return KeroseneProbe::ToggleScuba(*reinterpret_cast<uint8_t*>(oxygen_address), on, [] {
+                        return Common::VirtualMemory::FlushInstructionCache(oxygen_address, 1);
+                    });
+                }, blocked, [](bool start) {
+                    return TrainerPhone::sequence.command(start, [] {
+                        return !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled();
+                    }, TrainerPhone::Millis());
+                }, [](void* ctx, uint64_t addr, void* out, size_t n) {
+                    auto& image = *static_cast<OriginalImage*>(ctx);
+                    if (!out || addr < image.base || addr - image.base > image.size ||
+                        n > image.size - (addr - image.base)) return -1;
+                    image.elf->LoadSegment(reinterpret_cast<uint64_t>(out),
+                                           image.offset + addr - image.base, n);
+                    return 0;
+                }, &original);
+            std::printf("Kerosene probe: install result %d\n",rc);
+            if(rc==-99) EXIT("Kerosene probe could not restore original script bytes\n");
+        }else std::printf("Kerosene probe: refused (exact offline game required)\n");
+    }
+
     // Explicit, local, offline experiment. Do not autoload arbitrary modules or scan directories.
     // The test launcher verifies the original release SHA-256 before supplying this path.
-    if (const char* requested = std::getenv("KYTY_EXPERIMENTAL_BASIC_MENU_PRX");
+    if (const char* requested = both ? nullptr : basic_path;
         requested != nullptr && *requested != '\0') {
         std::string title, version;
         const auto* start = std::getenv("KYTY_EXPERIMENTAL_BASIC_MENU_START");

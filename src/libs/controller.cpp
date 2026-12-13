@@ -1,5 +1,6 @@
 #include "libs/controller.h"
 #include "diagnostics/criticalPath.h"
+#include "loader/trainerPhone.h"
 
 #include <SDL3/SDL.h>
 #include <chrono>
@@ -1957,7 +1958,21 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 	return OK;
 }
 
-// A successful guest poll, not proof of a physical input event or causal consumption.
+// A single opt-in Story action can supply a bounded phone code on pad 1.
+static void ReadTrainerCode(int handle, PadData* samples, int count, bool connected) {
+    namespace Phone = Loader::TrainerPhone;
+    if (handle != PAD_HANDLE || !Phone::sequence.active.load(std::memory_order_acquire)) return;
+    static_assert((PAD_BUTTON_L1 | PAD_BUTTON_R1) == 0xc00 && PAD_BUTTON_RIGHT == 0x20 &&
+                  PAD_BUTTON_UP == 0x10 && PAD_BUTTON_LEFT == 0x80);
+    uint32_t physical = 0;
+    for (int i = 0; i < count; ++i) physical |= samples[i].buttons;
+    const auto mask = Phone::sequence.buttons(Phone::Millis(), connected, physical);
+    for (int i = 0; i < count; ++i) samples[i].buttons |= mask;
+    samples[count-1].timestamp = LibKernel::KernelGetProcessTime();
+}
+
+// A successful guest poll, not a physical input event or proof that a frame consumed it.
+// Registration already opened the recorder. Never initialize it or wait on the pad path.
 static void TracePadSample(int handle, int count) {
 	namespace cp = Kyty::CriticalPath;
 	if (const auto guest = cp::GuestId(); guest != 0) {
@@ -1983,6 +1998,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	if (connected) TracePadSample(handle, 1);
 
 	pad_fill_data(data, state, connected, connected_count);
+    ReadTrainerCode(handle, data, 1, connected);
 
 	return OK;
 }
@@ -2018,6 +2034,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);
 	}
+    ReadTrainerCode(handle, data, ret_num, connected);
 
 	return ret_num;
 }

@@ -12,7 +12,8 @@ runtime_backend="${KYTYPS5_RUNTIME_BACKEND:-dmoraza}"
 runtime_preset="${KYTYPS5_RUNTIME_PRESET:-dmoraza}"
 runtime_overrides="${KYTYPS5_RUNTIME_OVERRIDES:-}"
 trainer_opt_in="${KYTYPS5_BASIC_MENU:-0}"
-unset KYTY_EXPERIMENTAL_BASIC_MENU_PRX KYTY_EXPERIMENTAL_BASIC_MENU_START
+trainer_request="${KYTYPS5_KEROSENE_PROBE:-$trainer_opt_in}"
+unset KYTY_EXPERIMENTAL_BASIC_MENU_PRX KYTY_EXPERIMENTAL_BASIC_MENU_START KYTY_KEROSENE_PROBE_PATH
 
 
 dry_run="${KYTY_EMULATOR_SELECTOR_DRY_RUN:-0}"
@@ -910,18 +911,17 @@ if [[ "$runtime_backend" != dmoraza || "$runtime_preset" != dmoraza || ( -n "$ru
         printf '[runtime tuning] Backend: %s; performance profile: %s\n' "$runtime_backend" "$runtime_preset" >&2
     fi
 fi
-# The original BasicMenu release is optional and installed in user data.
-# Never inject it into Safe Launch, reference engines, or unrecognized games.
-if [[ "$trainer_opt_in" == 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
-      "$runtime_backend" == dmoraza && "$content_title" == PPSA38500 &&
-      ( "$selected" == "$upstream" || "$selected" == "$gta_binary" || "$selected" == "$bundle_root/emulator/kyty_emulator_archive_compat" ) ]]; then
-    trainer_prx="$beta_data/trainers/PPSA38500/BasicMenu.prx"
-    trainer_digest="$(sha256sum -- "$trainer_prx" 2>/dev/null || true)"
-    if [[ "${trainer_digest%% *}" == 700ea24e22e691fc046ef12bb56c13d935a28ae59722c0c3edaa20bab8c2b9ee ]]; then
-        export KYTY_EXPERIMENTAL_BASIC_MENU_PRX="$trainer_prx" KYTY_EXPERIMENTAL_BASIC_MENU_START=1
-        echo '[Kyty launcher] Verified optional BasicMenu by XeMo; offline and exact-version checks in core.' >&2
+# The bundled trainer generates verification data from the original local ELF.
+# Off by default; exact title/profile, normal launch and native core only.
+if [[ "$trainer_request" == 1 ]]; then
+    if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && "$runtime_backend" == dmoraza &&
+          "$content_title" == PPSA38500 && "$selected" == "$gta_binary" &&
+          "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json &&
+          -f "$bundle_root/kerosene/libkerosene_probe.so" ]]; then
+        export KYTY_KEROSENE_PROBE_PATH="$bundle_root/kerosene/libkerosene_probe.so"
+        echo '[Kyty launcher] Integrated offline trainer requested. Core will verify the original local image.' >&2
     else
-        echo '[Kyty launcher] BasicMenu unavailable or hash mismatch; use Cheats > Install BasicMenu.' >&2
+        echo '[Kyty launcher] Integrated trainer not available for this launch; continuing without it.' >&2
     fi
 fi
 # Etisare WinMap is opt-in on the unified core. Validate after all route and preset changes.

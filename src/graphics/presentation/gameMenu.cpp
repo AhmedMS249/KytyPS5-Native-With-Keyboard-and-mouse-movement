@@ -5,6 +5,8 @@
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/exitVideo.h"
 #include "loader/gamePatch.h"
+#include "loader/keroseneProbe.h"
+#include "loader/keroseneActions.h"
 #include "loader/graphicsSettings.h"
 #include "libs/controller.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -27,9 +29,9 @@ namespace Libs::Graphics {
 
 namespace {
 
-enum class Page : uint8_t { Closed, Main, Graphics, Cheats, Upscaling, Controllers, ConfirmExit };
+enum class Page : uint8_t { Closed, Main, Graphics, Cheats, Upscaling, Controllers, ConfirmExit, Trainer };
 
-enum MainItem : int { ItemResume, ItemMonitoring, ItemGraphics, ItemUpscaling, ItemCheats, ItemControllers, ItemExit, MainItemCount };
+enum MainItem : int { ItemResume, ItemMonitoring, ItemGraphics, ItemUpscaling, ItemCheats, ItemControllers, ItemExit, ItemTrainer, MainItemCount };
 enum UpscalingItem : int { UpItemUpscaler, UpItemRender, UpItemFrameGen, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 
@@ -44,10 +46,25 @@ MenuState             g_state;
 std::atomic<bool>     g_open {false};
 std::atomic<uint64_t> g_revision {0};
 std::string g_cheat_message;
+std::atomic<int> g_vehicle_model{0};
+
+bool PickingVehicle(MenuState state) {
+    if (state.page != Page::Trainer || state.gfx_cat < 0 || state.gfx_cat >= KK::category_count) return false;
+    const auto& cat = KK::cats[state.gfx_cat];
+    return state.selected >= 0 && state.selected < cat.count && cat.rows[state.selected].id == KK::SpawnBase;
+}
+void StepVehicle(int direction, bool group) {
+    g_vehicle_model.store(KK::NextModel(g_vehicle_model.load(), direction, group));
+    g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
 // Window thread only: Share and Options held, for the combination.
 bool g_back_down  = false;
 bool g_start_down = false;
 
+// Only the fingerprinted offline title may expose the local Kerosene port.
+bool TrainerAvailable() {
+    return Loader::KeroseneProbe::Status()!=0 && !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled();
+}
 MenuState GetState() {
 	std::scoped_lock lock(g_mutex);
 	return g_state;
@@ -122,9 +139,10 @@ int ItemCount(const MenuState& state) {
     if (state.page == Page::Cheats) {
         return static_cast<int>(Loader::GamePatch::ListCheats().size()) + 1; // Back
     }
+    if (state.page == Page::Trainer) return state.gfx_cat<0 ? KK::category_count+1 : KK::cats[std::clamp(state.gfx_cat,0,KK::category_count-1)].count+1;
     if (state.page == Page::Controllers) return ReadControllerRows().count + 2;
     return state.page == Page::ConfirmExit ? static_cast<int>(ConfirmItemCount) :
-                                             static_cast<int>(MainItemCount);
+                                             static_cast<int>(MainItemCount) - (TrainerAvailable() ? 0 : 1);
 }
 
 std::string CheatMessage() {
@@ -306,10 +324,34 @@ void Activate(const MenuState& state) {
                 break;
 			case ItemControllers: SetState({Page::Controllers, 0}); break;
 			case ItemExit: SetState({Page::ConfirmExit, ConfirmExitGame, 0}); break;
+            case ItemTrainer:
+                if(TrainerAvailable())SetState({Page::Trainer,0,-1});
+                break;
 			default: break;
 		}
 		return;
 	}
+    if(state.page==Page::Trainer){
+        if(!TrainerAvailable()){SetState({});return;}
+        if(state.gfx_cat<0){
+            if(state.selected>=0&&state.selected<KK::category_count){
+                // First row always samples the category without a mutation.
+                Loader::KeroseneProbe::Submit(KK::cats[state.selected].rows[0].id);
+                SetState({Page::Trainer,0,state.selected});
+                return;
+            }
+            SetState({Page::Main,ItemTrainer,0});return;
+        }
+        const int cat=std::clamp(state.gfx_cat,0,KK::category_count-1);
+        const auto& c=KK::cats[cat];
+        if(state.selected>=c.count){SetState({Page::Trainer,cat,-1});return;}
+        if(TrainerAvailable()&&state.selected>=0){
+            const int id = c.rows[state.selected].id;
+            (void)Loader::KeroseneProbe::Submit(id == KK::SpawnBase ? id + g_vehicle_model.load() : id);
+            g_revision.fetch_add(1,std::memory_order_acq_rel);
+        }
+        return;
+    }
     if (state.page == Page::Controllers) {
         ActivateControllerRow(state.selected, 0);
         return;
@@ -371,6 +413,7 @@ void Activate(const MenuState& state) {
 }
 
 void Back(const MenuState& state) {
+    if(state.page==Page::Trainer){SetState(state.gfx_cat<0?MenuState{Page::Main,ItemTrainer,0}:MenuState{Page::Trainer,state.gfx_cat,-1});return;}
     if (state.page == Page::Controllers) {
         SetState({Page::Main, ItemControllers});
         return;
@@ -400,6 +443,12 @@ bool Navigate(int up_down, int left_right, bool accept, bool back) {
 		const int count = ItemCount(state);
 		state.selected  = (std::min(state.selected, count - 1) + up_down + count) % count;
 		SetState(state);
+    } else if(left_right!=0 && PickingVehicle(state)){
+        StepVehicle(left_right,false);
+    } else if(left_right!=0&&state.page==Page::Trainer){
+        const int count=ItemCount(state);
+        state.selected=std::clamp(state.selected+left_right*5,0,count-1);
+        SetState(state);
 	} else if (left_right != 0 && state.page == Page::Main && state.selected == ItemMonitoring) {
 		StepMonitoring(left_right);
 	} else if (left_right != 0 && state.page == Page::Graphics) {
@@ -457,7 +506,11 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
 			case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: {
 				MenuState st = GetState();
-				if (st.page == Page::Graphics) {
+                if (PickingVehicle(st)) {
+                    StepVehicle(button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? -1 : 1, true);
+                    return true;
+                }
+                if (st.page == Page::Graphics) {
 					const auto snap = Loader::GraphicsSettings::Snapshot();
 					if (snap.supported) {
 						const int n_cat = static_cast<int>(snap.categories.size()) + 1;
@@ -496,7 +549,11 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		return true;
 	}
 	if (event.type == SDL_EVENT_KEY_DOWN && GameMenuOpen()) {
-		switch (event.key.key) {
+		if ((event.key.key == SDLK_PAGEUP || event.key.key == SDLK_PAGEDOWN) && PickingVehicle(GetState())) {
+            StepVehicle(event.key.key == SDLK_PAGEUP ? -1 : 1, true);
+            return true;
+        }
+        switch (event.key.key) {
 			case SDLK_UP: return Navigate(-1, 0, false, false);
 			case SDLK_DOWN: return Navigate(1, 0, false, false);
 			case SDLK_LEFT: return Navigate(0, -1, false, false);
@@ -516,7 +573,7 @@ bool GameMenuOpen() noexcept {
 }
 
 uint64_t GameMenuRevision() noexcept {
-	return g_revision.load(std::memory_order_acquire) + Controller::PadRouterRevision();
+	return g_revision.load(std::memory_order_acquire) + Controller::PadRouterRevision() + (GameMenuOpen() ? static_cast<uint64_t>(Loader::KeroseneProbe::Status()) * 32 : 0);
 }
 
 void DrawGameMenu(vk::Extent2D extent) {
@@ -613,6 +670,64 @@ void DrawGameMenu(vk::Extent2D extent) {
         const auto pads = std::to_string(Controller::PadList(nullptr, 0));
         row(ItemControllers, "Controllers", pads.c_str());
 		row(ItemExit, "Exit game", nullptr);
+        if (TrainerAvailable()) {
+            row(ItemTrainer,"Story trainer","Offline");
+        }
+    } else if(state.page==Page::Trainer){
+        namespace Trainer = Loader::KeroseneProbe;
+        const bool root=state.gfx_cat<0;
+        const auto& c=KK::cats[std::clamp(state.gfx_cat,0,KK::category_count-1)];
+        const int status=Trainer::Status();
+        ImGui::TextUnformatted(root?"Story trainer":c.name);
+        ImGui::PushFont(nullptr,16.0f*scale);
+        const int lastId=Trainer::State(0);
+        const auto* last=KK::Find(lastId);
+        const bool phone = !root && state.selected>=0 && state.selected<c.count &&
+            c.rows[state.selected].id==KK::GiveWeapons;
+        const int result=Trainer::Result();
+        if(root)ImGui::TextUnformatted("Offline only. Changes can affect story progress.");
+        else if(!TrainerAvailable())ImGui::TextUnformatted("Unavailable outside offline mode");
+        else if(status==KK::streaming)ImGui::TextUnformatted("Streaming vehicle...");
+        else if(status==KK::playing)ImGui::TextUnformatted("Sending phone code. Leave pad idle.");
+        else if(result==-5||result==-6||result==-8)ImGui::TextUnformatted(KK::Result(result));
+        else ImGui::TextWrapped("%s - %s",KK::ModelAction(lastId)?KK::models[lastId-KK::SpawnBase].name:last?last->label:"Trainer",
+            status==1?KK::Result(result):"Waiting for script");
+        if (PickingVehicle(state)) ImGui::TextWrapped("%s - Left/Right model, L1/R1 group, Cross spawn",
+                                                      KK::models[g_vehicle_model.load()].group);
+        else if(phone) ImGui::TextWrapped("Open phone first. Cross sends L1+R1 with R U L U R U L U U.");
+        else ImGui::TextDisabled(root?"Cross opens a category":"Last reading shown. First row refreshes.");
+        ImGui::PopFont();
+        row_height=32.0f*scale;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{12.0f*scale,4.0f*scale});
+        ImGui::PushFont(nullptr,19.0f*scale);
+        const int total=root?KK::category_count+1:c.count+1;
+        const int fit=std::max(3,static_cast<int>((display.y*0.91f-340.0f*scale)/(row_height+4.0f*scale)));
+        const int shown=std::min(total,fit);
+        const int first=std::clamp(state.selected-shown+1,0,std::max(0,total-shown));
+        ImGui::TextDisabled("%d-%d of %d",first+1,first+shown,total);
+        for(int i=first;i<first+shown;++i){
+            if(root){
+                if(i<KK::category_count){const auto n=std::to_string(KK::cats[i].count);row(i,KK::cats[i].name,n.c_str());}
+                else row(i,"Back",nullptr);
+            }else if(i<c.count){
+                const int id=c.rows[i].id;
+                const int value=Trainer::State(id);
+                char label[32]{};
+                if(value==-8)std::snprintf(label,sizeof label,"Needs Wheel + Trunk v0.8");
+                else if(value==-2)std::snprintf(label,sizeof label,"Patch conflict");
+                else if(id==KK::SpawnBase)std::snprintf(label,sizeof label,"< %s >", KK::models[g_vehicle_model.load()].name);
+                else if(id==KK::GiveWeapons)std::snprintf(label,sizeof label,"Phone code");
+                else if(KK::Toggle(id))std::snprintf(label,sizeof label,"%s",value<0?"Unknown":value?"ON":"OFF");
+                else if(value>=0&&id==KK::ReadTime)std::snprintf(label,sizeof label,"%02d:%02d",value/60,value%60);
+                else if(value>=0&&id==KK::FuelStatus)std::snprintf(label,sizeof label,"%d%%",value);
+                else if(value>=0)std::snprintf(label,sizeof label,"%d",value);
+                else if(i==0)std::snprintf(label,sizeof label,"Refresh");
+                row(i,c.rows[i].label,*label?label:nullptr);
+            }
+            else row(i,"Back to categories",nullptr);
+        }
+        ImGui::PopFont();
+        ImGui::PopStyleVar();
     } else if (state.page == Page::Graphics) {
         using namespace Loader::GraphicsSettings;
         const auto snap = Snapshot();

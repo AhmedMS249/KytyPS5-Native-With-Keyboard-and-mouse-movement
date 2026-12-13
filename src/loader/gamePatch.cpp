@@ -63,6 +63,7 @@ struct Plan {
     bool xml=false;
     std::vector<std::string> title_ids;
     bool strict_rva = false;
+    bool trainer_catalog = false;
     bool relocate_console_immediates = true;
     bool restart_only = false;
     uint64_t source_base = 0;
@@ -352,6 +353,18 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
     plan->title_id = root["id"].get<std::string>();
 	plan->version  = root["version"].get<std::string>();
 	plan->process  = root["process"].get<std::string>();
+
+    // The local PPSA38500 catalog lacks source_base. Its offsets are RVAs.
+    // With the story trainer selected, require strict originals (including
+    // alignment padding) and overlap checks before any writes. Never search
+    // for the first occurrence of a one-byte original such as the O2 branch.
+    if (const char* trainer = std::getenv("KYTY_KEROSENE_PROBE_PATH");
+        trainer && *trainer && plan->title_id == "PPSA38500" && plan->version == "01.002.001" &&
+        plan->process == "eboot.bin" && plan->restart_only &&
+        root.value("verified_executable_sha256", "") == "f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772") {
+        plan->trainer_catalog = true;
+        plan->strict_rva = true; // source_base defaults to zero
+    }
 
     for (const auto& mod: root["mods"]) {
         CheatRecord cheat;
@@ -723,6 +736,8 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 		for (auto& write: plan->writes) {
 			MoveConsoleAddresses(&write.on, program, &moved);
 		}
+        if (plan->trainer_catalog && moved.left != 0)
+            return Fail(error, "Offline trainer refused a patch with unresolved console addresses");
 		if (moved.moved != 0 || moved.left != 0) {
 			::printf("Game cheat: %u addresses of the console's layout in the patches' code moved to the game's here, %u left as "
 			         "written (they need the upper half of the address)\n",

@@ -10,6 +10,10 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 
 **Latest public release:** [v0.1.5](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.5) — Upstream integration — available through the built-in updater on updater-enabled installations.
 
+## Integrated offline trainer update
+
+The supported story-mode profile now has a bundled native trainer in the PS menu. Enable it from Cheats → Integrated trainer (offline). It derives verification data in memory from the user's own exact executable; no game code or guard table is distributed. Kerosene (MIT) and ScriptHook VI NativeDB (CC BY 4.0) are credited in `trainer/`. Some actions depend on separately supplied compatible patches; unsupported actions fail closed. No online use.
+
 ## v0.1.7 source preview (not a binary release)
 
 - Experimental AMM and direct-memory WinMap support, disabled by default; requires a compatible BC-250 kernel.

@@ -730,64 +730,11 @@ internal sealed partial class ConsoleWindow
 
     private void AddBasicMenu(StackPanel content)
     {
-        const string digest = "700ea24e22e691fc046ef12bb56c13d935a28ae59722c0c3edaa20bab8c2b9ee";
-        const string url = "https://github.com/OnlyMoisties/basic-menu-src/releases/download/v1.1-2026-11-26/BasicMenu.prx";
-        var data = Environment.GetEnvironmentVariable("KYTYPS5_DATA_ROOT")
-            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "KytyPS5-Beta");
-        var target = Path.Combine(data, "trainers", "PPSA38500", "BasicMenu.prx");
-        bool Installed()
-        {
-            try { return File.Exists(target) && new FileInfo(target).Length == 221265 &&
-                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(target)))
-                    .Equals(digest, StringComparison.OrdinalIgnoreCase); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
-        }
-        content.Children.Add(Note("Optional BasicMenu v1.1 by XeMo / OnlyMoisties (github.com/OnlyMoisties/basic-menu-src). Offline story mode only. R3 + Right. Experimental; Vehicle God Mode is repair-only. Back up saves."));
-        var install = Setting("Install verified BasicMenu", Installed() ? "Installed" : "Download");
-        install.Click += async (_, _) =>
-        {
-            install.IsEnabled = false;
-            string? temp = null;
-            try
-            {
-                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(45) };
-                using var response = await http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead);
-                response.EnsureSuccessStatusCode();
-                if (response.Content.Headers.ContentLength is long length && length != 221265)
-                    throw new IOException("Unexpected plugin size.");
-                using var input = await response.Content.ReadAsStreamAsync();
-                var bytes = new byte[221266];
-                int read = 0;
-                while (read < bytes.Length)
-                {
-                    int n = await input.ReadAsync(bytes.AsMemory(read));
-                    if (n == 0) break;
-                    read += n;
-                }
-                if (read != 221265 || !Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.AsSpan(0, read)))
-                    .Equals(digest, StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Plugin integrity verification failed.");
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                temp = target + "." + Guid.NewGuid().ToString("N") + ".new";
-                await File.WriteAllBytesAsync(temp, bytes[..read]);
-                File.Move(temp, target, true);
-                UpdateRowValue(install, "Installed");
-                Message("BasicMenu installed", "Original verified release by XeMo. Enable it below for the next launch.");
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException or TaskCanceledException)
-            { Message("BasicMenu setup failed", e.Message); }
-            finally
-            {
-                if (temp is not null) { try { File.Delete(temp); } catch (IOException) { } }
-                install.IsEnabled = true;
-            }
-        };
-        content.Children.Add(install);
-        var enable = Setting("BasicMenu (offline)", _values.GetValueOrDefault("basic_menu") == "true" ? "On" : "Off");
+        content.Children.Add(Note("Integrated offline story trainer (PS button menu). Includes player, weapons, vehicle spawning and world controls. The exact supported game build is verified locally; no external trainer download is required. Some actions depend on game state or separately installed compatible patches. Back up saves."));
+        var enable = Setting("Integrated trainer (offline)", _values.GetValueOrDefault("basic_menu") == "true" ? "On" : "Off");
         void Toggle(int _)
         {
             bool next = _values.GetValueOrDefault("basic_menu") != "true";
-            if (next && !Installed()) { Message("Install BasicMenu first", "Download and verify the original plugin above."); return; }
             if (SaveValue("basic_menu", next ? "true" : "false")) UpdateRowValue(enable, next ? "On" : "Off");
         }
         enable.Click += (_, _) => Toggle(1);
