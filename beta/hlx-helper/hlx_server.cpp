@@ -30,8 +30,11 @@
 #include <vector>
 
 #define HLX_VK_ONLY_NO_D3D12
+#ifndef HLX_FSR_ONLY
 #include "hlx_dlss_ngx.h"
+#endif
 #include "hlx_wire.h"
+#include "hlx_ffx.h"
 
 using CreateFn   = ffxReturnCode_t(__attribute__((ms_abi)) *)(ffxContext*, ffxCreateContextDescHeader*, const ffxAllocationCallbacks*);
 using DispatchFn = ffxReturnCode_t(__attribute__((ms_abi)) *)(ffxContext*, const ffxDispatchDescHeader*);
@@ -336,7 +339,9 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	VkImageView           views[kRegions] {};
 	VkDeviceMemory        mems[kRegions] {};
 	VkImageCreateInfo     img_cis[kRegions] {};
+#ifndef HLX_FSR_ONLY
 	NVSDK_NGX_Resource_VK ngx_res[kRegions] {};
+#endif
 	int                   fds[kRegions] {-1, -1, -1, -1, -1, -1};
 	LayoutReply           rep {kLayoutMagic, 0, {}};
 	for (uint32_t i = 0; i < kRegions; i++) {
@@ -403,6 +408,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		ivci.subresourceRange.layerCount     = 1;
 		CheckVk(vkCreateImageView(device, &ivci, nullptr, &views[i]), "image view");
 
+#ifndef HLX_FSR_ONLY
 		ngx_res[i].Type                                    = NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW;
 		ngx_res[i].ReadWrite                               = (i == kOutput);
 		ngx_res[i].Resource.ImageViewInfo.ImageView        = views[i];
@@ -411,6 +417,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		ngx_res[i].Resource.ImageViewInfo.Format           = vf;
 		ngx_res[i].Resource.ImageViewInfo.Width            = lay.r[i].w;
 		ngx_res[i].Resource.ImageViewInfo.Height           = lay.r[i].h;
+#endif
 
 		VkMemoryGetFdInfoKHR gfi {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
 		gfi.memory     = mems[i];
@@ -469,7 +476,9 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	QueryFn    ffx_query    = nullptr;
 	DestroyFn  ffx_destroy  = nullptr;
 	ffxContext ctx          = nullptr;
+#ifndef HLX_FSR_ONLY
 	HlxDlssVk  dlss_vk;
+#endif
 
 	auto load_fsr4_vk = [&]() -> bool {
 		if (ffx_create) return true;
@@ -539,12 +548,14 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	};
 
 	auto drop_dlss = [&]() {
+#ifndef HLX_FSR_ONLY
 		if (dlss_vk.handle != nullptr) {
 			vkQueueWaitIdle(queue);
 			dlss_vk.Release();
 			printf("HLX_SERVER DLSS VK feature released (FSR 4 in use)\n");
 			fflush(stdout);
 		}
+#endif
 	};
 
 	FfxApiResourceDescription rdesc[kRegions] {};
@@ -558,6 +569,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	}();
 	if (prewarm) {
 		if (want_dlss_e && dlss_path) {
+#ifndef HLX_FSR_ONLY
 			const double t0 = HlxNow();
 			if (dlss_vk.Load(dlss_path, preloaded_dlss, dlss_appdata ? dlss_appdata : "C:\\", instance, physical, device, gipa,
 			                 vkGetDeviceProcAddr)) {
@@ -574,6 +586,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 				CheckVk(vkQueueWaitIdle(queue), "dlss prewarm wait");
 				printf("HLX_SERVER prewarm dlss_vk status=0x%x ms=%.1f\n", r, HlxNow() - t0);
 			}
+#endif
 		} else if (!want_dlss_e) {
 			(void)ensure_fsr4();
 		}
@@ -619,6 +632,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		unsigned st = 0;
 		if (f.backend == 1) {
 			drop_fsr4();
+#ifndef HLX_FSR_ONLY
 			st = (dlss_path && dlss_vk.Load(dlss_path, preloaded_dlss, dlss_appdata ? dlss_appdata : "C:\\", instance, physical,
 			                                device, gipa, vkGetDeviceProcAddr))
 			         ? (dlss_vk.Evaluate(cb, ngx_res, f.rw, f.rh, f.ow, f.oh, f.jitter, f.mv_scale, f.pre_exposure, f.frame_ms,
@@ -627,11 +641,15 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			                ? 0u
 			                : 2u)
 			         : 3u;
+#else
+			st = 3u; // unsupported backend, also on a live switch
+#endif
 		} else {
 			drop_dlss();
 			st = ensure_fsr4();
 			if (st == 0) {
 				ffxDispatchDescUpscale d {};
+				d.flags = HlxDispatchFlags(lay.flags);
 				d.header.type   = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 				d.commandList   = cb;
 				d.color         = ffxApiGetResourceVK(reinterpret_cast<void*>(imgs[kColor]), rdesc[kColor], FFX_API_RESOURCE_STATE_COMPUTE_READ);
@@ -668,6 +686,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 					       d.cameraNear, d.cameraFar, d.cameraFovAngleVertical, d.viewSpaceToMetersFactor, d.enableSharpening ? 1u : 0u,
 					       d.sharpness);
 				st = ffx_dispatch(&ctx, &d.header);
+				if (frame_idx < 3 || frame_idx % 300 == 0) HlxTraceDispatch(f.id, d, lay.flags, st);
 			}
 		}
 
@@ -926,6 +945,12 @@ int main(int argc, char** argv) {
 
 	const char* upscaler_env   = getenv("KYTY_UPSCALER");
 	const bool  want_dlss_e    = upscaler_env != nullptr && strcmp(upscaler_env, "hlx_dlss_e") == 0;
+#ifdef HLX_FSR_ONLY
+	if (want_dlss_e) {
+		fprintf(stderr, "HLX_SERVER FSR-only build cannot run DLSS\n");
+		return 2;
+	}
+#endif
 	const char* force_env      = getenv("KYTY_HLX_BACKEND");
 	if (const char* e = getenv("KYTYPS5_HLX_BACKEND"); e != nullptr && e[0] != '\0') force_env = e; // survives the launcher's KYTY_* scrub
 	bool        use_vulkan     = (force_env == nullptr || strcmp(force_env, "d3d12") != 0);
@@ -952,6 +977,7 @@ int main(int argc, char** argv) {
 
 	auto prepare_vulkan = [&]() {
 		if (want_dlss_e) {
+#ifndef HLX_FSR_ONLY
 			if (dlss_path && FileExistsWin(dlss_path)) {
 				preloaded_dlss = LoadLibraryA(dlss_path);
 				if (!preloaded_dlss) {
@@ -964,6 +990,7 @@ int main(int argc, char** argv) {
 			} else {
 				use_vulkan = false;
 			}
+#endif
 		} else {
 			if (!FileExistsWin(vk_dll_path.c_str())) {
 				printf("HLX_SERVER %s missing; falling back to D3D12\n", vk_dll_path.c_str());

@@ -821,6 +821,9 @@ TEST_F(PsmlMfsr2Test, DispatchChecksParametersAndResetsANewContext) {
   params.width = 1921;
   dispatch(MFSR2_RENDER_SIZE);
   params.width = 1920;
+  params.x = UINT32_MAX;
+  dispatch(MFSR2_INVALID_TEXTURE);
+  params.x = 0;
   space.dwords = Pssr::RequestDwords;
   dispatch(MFSR2_CORRUPTED);
   EXPECT_EQ(command[0], KYTY_PM4(Pssr::RequestDwords, Pm4::IT_NOP, Pm4::R_ZERO));
@@ -830,9 +833,19 @@ TEST_F(PsmlMfsr2Test, DispatchChecksParametersAndResetsANewContext) {
   space.dwords = 0x800;
   EXPECT_EQ(dispatch(0), Pssr::kReset);
   EXPECT_EQ(dispatch(0), 0u);
+  const auto serial = [&] {
+    Pssr::Extension ext{};
+    std::memcpy(&ext, command.data() + 1 + Pssr::RequestDwords, sizeof(ext));
+    return ext.context_generation;
+  };
+  const auto first = serial();
+  EXPECT_NE(first, 0u);
   EXPECT_EQ(Function<Release>("Kyy1baXgaVU")(context), 0);
+  dispatch(MFSR2_INVALID_CONTEXT);
+  EXPECT_EQ(Function<Release>("Kyy1baXgaVU")(context), MFSR2_INVALID_CONTEXT);
   context = NewContext(1920, 1080, 8);
   EXPECT_EQ(dispatch(0), Pssr::kReset);
+  EXPECT_NE(serial(), first);
   EXPECT_EQ(dispatch(0), 0u);
   EXPECT_EQ(Function<Release>("Kyy1baXgaVU")(context), 0);
 }

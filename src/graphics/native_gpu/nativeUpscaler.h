@@ -30,6 +30,7 @@ struct Boundary {
 	uint32_t              gate_ref = 0; // released when *gate == gate_ref
 	std::vector<uint32_t> before;       // PM4 before the gate (pack dispatches)
 	std::vector<uint32_t> after;        // PM4 after the gate (COND_EXEC-guarded unpack); may be empty
+	uint64_t              retire_id = 0; // track the last read of a shared PSSR output
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
 };
 
@@ -135,11 +136,13 @@ bool SkipFsr3Dispatch(uint64_t packet);
 // Extension; graphics/guest_gpu/pssr.h). KYTY_NATIVE_PSSR (upscaler/pssrBridge.h): unset, nothing; probe, a bounded log
 // line per packet kind; linear, also a boundary (no gate, nothing after it) that writes a spatial upscale of the colour
 // into the output through the title's T#s, when the packet passes the linear checks. `barrier`: the translator can
-// emit its full barrier (fence). True when *out holds work to emit.
+// emit its full barrier (fence). hlx-hdr: gated temporal write followed by a retirement point. True when *out holds work to emit.
+void PreparePssr();
 bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
                 Boundary* out);
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).
 void GpuComplete(uint64_t id, bool reached);
+void OutputComplete(uint64_t id, bool reached);
 // KYTY_HLX_EARLY_START=1: the boundary's job was submitted; `fence_fd` (a sync_file of that job, or -1; taken) lets the
 // HLX helper's job start on the GPU when the title's work up to the boundary has ended, without a CPU round trip.
 bool EarlyStartWanted();

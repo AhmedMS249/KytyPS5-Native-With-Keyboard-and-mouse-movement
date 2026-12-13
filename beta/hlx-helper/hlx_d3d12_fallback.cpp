@@ -26,8 +26,11 @@
 #include <sys/socket.h>
 #include <vector>
 
+#ifndef HLX_FSR_ONLY
 #include "hlx_dlss_ngx.h"
+#endif
 #include "hlx_wire.h"
+#include "hlx_ffx.h"
 
 using CreateFn   = ffxReturnCode_t(__attribute__((ms_abi)) *)(ffxContext*, ffxCreateContextDescHeader*, const ffxAllocationCallbacks*);
 using DispatchFn = ffxReturnCode_t(__attribute__((ms_abi)) *)(ffxContext*, const ffxDispatchDescHeader*);
@@ -346,8 +349,8 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		printf("HLX_SERVER FAIL LoadLibrary dxgi/d3d12 err=%lu\n", GetLastError());
 		return 6;
 	}
-	using CreateDxgiFn  = HRESULT(HLX_MSABI*)(REFIID, void**);
-	using CreateD3d12Fn = HRESULT(HLX_MSABI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+	using CreateDxgiFn  = decltype(&CreateDXGIFactory1);
+	using CreateD3d12Fn = decltype(&D3D12CreateDevice);
 	auto create_dxgi    = (CreateDxgiFn)GetProcAddress(dxgi_lib, "CreateDXGIFactory1");
 	auto create_d3d12   = (CreateD3d12Fn)GetProcAddress(d3d12_lib, "D3D12CreateDevice");
 	if (!create_dxgi || !create_d3d12) return 6;
@@ -446,7 +449,9 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 	}
 	if (!HlxSendLayoutReply(conn, rep, fds)) return 7;
 
+#ifndef HLX_FSR_ONLY
 	HlxDlss    dlss;
+#endif
 	CreateFn   create   = nullptr;
 	DispatchFn dispatch = nullptr;
 	QueryFn    query    = nullptr;
@@ -504,6 +509,7 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		unsigned st = 0;
 		if (f.backend == 1) {
 			drop_fsr4();
+#ifndef HLX_FSR_ONLY
 			st = dlss_path && dlss.Load(dlss_path, preloaded_dlss, dlss_appdata ? dlss_appdata : "C:\\", dev)
 			         ? (dlss.Evaluate(list, tex, tex_w, f.rw, f.rh, f.ow, f.oh, f.jitter, f.mv_scale, f.pre_exposure, f.frame_ms,
 			                          f.reset != 0, lay.flags, got == (ssize_t)sizeof(f) && f.sharpen != 0 ? f.sharpness : 0.0f) ==
@@ -511,15 +517,21 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 			                ? 0u
 			                : 2u)
 			         : 3u;
+#else
+			st = 3u; // unsupported backend, also on a live switch
+#endif
 		} else {
+#ifndef HLX_FSR_ONLY
 			if (dlss.handle != nullptr && dlss.release != nullptr) {
 				dlss.release(dlss.handle);
 				dlss.handle = nullptr;
 				dlss.cw = dlss.ch = dlss.cow = dlss.coh = 0;
 			}
+#endif
 			st = ensure_fsr4();
 			if (st == 0) {
 				ffxDispatchDescUpscale d {};
+				d.flags = HlxDispatchFlags(lay.flags);
 				d.header.type                = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 				d.commandList                = list;
 				d.color                      = ffxApiGetResourceDX12(tex[kColor]);
@@ -544,6 +556,7 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 				d.enableSharpening        = got == (ssize_t)sizeof(f) && f.sharpen != 0 && f.sharpness >= 0 && f.sharpness <= 1;
 				d.sharpness               = d.enableSharpening ? f.sharpness : 0.0f;
 				st                        = dispatch(&ctx, &d.header);
+				if (frame_idx < 3 || frame_idx % 300 == 0) HlxTraceDispatch(f.id, d, lay.flags, st);
 			}
 		}
 		if (sample_ts) {

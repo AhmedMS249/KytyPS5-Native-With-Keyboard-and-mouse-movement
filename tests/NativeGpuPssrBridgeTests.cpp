@@ -1,5 +1,5 @@
 // PSSR packets on the BC-250 native path (upscaler/pssrBridge.h): which packets the GPU-side spatial upscale may take
-// (KYTY_NATIVE_PSSR=linear), what a temporal bridge would additionally need (reported only), and the probe's bounded
+// (KYTY_NATIVE_PSSR=linear), the opt-in HLX HDR contract, and the probe's bounded
 // log policy. Pure, so it runs everywhere. The reference packet is the one GTA VI 01.002.001's PS5 Pro path would
 // send at a 1080p render size (its static stores: output 4K, colour/depth/motion slots filled, no particle mask,
 // flags 1) with the image formats libPsml requires (11_11_10 float output, standard 256B).
@@ -47,6 +47,11 @@ Packet Gta1080() {
 	p.r.height       = 1080;
 	p.r.flags        = Pssr::kReverseDepth;
 	p.r.pre_exposure = 1.0f;
+	p.r.motion_scale[0] = p.r.motion_scale[1] = 1;
+	p.r.context = 42;
+	p.e.context_width = 3840;
+	p.e.context_height = 2160;
+	p.e.title_flags = p.r.flags;
 	p.e.magic        = Pssr::ExtensionMagic;
 	p.e.dwords       = Pssr::ExtensionDwords;
 	p.e.source       = static_cast<uint32_t>(Pssr::Source::Mfsr2);
@@ -176,6 +181,61 @@ void TestTemporalReport() {
 	only(p, kOutputNot4K, "1440p output: not HLX's 4K layout");
 }
 
+void TestHlxContract() {
+	namespace T = NativeUpscaler::Temporal;
+	auto usable = [](const Packet& p) { return HlxContract(p.r, p.e, AssessGpu(p)); };
+	Packet p = Gta1080();
+	Check(ParseMode("hlx-hdr") == Mode::HlxHdr, "explicit HDR choice");
+	Check(usable(p) && HlxFlags(p.r) == 0x49, "HDR, inverted, dynamic, finite, no implicit auto exposure");
+	p.r.flags |= Pssr::kReset | Pssr::kAutoExposure;
+	p.e.title_flags |= Pssr::kAutoExposure;
+	Check(usable(p) && HlxFlags(p.r) == 0x69, "auto exposure requested, reset is per frame");
+	p.r.jitter[0] = -0.5f;
+	p.r.motion_scale[1] = -1080;
+	Check(usable(p), "signed scale and limiting jitter");
+	p.r.jitter[0] = NAN;
+	Check(!usable(p), "invalid phase");
+	p = Gta1080();
+	p.r.pre_exposure = 0;
+	Check(!usable(p), "not a pre-exposure");
+	p = Gta1080();
+	p.e.motion_offset[1] = 0.1f;
+	Check(!usable(p), "no motion bias mapping");
+	p = Gta1080();
+	p.e.context_width = 1920;
+	Check(!usable(p), "owner size mismatch");
+	p = Gta1080();
+	p.e.source = 1;
+	Check(!usable(p), "wrong library");
+	p = Gta1080();
+	p.r.motion[0] = p.r.output[0];
+	Check(!usable(p), "motion aliases output");
+	p = Gta1080();
+	p.r.depth[3] ^= 1;
+	Check(!usable(p), "depth X swizzle");
+	p = Gta1080();
+	p.e.present |= Pssr::kHasParticleMask;
+	Check(!usable(p), "unknown optional mask semantics");
+	p = Gta1080();
+	SetTexture(p.r.depth, 1920, 1080, static_cast<uint32_t>(Gpu::BufferFormat::k16UNorm), 0x300000000ull);
+	SetTexture(p.r.motion, 1920, 1080, static_cast<uint32_t>(Gpu::BufferFormat::k32_32Float), 0x400000000ull);
+	Check(usable(p), "convert through original typed views");
+	Check(T::DisplayFlags(0x79, true, true) == 0x158 && T::DisplayFlags(0x179, false, true) == 0x58,
+	      "SDR drops HDR and auto exposure, perceptual for FSR only");
+	p = Gta1080();
+	auto views = [&] { return T::GtaViews(Tex(p.r.input), Tex(p.r.depth), Tex(p.r.motion), Tex(p.r.output), 2560, 1440); };
+	Check(!views(), "TAA does not write R11");
+	SetTexture(p.r.output, 2560, 1440, kRgba16f, 0x100000000ull);
+	Check(views(), "native TAA views");
+	p.r.motion[3] ^= 8u;
+	Check(!views(), "motion swizzle");
+	const T::History h {1, 4, 1920, 1080, 2.0}, next {2, 4, 1920, 1080, 2.033};
+	Check(T::History{}.Reset(h, false) && !h.Reset(next, false) && h.Reset(next, true), "start, track and explicit reset");
+	Check(h.Reset({3,4,1920,1080,2.033}, false) && h.Reset({2,5,1920,1080,2.033}, false), "gap or new owner");
+	Check(h.Reset({2,4,2560,1440,2.033}, false) && h.Reset({2,4,1920,1080,2.5}, false), "resize or pause");
+	Check(std::fabs(h.FrameMs(next.time) - 33.0) < .001, "elapsed milliseconds");
+}
+
 void TestModeAndLogGate() {
 	Check(ParseMode(nullptr) == Mode::Off && ParseMode("0") == Mode::Off && ParseMode("hlx") == Mode::Off, "unset/unknown: off");
 	Check(ParseMode("probe") == Mode::Probe && ParseMode("linear") == Mode::Linear, "probe, linear");
@@ -202,6 +262,7 @@ int main() {
 	TestReference();
 	TestLinearRefusals();
 	TestTemporalReport();
+	TestHlxContract();
 	TestModeAndLogGate();
 	std::printf("NativeGpuPssrBridgeTests: %d checks passed\n", g_checks);
 	return 0;

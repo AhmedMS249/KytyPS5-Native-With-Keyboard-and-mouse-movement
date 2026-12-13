@@ -104,7 +104,8 @@ struct Extension {
 	uint32_t color_space;    // Mfsr2 context's color_space (Present::kHasColorSpace)
 	uint32_t context_width;  // the context's output size
 	uint32_t context_height;
-	uint32_t reserved[7];
+	uint32_t context_generation; // Kyty-owned serial, distinguishes a reused mfsr2 context slot (0 in older v2 packets)
+	uint32_t reserved[6];
 };
 constexpr uint32_t ExtensionDwords = sizeof(Extension) / sizeof(uint32_t);
 static_assert(sizeof(Extension) == 160);

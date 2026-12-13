@@ -7081,6 +7081,7 @@ private:
 			*reinterpret_cast<volatile uint32_t*>(sc + kInjectOffset) = 0;
 			__sync_synchronize();
 		}
+		NativeUpscaler::PreparePssr(); // before the first translated stream can hold a GPU wait
 		InitLodStatsHw();
 		if (EnvOn("KYTY_LOD_DIAG")) std::fprintf(stderr, "[lod-diag] S2 enabled; packet and report counters active\n");
 		InitGfxDwordAlignment();
@@ -10075,6 +10076,9 @@ private:
 	void Run(Entry& e) {
 		const TrackerPoint& p = e.point;
 		switch (p.kind) {
+			case TrackerPoint::Kind::UpscalerOutput:
+				NativeUpscaler::OutputComplete(p.addr, m_native && !Shadow::Instance().EffectsCancelled() && Shadow::Instance().Reached(e.seq, e.slot));
+				break;
 			case TrackerPoint::Kind::UpscalerBoundary:
 				NativeUpscaler::GpuComplete(p.addr, m_native && !Shadow::Instance().EffectsCancelled() && Shadow::Instance().Reached(e.seq, e.slot));
 				break;

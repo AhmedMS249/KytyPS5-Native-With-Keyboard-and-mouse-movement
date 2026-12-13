@@ -6021,6 +6021,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
 		}
+		if (upscaler.retire_id) {
+			TrackerPoint p;
+			p.kind = TrackerPoint::Kind::UpscalerOutput;
+			p.addr = upscaler.retire_id;
+			tracker_point(std::move(p));
+			flush_points();
+		}
 		// The title's own values for every SH register the inserted dispatches wrote.
 		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 			const uint32_t* v = sh.Find(off);
@@ -6577,8 +6584,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				} else if (op == IT_NOP && marker == R_PSSR) {
 					// A PSSR dispatch (PS5 Pro titles): the GPU's CP skips the NOP, so nothing writes its output unless
 					// the native upscaler does (KYTY_NATIVE_PSSR, upscaler/pssrBridge.h). Never silently: noted once.
-					NoteOnce(49, "a PSSR packet (R_PSSR): the native GPU does not run it; its output image is not written "
-					             "unless KYTY_NATIVE_PSSR=linear (KYTY_NATIVE_PSSR=probe logs each kind)");
+					NoteOnce(49, "R_PSSR: native output requires KYTY_NATIVE_PSSR=linear or hlx-hdr; probe only logs inputs");
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 					uint32_t                 left = 0;
 					NativeUpscaler::Boundary pssr;

@@ -10,9 +10,11 @@
 //   probe      that, plus a bounded log line per packet kind: every input's descriptor and this file's verdict
 //   linear     probe, plus a spatial upscale of the colour into the output on the GPU when the linear checks pass
 //              (scale4_a0: the existing 5-tap bicubic, through the title's own T#s, behind full barriers)
-// A temporal (HLX) bridge is not implemented: Assess also reports what it would need (TemporalRefusals) so a run
-// shows whether the packets would qualify, without anything being claimed.
+//   hlx-hdr    experimental, explicit linear-HDR Request contract, never enables Pro mode.
+//              Requires valid temporal inputs, a 4K context and separate HLX selection.
+//              Uses the spatial write during startup and on failed or ineligible frames.
 //
+#include "graphics/native_gpu/upscaler/temporalInputs.h"
 // Header-only and pure (no GPU, no guest memory), unit-tested in tests/NativeGpuPssrBridgeTests.cpp.
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/shader/shaderBindings.h"
@@ -28,10 +30,11 @@ namespace Pssr = Libs::Graphics::Pssr;
 namespace Gpu  = Libs::Graphics::Prospero;
 using Texture  = Libs::Graphics::ShaderTextureResource;
 
-enum class Mode : int { Off = 0, Probe = 1, Linear = 2 };
+enum class Mode : int { Off = 0, Probe = 1, Linear = 2, HlxHdr = 3 };
 inline Mode ParseMode(const char* v) {
 	if (v == nullptr) return Mode::Off;
 	if (std::strcmp(v, "probe") == 0) return Mode::Probe;
+	if (std::strcmp(v, "hlx-hdr") == 0) return Mode::HlxHdr;
 	if (std::strcmp(v, "linear") == 0) return Mode::Linear;
 	return Mode::Off;
 }
@@ -40,6 +43,7 @@ inline const char* ModeName(Mode m) {
 		case Mode::Off: return "off";
 		case Mode::Probe: return "probe";
 		case Mode::Linear: return "linear";
+		case Mode::HlxHdr: return "hlx-hdr";
 	}
 	return "?";
 }
@@ -62,8 +66,8 @@ enum Linear : uint32_t {
 	kRenderTooLarge    = 1u << 13, // above Limits::max_render (memory scope: <= 1440p)
 	kOutputTooLarge    = 1u << 14, // above Limits::max_output
 };
-// What a temporal (HLX) bridge would additionally need; reported, never acted on.
-enum Temporal : uint32_t {
+// Common temporal checks. HlxContract narrows these to one explicit profile.
+enum TemporalRefusal : uint32_t {
 	kSpatialOnly     = 1u << 0,  // the library marked the inputs as fitting no temporal upscaler
 	kNoDepth         = 1u << 1,
 	kNoMotion        = 1u << 2,
@@ -130,12 +134,12 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 	const uint32_t ow = out.Width5() + 1u, oh = out.Height5() + 1u;
 	if (ow > lim.max_output_w || oh > lim.max_output_h) v.linear |= kOutputTooLarge;
 
-	// The temporal view (informational).
+	// The temporal view.
 	if ((r.flags & Pssr::kSpatialOnly) != 0) v.temporal |= kSpatialOnly;
 	const Texture depth = Tex(r.depth), motion = Tex(r.motion);
 	if (depth.IsNull()) v.temporal |= kNoDepth;
 	if (motion.IsNull()) v.temporal |= kNoMotion;
-	const auto holds = [&](const Texture& t) { return Is2D(t) && r.x + r.width <= LevelWidth(t) && r.y + r.height <= LevelHeight(t); };
+	const auto holds = [&](const Texture& t) { return Is2D(t) && r.x <= LevelWidth(t) && r.width <= LevelWidth(t) - r.x && r.y <= LevelHeight(t) && r.height <= LevelHeight(t) - r.y; };
 	if (!depth.IsNull() && (!holds(depth) || (ext != nullptr && (ext->issues & Pssr::kDepthInvalid) != 0))) v.temporal |= kDepthUnusable;
 	if (!motion.IsNull() && (!holds(motion) || (ext != nullptr && (ext->issues & Pssr::kMotionInvalid) != 0))) v.temporal |= kMotionUnusable;
 	if (!motion.IsNull() && motion.Format() != Gpu::BufferFormat::k16_16Float && motion.Format() != Gpu::BufferFormat::k32_32Float) {
@@ -151,6 +155,39 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 	}
 	if (ow != 3840u || oh != 2160u) v.temporal |= kOutputNot4K;
 	return v;
+}
+
+// hlx-hdr is an explicit opt-in to the Request contract (linear HDR,
+// render-pixel jitter and motion to the previous frame). A floating-point
+// format or the undocumented color_space byte alone cannot establish that.
+// Only the mfsr2 profile with reversed device Z is in scope. Copy through
+// each original T# into the helper's fixed RGBA16F/R32F/RG16F formats.
+inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const Verdict& v) {
+	if (!v.TemporalReady() || !r.context || e.source != static_cast<uint32_t>(Pssr::Source::Mfsr2) ||
+	    e.context_width != 3840 || e.context_height != 2160 || e.issues || r.width < 32 || r.height < 18 ||
+	    (r.flags & Pssr::kReverseDepth) == 0 || (r.flags & ~(Pssr::kReverseDepth | Pssr::kAutoExposure | Pssr::kReset)) ||
+	    e.title_flags != (r.flags & (Pssr::kReverseDepth | Pssr::kAutoExposure)) ||
+	    (e.present & ~(Pssr::kHasColorSpace | Pssr::kHasDepthRange)) || e.encoding || e.motion_offset[0] || e.motion_offset[1] ||
+	    e.particle_bits || e.motion_gamma || e.sharpness || !Pssr::Finite2(e.depth_range) ||
+	    !Tex(e.particle_mask).IsNull() || !Tex(e.previous_depth).IsNull() ||
+	    !Temporal::ValidOffsets(r.jitter[0], r.jitter[1], r.motion_scale[0], r.motion_scale[1]) ||
+	    !std::isfinite(r.pre_exposure) || r.pre_exposure <= 0) return false;
+	const auto c = Tex(r.input), d = Tex(r.depth), m = Tex(r.motion), o = Tex(r.output);
+	if (!Temporal::SingleView(o, 3840, 2160) || !RgbInOrder(c) || d.DstSelX() != 4 ||
+	    m.DstSelX() != 4 || m.DstSelY() != 5) return false;
+	const Texture* views[] = {&c, &d, &m, &o};
+	for (unsigned i = 0; i < 4; ++i) {
+		if (!Temporal::SingleView(*views[i], r.width, r.height)) return false;
+		for (unsigned j = 0; j < i; ++j) if (views[i]->Base40() == views[j]->Base40()) return false;
+	}
+	return true;
+}
+
+inline uint32_t HlxFlags(const Pssr::Request& r) {
+	// No exposure texture on this wire. Preserve the supplied pre-exposure
+	// separately and request auto exposure only when the title requested it.
+	return Temporal::kDynamic | Temporal::kHdr | Temporal::kInverted |
+	       ((r.flags & Pssr::kAutoExposure) ? Temporal::kAutoExposure : 0u);
 }
 
 // The probe's log policy: the first kFirst packets, then one in kEvery, and any packet whose kind changed.

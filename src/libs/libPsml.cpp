@@ -627,11 +627,18 @@ struct Context {
 	uint32_t height;
 	bool     dispatched;
 	uint32_t color_space;
+	uint32_t generation;
 };
 
 bool    g_initialized = false;
 bool    g_shared      = false;
 Context g_contexts[4] {};
+uint32_t g_generation = 0;
+
+bool Active(const Context* context) {
+	for (const auto& c: g_contexts) if (context == &c) return c.used;
+	return false;
+}
 
 int CheckSharedParameters(const void* out, const SharedParameters* params) {
 	if (out == nullptr || params == nullptr) {
@@ -670,7 +677,7 @@ uint64_t ContextBlockCount(const ContextParameters& params) {
 
 int CheckDispatch(const Context* context, const CommandSpace* space,
                   const DispatchParameters* params) {
-	if (context == nullptr) {
+	if (!Active(context)) {
 		return INVALID_CONTEXT;
 	}
 	if (params == nullptr) {
@@ -707,8 +714,8 @@ int CheckDispatch(const Context* context, const CommandSpace* space,
 		return TEXTURE_NULL;
 	}
 	std::memcpy(color.fields, params->color, sizeof(color.fields));
-	if (!is_valid(color) || params->x + params->width > color.Width5() + 1u ||
-	    params->y + params->height > color.Height5() + 1u) {
+	if (!is_valid(color) || params->x > color.Width5() || params->width > color.Width5() + 1u - params->x ||
+	    params->y > color.Height5() || params->height > color.Height5() + 1u - params->y) {
 		return INVALID_TEXTURE;
 	}
 	return space->dwords < PACKET_DWORDS ? COMMAND_BUFFER_CORRUPTED : OK;
@@ -793,7 +800,8 @@ int KYTY_SYSV_ABI CreateContext(Context** out, const ContextParameters* params) 
 	if (params->block_count != ContextBlockCount(*params)) {
 		return INVALID_PARAMETER;
 	}
-	*slot = {true, params->width, params->height, false, params->color_space};
+	if (++g_generation == 0) ++g_generation;
+	*slot = {true, params->width, params->height, false, params->color_space, g_generation};
 	*out  = slot;
 	return OK;
 }
@@ -803,6 +811,7 @@ int KYTY_SYSV_ABI ReleaseContext(Context* context) {
 	if (!g_initialized) {
 		return NOT_INITIALIZED;
 	}
+	if (!Active(context)) return INVALID_CONTEXT;
 	context->used = false;
 	return OK;
 }
@@ -848,6 +857,7 @@ int KYTY_SYSV_ABI GetDispatchPackets(Context* context, const CommandSpace* space
 	ext.particle_bits    = params->particle_bits;
 	ext.encoding         = params->encoding;
 	ext.color_space      = context->color_space;
+	ext.context_generation = context->generation;
 	ext.present |= Pssr::kHasColorSpace;
 	if (ext.depth_range[0] != 0.0f || ext.depth_range[1] != 0.0f) {
 		ext.present |= Pssr::kHasDepthRange;

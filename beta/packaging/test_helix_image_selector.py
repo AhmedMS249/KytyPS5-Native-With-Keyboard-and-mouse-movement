@@ -11,7 +11,8 @@ INPLACE = "KYTY_GTA_LIVE_INPLACE"
 PROBE = "KYTY_GTA_IMAGE_PROBE"
 TRANSFER = "KYTY_HLX_COLOR_TRANSFER"
 PSSR = "KYTY_NATIVE_PSSR"
-NAMES = {INPLACE, PROBE, TRANSFER, PSSR}
+TEMPORAL = "KYTY_GTA_TEMPORAL"
+NAMES = {INPLACE, PROBE, TRANSFER, PSSR, TEMPORAL}
 
 
 class HelixImageSelectorTest(unittest.TestCase):
@@ -39,7 +40,7 @@ class HelixImageSelectorTest(unittest.TestCase):
         self.assertEqual(self.select({}), {})
 
     def test_explicit_values_forwarded(self):
-        on = {INPLACE: "1", PROBE: "1", TRANSFER: "srgb"}
+        on = {INPLACE: "1", PROBE: "1", TEMPORAL: "1", TRANSFER: "srgb"}
         self.assertEqual(self.select(on), on)
         off = {INPLACE: "0", PROBE: "0"}
         self.assertEqual(self.select(off), off)
@@ -47,13 +48,13 @@ class HelixImageSelectorTest(unittest.TestCase):
     def test_malformed_dropped(self):
         for bad in ["2", "yes", "1 ", "", "01", "$(id)", "1\nKYTY_VRR=1"]:
             with self.subTest(bad=bad):
-                self.assertEqual(self.select({INPLACE: bad, PROBE: bad}), {})
+                self.assertEqual(self.select({INPLACE: bad, PROBE: bad, TEMPORAL: bad}), {})
         for bad in ["SRGB", "pq", "linear", "srgb ", "1", "$(id)"]:
             with self.subTest(transfer=bad):
                 self.assertEqual(self.select({TRANSFER: bad}), {})
 
     def test_native_pssr(self):
-        for value in ["probe", "linear"]:
+        for value in ["probe", "linear", "hlx-hdr"]:
             with self.subTest(value=value):
                 self.assertEqual(self.select({PSSR: value}), {PSSR: value})
         for bad in ["hlx", "1", "on", "Probe", "linear ", "", "$(id)", "probe\nKYTY_VRR=1"]:
@@ -61,7 +62,7 @@ class HelixImageSelectorTest(unittest.TestCase):
                 self.assertEqual(self.select({PSSR: bad}), {})
 
     def test_safe_launch_and_other_backends_drop_them(self):
-        on = {INPLACE: "1", PROBE: "1", TRANSFER: "srgb", PSSR: "linear"}
+        on = {INPLACE: "1", PROBE: "1", TEMPORAL: "1", TRANSFER: "srgb", PSSR: "linear"}
         for route in [dict(KYTYPS5_SAFE_LAUNCH="1"), dict(KYTYPS5_RUNTIME_BACKEND="mastag")]:
             with self.subTest(route=route):
                 self.assertEqual(self.select(on, **route), {})
