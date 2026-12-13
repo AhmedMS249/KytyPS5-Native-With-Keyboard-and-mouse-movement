@@ -4733,15 +4733,35 @@ bool JitterRecordOrPredict(uint64_t index, bool have, float* j) {
 // change: the route counts (LiveGuard::Route), the jitter range HLX got (LiveGuard::JitterRange), and the title's
 // 1x1 exposure image as read from guest memory (GTA VI's TAA reads it at [2,272]; logged, never given to HLX: the
 // composite route's HLX input is the display-referred scene after the title's own exposure and tone mapping).
+// GTA VI's TAA be611ec637b50b49 bindings, all at user data 2 + offset (the 11-26 pass captures, profile notes).
+struct ProbeBindingName {
+	const char* name;
+	uint32_t    off;
+};
+constexpr ProbeBindingName kProbeBindings[8] = {{"color", 208},          {"depth", 112},         {"motion", 304},
+                                                 {"history_read", 432},   {"history_write", 528}, {"exposure", 272},
+                                                 {"mask", 336},           {"output", 624}};
+constexpr size_t kBindHistRead = 3, kBindHistWrite = 4, kBindMask = 6, kBindOutput = 7;
 struct ImageProbe {
 	std::mutex             m;
 	uint64_t               generation = 0;
 	uint32_t               w = 0, h = 0;
 	LiveGuard::JitterRange jitter;
+	LiveGuard::JitterPhases phases; // the sequence's period over the observed (read, not predicted) offsets
 	bool                   jitter_told = false;
 	LiveGuard::RouteCounts routes;
 	uint64_t               invocations = 0;
 	double                 since       = 0;
+	// the TAA's bindings (ProbeBindings): shapes, and identities across invocations (bases compared, never logged)
+	struct Binding {
+		uint32_t fmt = 0, w = 0, h = 0, tile = 0, meta = 0, read = 0;
+		std::array<uint64_t, 4> bases {};
+		uint32_t distinct = 0; // up to 4, then "4+"
+	};
+	std::array<Binding, 8> bind {};
+	std::array<uint64_t, 8> prev_base {};
+	bool     prev_valid = false;
+	uint64_t bind_n = 0, hist_pingpong = 0, hist_inplace = 0, mask_same = 0, mask_prev_write = 0, mask_alias = 0;
 	// exposure image
 	uint32_t exp_reads = 0, exp_failed = 0, exp_format = 0, exp_w = 0, exp_h = 0, exp_tile = 0, exp_meta = 0;
 	float    exp_min[4] {}, exp_max[4] {}, exp_last[4] {};
@@ -4754,7 +4774,8 @@ void ProbeFlushLocked(const char* why) {
 		const auto& r = p.routes;
 		LogJson("{\"event\":\"gta_image_probe\",\"why\":\"%s\",\"generation\":%llu,\"render\":[%u,%u],\"seconds\":%.2f,\"level\":%d,"
 		        "\"routes\":{\"armed\":%llu,\"hlx\":%llu,\"lost\":%llu,\"wait_size\":%llu,\"wait_helper\":%llu,\"live_transition\":%llu},"
-		        "\"hlx_share\":%.4f,\"jitter\":{\"n\":%u,\"max_abs\":[%.4f,%.4f],\"verdict\":\"%s\"},"
+		        "\"hlx_share\":%.4f,\"jitter\":{\"n\":%u,\"max_abs\":[%.4f,%.4f],\"verdict\":\"%s\","
+		        "\"period\":%u,\"distinct\":%u,\"mean\":[%.4f,%.4f],\"observed\":%llu,\"gaps\":%llu,\"phases\":\"%s\"},"
 		        "\"exposure\":{\"reads\":%u,\"failed\":%u,\"format\":%u,\"size\":[%u,%u],\"tile\":%u,\"meta\":%u,"
 		        "\"last\":[%.6g,%.6g,%.6g,%.6g],\"min\":[%.6g,%.6g,%.6g,%.6g],\"max\":[%.6g,%.6g,%.6g,%.6g]}}",
 		        why, static_cast<unsigned long long>(p.generation), p.w, p.h, MonoSec() - p.since, g_level.load(),
@@ -4762,14 +4783,37 @@ void ProbeFlushLocked(const char* why) {
 		        static_cast<unsigned long long>(r.Lost()), static_cast<unsigned long long>(r.Get(LiveGuard::Route::WaitSize)),
 		        static_cast<unsigned long long>(r.Get(LiveGuard::Route::WaitHelper)),
 		        static_cast<unsigned long long>(r.Get(LiveGuard::Route::LiveTransition)), r.HlxShare(), p.jitter.Count(), p.jitter.MaxX(),
-		        p.jitter.MaxY(), p.jitter.Verdict(), p.exp_reads, p.exp_failed, p.exp_format, p.exp_w, p.exp_h, p.exp_tile, p.exp_meta,
+		        p.jitter.MaxY(), p.jitter.Verdict(), p.phases.Period(), p.phases.Distinct(), p.phases.MeanX(), p.phases.MeanY(),
+		        static_cast<unsigned long long>(p.phases.Observed()), static_cast<unsigned long long>(p.phases.Gaps()), p.phases.Verdict(),
+		        p.exp_reads, p.exp_failed, p.exp_format, p.exp_w, p.exp_h, p.exp_tile, p.exp_meta,
 		        p.exp_last[0], p.exp_last[1], p.exp_last[2], p.exp_last[3], p.exp_min[0], p.exp_min[1], p.exp_min[2], p.exp_min[3],
 		        p.exp_max[0], p.exp_max[1], p.exp_max[2], p.exp_max[3]);
+	}
+	if (p.bind_n != 0) {
+		std::string b = "{\"event\":\"gta_taa_bindings\",\"generation\":" + std::to_string(p.generation) + ",\"render\":[" +
+		                std::to_string(p.w) + "," + std::to_string(p.h) + "],\"invocations\":" + std::to_string(p.bind_n) +
+		                ",\"history_read_is_previous_write\":" + std::to_string(p.hist_pingpong) +
+		                ",\"history_read_is_this_write\":" + std::to_string(p.hist_inplace) +
+		                ",\"mask_same_as_previous\":" + std::to_string(p.mask_same) +
+		                ",\"mask_is_previous_write\":" + std::to_string(p.mask_prev_write) +
+		                ",\"mask_aliases_other\":" + std::to_string(p.mask_alias) + ",\"bindings\":{";
+		for (size_t i = 0; i < p.bind.size(); i++) {
+			const auto& x = p.bind[i];
+			char        one[224];
+			std::snprintf(one, sizeof(one), "%s\"%s\":{\"reads\":%u,\"fmt\":%u,\"size\":[%u,%u],\"tile\":%u,\"meta\":%u,\"distinct_images\":%u}",
+			              i ? "," : "", kProbeBindings[i].name, x.read, x.fmt, x.w, x.h, x.tile, x.meta, x.distinct); // (5: more than four)
+			b += one;
+		}
+		b += "}}";
+		LogJson("%s", b.c_str());
 	}
 	p.routes      = {};
 	p.invocations = 0;
 	p.since       = MonoSec();
 	p.exp_reads = p.exp_failed = 0;
+	p.bind       = {};
+	p.prev_valid = false;
+	p.bind_n = p.hist_pingpong = p.hist_inplace = p.mask_same = p.mask_prev_write = p.mask_alias = 0;
 }
 // Caller holds g_probe.m: a new generation or render size starts new statistics (the old ones are logged).
 void ProbeEnterLocked(uint32_t w, uint32_t h) {
@@ -4781,6 +4825,7 @@ void ProbeEnterLocked(uint32_t w, uint32_t h) {
 	p.w           = w;
 	p.h           = h;
 	p.jitter.Reset();
+	p.phases.Reset();
 	p.jitter_told = false;
 	for (int i = 0; i < 4; i++) p.exp_min[i] = p.exp_max[i] = p.exp_last[i] = 0.0f;
 	p.exp_format = p.exp_w = p.exp_h = p.exp_tile = p.exp_meta = 0;
@@ -4793,15 +4838,24 @@ void ProbeRoute(LiveGuard::Route r, uint32_t w, uint32_t h) {
 	g_probe.routes.Add(r);
 	if (r != LiveGuard::Route::Hlx && ++g_probe.invocations >= 600) ProbeFlushLocked("window");
 }
-void ProbeJitter(float jx, float jy, uint32_t w, uint32_t h) {
+// `observed`: read from the title's constants this invocation (a predicted value is a gap in the phase evidence).
+void ProbeJitter(float jx, float jy, uint32_t w, uint32_t h, bool observed) {
 	if (!ImageProbeWanted()) return;
 	std::lock_guard lock(g_probe.m);
 	ProbeEnterLocked(w, h);
+	if (observed) {
+		g_probe.phases.Add(jx, jy);
+	} else {
+		g_probe.phases.Gap();
+	}
 	if (g_probe.jitter.Add(jx, jy) && !g_probe.jitter_told) {
 		g_probe.jitter_told = true;
-		LogJson("{\"event\":\"gta_jitter_range\",\"generation\":%llu,\"render\":[%u,%u],\"n\":%u,\"max_abs\":[%.4f,%.4f],\"verdict\":\"%s\"}",
+		const auto& ph      = g_probe.phases;
+		LogJson("{\"event\":\"gta_jitter_range\",\"generation\":%llu,\"render\":[%u,%u],\"n\":%u,\"max_abs\":[%.4f,%.4f],\"verdict\":\"%s\","
+		        "\"period\":%u,\"distinct\":%u,\"mean\":[%.4f,%.4f],\"gaps\":%llu,\"phases\":\"%s\"}",
 		        static_cast<unsigned long long>(g_probe.generation), w, h, g_probe.jitter.Count(), g_probe.jitter.MaxX(),
-		        g_probe.jitter.MaxY(), g_probe.jitter.Verdict());
+		        g_probe.jitter.MaxY(), g_probe.jitter.Verdict(), ph.Period(), ph.Distinct(), ph.MeanX(), ph.MeanY(),
+		        static_cast<unsigned long long>(ph.Gaps()), ph.Verdict());
 	}
 }
 // The TAA's 1x1 exposure image (GTA VI: [2,272], RGBA32F per the 11-26 captures): its descriptor and first texel, every
@@ -4837,6 +4891,59 @@ void ProbeExposure(const uint32_t* ud, uint32_t ud_have, uint64_t index, uint32_
 		p.exp_last[i] = v[i];
 	}
 	p.exp_reads++;
+}
+// Every TAA invocation (KYTY_GTA_IMAGE_PROBE): the eight bindings' descriptors from the title's own table, compared
+// with the previous invocation's. A ping-pong history shows history_read == the previous history_write; the R8 image at
+// [2,336] (KYTY_GTA_TAA_MASK feeds it as reactive/bias; its meaning is not proven) shows whether it is one stable image,
+// the TAA's previous write (then it is history state, not a per-frame mask) or another binding. Read-only.
+void ProbeBindings(const uint32_t* ud, uint32_t ud_have, uint32_t w, uint32_t h) {
+	if (!ImageProbeWanted()) return;
+	std::array<ShaderTextureResource, 8> t {};
+	std::array<bool, 8>                  ok {};
+	for (size_t i = 0; i < t.size(); i++) {
+		TitleProfile::Path path;
+		path.ud   = 2;
+		path.offs = {kProbeBindings[i].off};
+		ok[i]     = ReadPath(ud, ud_have, path, t[i].fields, 32) && !t[i].IsNull();
+	}
+	std::lock_guard lock(g_probe.m);
+	ProbeEnterLocked(w, h);
+	ImageProbe& p = g_probe;
+	std::array<uint64_t, 8> base {};
+	for (size_t i = 0; i < t.size(); i++) {
+		if (!ok[i]) continue;
+		auto& x = p.bind[i];
+		base[i] = t[i].Base40();
+		x.read++;
+		x.fmt  = static_cast<uint32_t>(t[i].Format());
+		x.w    = t[i].Width5() + 1u;
+		x.h    = t[i].Height5() + 1u;
+		x.tile = static_cast<uint32_t>(t[i].TileMode());
+		x.meta = t[i].MetaCompress() ? 1u : 0u;
+		if (std::find(x.bases.begin(), x.bases.begin() + std::min<uint32_t>(x.distinct, 4u), base[i]) == x.bases.begin() + std::min<uint32_t>(x.distinct, 4u)) {
+			if (x.distinct < 4u) x.bases[x.distinct] = base[i];
+			x.distinct = std::min<uint32_t>(x.distinct + 1u, 5u); // 5: more than four
+		}
+	}
+	p.bind_n++;
+	if (base[kBindHistRead] != 0 && base[kBindHistRead] == base[kBindHistWrite]) p.hist_inplace++;
+	if (base[kBindMask] != 0) {
+		for (size_t i = 0; i < base.size(); i++) {
+			if (i != kBindMask && base[i] == base[kBindMask]) {
+				p.mask_alias++;
+				break;
+			}
+		}
+	}
+	if (p.prev_valid) {
+		if (base[kBindHistRead] != 0 && base[kBindHistRead] == p.prev_base[kBindHistWrite]) p.hist_pingpong++;
+		if (base[kBindMask] != 0 && base[kBindMask] == p.prev_base[kBindMask]) p.mask_same++;
+		if (base[kBindMask] != 0 && (base[kBindMask] == p.prev_base[kBindHistWrite] || base[kBindMask] == p.prev_base[kBindOutput])) {
+			p.mask_prev_write++;
+		}
+	}
+	p.prev_base  = base;
+	p.prev_valid = true;
 }
 // A patched copy whose original could not be hashed: never a profile's shader, and nothing to read again.
 bool PatchedUnhashed(uint64_t shader) {
@@ -5658,10 +5765,12 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		jx = jy = 0.0f;
 		scale   = 1.0f;
 	}
+	bool read_j = false;
 	if (calibrated) {
 		float j[2] {};
 		bool  have_j = ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword, &j[0]) &&
 		              ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword_y, &j[1]);
+		read_j = have_j; // (before the predictor: the probe's phase evidence takes only read offsets)
 		if (P.taa_composite_table) have_j = JitterRecordOrPredict(taa_index, have_j, j);
 		if (have_j) {
 			const float ux = g_cal.jitter_units == Cal::JitterUnits::Uv ? static_cast<float>(rw)
@@ -5692,8 +5801,9 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		}
 	}
 	if (P.taa_composite_table && calibrated) {
-		ProbeJitter(jx, jy, rw, rh);                       // (KYTY_GTA_IMAGE_PROBE only)
+		ProbeJitter(jx, jy, rw, rh, read_j);               // (KYTY_GTA_IMAGE_PROBE only)
 		ProbeExposure(ud, ud_have, taa_index, rw, rh);
+		ProbeBindings(ud, ud_have, rw, rh);
 	}
 	SetField<float>(s, 0x6e8, jx);
 	SetField<float>(s, 0x6ec, jy);
@@ -5959,9 +6069,12 @@ PssrBridge::Mode PssrMode() {
 	return m;
 }
 struct PssrState {
-	std::mutex           m;
-	PssrBridge::LogGate  gate;
-	uint64_t             seen = 0, linear = 0, refused = 0, table = 0;
+	std::mutex              m;
+	PssrBridge::LogGate     gate;
+	uint64_t                seen = 0, linear = 0, refused = 0, table = 0;
+	uint32_t                w = 0, h = 0;       // the render size the jitter evidence is for
+	LiveGuard::JitterRange  jitter;             // the packets' jitter: range (pixels, per pssr.h)
+	LiveGuard::JitterPhases phases;             // and its sequence (period, distinct, mean)
 };
 PssrState g_pssr;
 // A descriptor's shape for the log: no address (only whether it is present), nothing read from guest memory.
@@ -5989,6 +6102,16 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	const bool                act  = mode == PssrBridge::Mode::Linear && v.LinearReady();
 	std::lock_guard lock(g_pssr.m);
 	const uint64_t  seq = ++g_pssr.seen;
+	if (mode != PssrBridge::Mode::Off && parsed) {
+		if (r.width != g_pssr.w || r.height != g_pssr.h) {
+			g_pssr.w = r.width;
+			g_pssr.h = r.height;
+			g_pssr.jitter.Reset();
+			g_pssr.phases.Reset();
+		}
+		g_pssr.jitter.Add(r.jitter[0], r.jitter[1]);
+		g_pssr.phases.Add(r.jitter[0], r.jitter[1]);
+	}
 	if (mode == PssrBridge::Mode::Off) {
 		if (seq == 1) {
 			LogJson("{\"event\":\"pssr_packet\",\"mode\":\"off\",\"seq\":1,\"action\":\"none\",\"note\":\"output not written natively\"}");
@@ -6001,7 +6124,9 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		        "\"motion_scale\":[%.5g,%.5g],\"pre_exposure\":%.6g,\"depth_range\":[%.6g,%.6g],\"motion_offset\":[%.5g,%.5g],"
 		        "\"motion_gamma\":%.5g,\"sharpness\":%.5g,\"particle_bits\":%u,\"encoding\":%u,\"color_space\":%u,\"context\":[%u,%u],"
 		        "\"output\":%s,\"color\":%s,\"depth\":%s,\"motion\":%s,\"exposure\":%s,\"previous_depth\":%s,\"particle_mask\":%s,"
-		        "\"linear_refusals\":%u,\"temporal_refusals\":%u,\"action\":\"%s\",\"counts\":{\"linear\":%llu,\"refused\":%llu}}",
+		        "\"linear_refusals\":%u,\"temporal_refusals\":%u,\"action\":\"%s\",\"counts\":{\"linear\":%llu,\"refused\":%llu},"
+		        "\"jitter_seq\":{\"n\":%u,\"max_abs\":[%.4f,%.4f],\"range\":\"%s\",\"period\":%u,\"distinct\":%u,\"mean\":[%.4f,%.4f],"
+		        "\"phases\":\"%s\"}}",
 		        PssrBridge::ModeName(mode), static_cast<unsigned long long>(seq), has_ext ? 2 : 1, e.source, compute_ring ? "compute" : "gfx",
 		        r.width, r.height, r.x, r.y, r.flags, e.title_flags, e.present, e.issues, r.jitter[0], r.jitter[1], r.motion_scale[0],
 		        r.motion_scale[1], r.pre_exposure, e.depth_range[0], e.depth_range[1], e.motion_offset[0], e.motion_offset[1],
@@ -6009,7 +6134,9 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		        PssrDescribe(r.output).c_str(), PssrDescribe(r.input).c_str(), PssrDescribe(r.depth).c_str(),
 		        PssrDescribe(r.motion).c_str(), PssrDescribe(r.exposure).c_str(), PssrDescribe(e.previous_depth).c_str(),
 		        PssrDescribe(e.particle_mask).c_str(), v.linear, v.temporal, act ? "linear" : "none",
-		        static_cast<unsigned long long>(g_pssr.linear), static_cast<unsigned long long>(g_pssr.refused));
+		        static_cast<unsigned long long>(g_pssr.linear), static_cast<unsigned long long>(g_pssr.refused), g_pssr.jitter.Count(),
+		        g_pssr.jitter.MaxX(), g_pssr.jitter.MaxY(), g_pssr.jitter.Verdict(), g_pssr.phases.Period(), g_pssr.phases.Distinct(),
+		        g_pssr.phases.MeanX(), g_pssr.phases.MeanY(), g_pssr.phases.Verdict());
 	}
 	if (!act || !EnsureControl()) {
 		g_pssr.refused++;

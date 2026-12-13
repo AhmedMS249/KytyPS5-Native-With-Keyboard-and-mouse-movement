@@ -242,6 +242,67 @@ void TestRoutes() {
 
 } // namespace
 
+
+// ---- the jitter sequence's period (32-phase evidence) ---------------------------------------------------------------
+void TestJitterPhases() {
+	const auto feed = [](JitterPhases& p, int count, int period, float offset = 0.0f, int first = 0) {
+		for (int k = first; k < first + count; k++) p.Add(Phase(k % period, 0) + offset, Phase(k % period, 1) + offset);
+	};
+	JitterPhases p;
+	Check(p.Period() == 0 && std::string_view(p.Verdict()) == "none", "nothing yet");
+	feed(p, 63, 32);
+	Check(p.Period() == 0, "63 samples: not two periods of 32 yet");
+	feed(p, 1, 32, 0.0f, 63);
+	Check(p.Period() == 32, "64 samples of the 32-phase sequence: period 32");
+	Check(p.Distinct() == 32, "32 distinct offsets in one period");
+	Check(std::fabs(p.MeanX()) < 0.05f && std::fabs(p.MeanY()) < 0.05f, "centred on the pixel");
+	Check(std::string_view(p.Verdict()) == "ok", "32 phases: ok");
+	feed(p, 200, 32, 0.0f, 64);
+	Check(p.Period() == 32 && p.Observed() == 264, "keeps period 32 over a long run (window of 128)");
+
+	JitterPhases eight;
+	feed(eight, 40, 8);
+	Check(eight.Period() == 8 && eight.Distinct() == 8, "an 8-phase sequence shows 8, not 32");
+
+	JitterPhases shifted;
+	feed(shifted, 64, 32, 0.5f);
+	Check(shifted.Period() == 32 && std::string_view(shifted.Verdict()) == "off_centre", "a [0, 1) sequence is off centre");
+
+	JitterPhases constant;
+	for (int k = 0; k < 10; k++) constant.Add(0.25f, -0.25f);
+	Check(constant.Period() == 1 && std::string_view(constant.Verdict()) == "constant", "a constant offset");
+
+	JitterPhases gap;
+	feed(gap, 60, 32);
+	gap.Gap();
+	feed(gap, 40, 32, 0.0f, 60);
+	Check(gap.Period() == 0 && gap.Gaps() == 1, "a predicted sample ends the run: 40 contiguous are not two periods");
+	feed(gap, 24, 32, 0.0f, 100);
+	Check(gap.Period() == 32, "64 contiguous after the gap: period 32");
+	gap.Add(std::nanf(""), 0.0f);
+	Check(gap.Period() == 0 && gap.Gaps() == 2, "a non-finite sample is a gap");
+
+	// After a gap the ring still holds the old run: a period needs 2P samples of the new run, never the old ones
+	// (here the old run is the same sequence, so reading past the new run would match).
+	JitterPhases stale;
+	feed(stale, 128, 32);
+	stale.Gap();
+	feed(stale, 33, 32);
+	Check(stale.Period() == 0, "33 samples after a gap: no period, whatever the ring held before");
+	feed(stale, 31, 32, 0.0f, 33);
+	Check(stale.Period() == 32, "64 after the gap: period 32");
+
+	JitterPhases noise;
+	uint32_t     x = 12345;
+	for (int k = 0; k < 128; k++) {
+		x = x * 1664525u + 1013904223u;
+		noise.Add(static_cast<float>(x >> 8u) / 16777216.0f - 0.5f, static_cast<float>(x & 0xffu) / 256.0f - 0.5f);
+	}
+	Check(noise.Period() == 0 && std::string_view(noise.Verdict()) == "aperiodic", "no period up to 64");
+	p.Reset();
+	Check(p.Observed() == 0 && p.Period() == 0, "reset");
+}
+
 int main() {
 	TestReuse();
 	TestJitterPrediction();
@@ -249,6 +310,7 @@ int main() {
 	TestJitterClear();
 	TestInPlace();
 	TestJitterRange();
+	TestJitterPhases();
 	TestRoutes();
 	std::printf("NativeGpuLiveResizeGuardTests: %d checks passed\n", g_checks);
 	return 0;

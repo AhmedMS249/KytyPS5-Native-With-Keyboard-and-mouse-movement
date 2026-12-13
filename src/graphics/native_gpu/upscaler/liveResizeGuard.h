@@ -166,6 +166,88 @@ private:
 	uint32_t n_ = 0, zero_ = 0, bad_ = 0;
 };
 
+// The jitter sequence itself (KYTY_GTA_IMAGE_PROBE): its period over the observed samples of one render generation
+// (exact floats; the smallest P <= kMaxPeriod with the last P samples equal to the P before them), how many distinct
+// offsets one period holds, and their mean. GTA VI with KYTY_GTA_JITTER32=1 (the base renderer's mode 3 patched to
+// the PS5 Pro's 32-phase camera jitter) should show period 32, 32 distinct offsets and a mean near 0; an offset
+// sequence that is not centred on the pixel (e.g. [0, 1) instead of (-0.5, 0.5)) shows as a mean near +-0.5 even
+// when the range check passes. Predicted samples (the title's constants were unreadable) are gaps: they end the run.
+class JitterPhases {
+public:
+	static constexpr uint32_t kMaxPeriod = 64;
+	static constexpr uint32_t kWindow    = 2 * kMaxPeriod;
+	void Reset() { *this = {}; }
+	void Gap() {
+		n_ = 0;
+		gaps_++;
+	}
+	void Add(float jx, float jy) {
+		if (!std::isfinite(jx) || !std::isfinite(jy)) {
+			Gap();
+			return;
+		}
+		ring_[(start_ + n_) % kWindow] = {jx, jy};
+		if (n_ < kWindow) {
+			n_++;
+		} else {
+			start_ = (start_ + 1) % kWindow;
+		}
+		observed_++;
+	}
+	// 0: no period yet (fewer than 2P contiguous samples, or none up to kMaxPeriod); 1: a constant offset.
+	[[nodiscard]] uint32_t Period() const {
+		for (uint32_t p = 1; p <= kMaxPeriod && 2 * p <= n_; p++) {
+			bool same = true;
+			for (uint32_t k = 0; k < p && same; k++) {
+				const Pair& a = At(n_ - 1 - k);
+				const Pair& b = At(n_ - 1 - k - p);
+				same          = a.x == b.x && a.y == b.y;
+			}
+			if (same) return p;
+		}
+		return 0;
+	}
+	// Distinct offsets and their mean over the last period (0 / {0, 0} without one).
+	[[nodiscard]] uint32_t Distinct() const {
+		const uint32_t p = Period();
+		uint32_t       d = 0;
+		for (uint32_t i = 0; i < p; i++) {
+			bool seen = false;
+			for (uint32_t k = 0; k < i && !seen; k++) seen = At(n_ - 1 - i).x == At(n_ - 1 - k).x && At(n_ - 1 - i).y == At(n_ - 1 - k).y;
+			d += seen ? 0u : 1u;
+		}
+		return d;
+	}
+	[[nodiscard]] float MeanX() const { return Mean(0); }
+	[[nodiscard]] float MeanY() const { return Mean(1); }
+	[[nodiscard]] const char* Verdict() const {
+		const uint32_t p = Period();
+		if (p == 0) return observed_ == 0 ? "none" : "aperiodic";
+		if (p == 1) return "constant";
+		if (std::fabs(MeanX()) > 0.15f || std::fabs(MeanY()) > 0.15f) return "off_centre";
+		return "ok";
+	}
+	[[nodiscard]] uint64_t Observed() const { return observed_; }
+	[[nodiscard]] uint64_t Gaps() const { return gaps_; }
+
+private:
+	struct Pair {
+		float x = 0, y = 0;
+	};
+	// i-th of the current contiguous run (0 the oldest kept)
+	[[nodiscard]] const Pair& At(uint32_t i) const { return ring_[(start_ + i) % kWindow]; }
+	[[nodiscard]] float       Mean(int c) const {
+		const uint32_t p = Period();
+		if (p == 0) return 0.0f;
+		double s = 0;
+		for (uint32_t k = 0; k < p; k++) s += c == 0 ? At(n_ - 1 - k).x : At(n_ - 1 - k).y;
+		return static_cast<float>(s / p);
+	}
+	std::array<Pair, kWindow> ring_ {};
+	uint32_t                  start_ = 0, n_ = 0;
+	uint64_t                  observed_ = 0, gaps_ = 0;
+};
+
 // Which way each TAA invocation of the composite route went. "armed" invocations skipped the title's TAA (copy4_scale
 // stands in) and must each end in an HLX composite; armed - hlx over a window is the number of frames that showed the
 // unresolved scene instead (a composite rejected or never seen). The waits kept the title's TAA.
