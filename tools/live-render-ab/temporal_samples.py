@@ -43,9 +43,15 @@ def summary(rows):
     result.update({k: sum(row[k] for row in rows) for k in keys})
     for key in ("render", "output", "backend", "flags", "mv", "pre"):
         result[key] = sorted(set(str(row[key]) for row in rows))
-    for key in ("ms", "rt_ms", "gpu_ms"):
-        v = [row[key] for row in rows]
-        result[key] = [round(statistics.mean(v), 4), percentile(v, .99)]
+    # The helper repeats its last GPU time between timestamp samples.
+    # Previous builds did not report whether a sample was fresh.
+    ok = [r for r in rows if r["ok"]]
+    sampled = [r for r in ok if r.get("gpu_sample")]
+    result["timestamp_samples"] = len(sampled)
+    for key in ("ms", "rt_ms", "gpu_ms", "gpu_total_ms"):
+        v = [r[key] for r in (sampled if key.startswith("gpu") else ok) if key in r]
+        if v:
+            result[key] = dict(mean=round(statistics.mean(v), 4), p99=percentile(v, .99))
     return result
 
 
@@ -119,7 +125,9 @@ def burst(folder, replies, start):
             changed += sum(a != b for a, b in zip(mask_prev, reactive))
             points += min(len(mask_prev), len(reactive))
         prev, mask_prev, last = cur, reactive, row
-    n = totals.pop("points")
+    n = totals.pop("points", 0)
+    if not n:
+        raise ValueError("no textured samples")
     return dict(start=start, first=first, mask_top=mask.most_common(5), mask_changed=changed / points if points else None,
                 textured=n, mae={k: round(v/n, 6) for k, v in totals.items()})
 
@@ -132,7 +140,7 @@ if __name__ == "__main__":
     parser.add_argument("--last", type=int, default=2**63)
     args = parser.parse_args()
     replies = load_replies(args.run / "upscaler-events.jsonl")
-    print(json.dumps(summary([v for k, v in replies.items() if args.first <= k <= args.last])))
+    print(json.dumps(summary([v for k, v in sorted(replies.items()) if args.first <= k <= args.last])))
     if args.crops:
         for start in (600, 1200):
             print(json.dumps(burst(args.run / "trace", replies, start)))
