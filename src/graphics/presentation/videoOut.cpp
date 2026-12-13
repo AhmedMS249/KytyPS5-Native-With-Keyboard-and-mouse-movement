@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1189,6 +1190,10 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	using Clock       = std::chrono::steady_clock;
 	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
 
+	static const bool use_spare_slot = [] {
+		const char* v = std::getenv("KYTY_FG_VRR_EARLY_REAL");
+		return v && std::strcmp(v, "1") == 0;
+	}();
 	std::chrono::nanoseconds total_wait {};
 	bool                     vrr             = false;
 	double                   vrr_last_vblank = 0;
@@ -1220,11 +1225,18 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			if (token.stop_requested()) {
 				break;
 			}
+			const double elapsed = now - vrr_last_vblank;
 			vrr_last_vblank = now;
 			VblankBegin();
 			// A direct flip held back until it is due goes to the display at its vblank.
 			bool presented = m_flip_queue.PumpDirect();
 			presented |= m_flip_queue.Flip(true, now);
+			// Normally the next flip drains the pending real just before generating
+			// another frame. Experiment only on otherwise idle VRR vblanks.
+			if (use_spare_slot && fg_mode == ::NativeUpscaler::FrameGenMode::Fsr3 &&
+			    Vrr::SpareRealSlot(for_flip, presented, elapsed, VrrTimingNow())) {
+				presented = m_presenter.PresentPendingFrame(false);
+			}
 			m_vrr_skip_serial = for_flip && !presented ? m_flip_queue.VrrSerial() : ~uint64_t {0};
 			if (!presented && m_presenter.NeedsSystemOverlayRefresh() && OverlayFrameReady()) {
 				if (!m_presenter.PresentLastFrame()) {

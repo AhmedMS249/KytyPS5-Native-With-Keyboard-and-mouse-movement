@@ -14,6 +14,7 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 
 - Experimental AMM and direct-memory WinMap support, disabled by default; requires a compatible BC-250 kernel.
 - Correct 4K Helix reconstruction sizing, adaptive DLSS backend selection, and improved Helix failure diagnostics.
+- Optimised native FSR 3.1 interpolation and CPU command recording: headless paired tests measured 6–9% less GPU work and ~1.2 ms less CPU recording per generated frame. One short gameplay comparison measured 2.50 → 2.01 ms median FG cost; overall real FPS did not increase. Experimental low-latency controls remain disabled by default.
 - Optional FSR4 tier retry and OOM score adjustment, improved live graphics controls, selected memory, controller and upstream fixes.
 - Credit: [Etisare / erewego](https://git.positron.app/Etisare/KytyPS5-Native), MastaG, Superkeka, and all original contributors.
 

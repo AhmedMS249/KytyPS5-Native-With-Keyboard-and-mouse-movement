@@ -53,6 +53,11 @@ void TestFlipDue() {
 
 void TestNextVblank() {
 	const auto t = Vrr::MakeTiming(60, 60);
+	Check(!Vrr::SpareRealSlot(true, false, 0.020, t), "leave retries to the guest");
+	Check(!Vrr::SpareRealSlot(false, true, 0.020, t), "no second present at a busy tick");
+	Check(!Vrr::SpareRealSlot(false, false, 0.010, Vrr::MakeTiming(120, 60)), "respect display period");
+	Check(Vrr::SpareRealSlot(false, false, Vrr::NextVblank(0, INF, false, t), t), "idle tick can show the pending real");
+	Check(Vrr::SpareRealSlot(false, false, Vrr::NextVblank(0, INF, true, t), t), "use a pending flip's idle timeout");
 	// Nothing to show: one period, as at a fixed rate; a pending flip holds it to the lowest refresh.
 	Check(Near(Vrr::NextVblank(0.0, INF, false, t), 1.0 / 60.0), "idle vblank after one period");
 	Check(Near(Vrr::NextVblank(0.0, INF, true, t), 1.0 / Vrr::MIN_REFRESH_HZ), "pending flip holds to 48 Hz");
@@ -62,6 +67,22 @@ void TestNextVblank() {
 	Check(Near(Vrr::NextVblank(0.0, 0.0, true, t), Vrr::MIN_VBLANK_GAP), "minimum gap between vblanks");
 	// A flip due later than the idle vblank waits for the vblank after.
 	Check(Near(Vrr::NextVblank(0.0, 0.030, false, t), 1.0 / 60.0), "late due flip after an idle vblank");
+}
+
+// Model fixed 2x on a 60 Hz VRR output with a queued guest flip, zero present
+// cost and no overlays. Only the time of draining the previous real may move.
+void TestEarlyReal() {
+	const auto t = Vrr::MakeTiming(60, 60);
+	for (const double ready: {1.0 / 60, 1.0 / 30, 0.036}) {
+		const double due = std::max(ready, Vrr::FlipDue(0, ready > t.period ? 1 : 0, t));
+		const double tick = Vrr::NextVblank(0, due, true, t);
+		const bool early = Vrr::SpareRealSlot(tick >= due, false, tick, t);
+		const double real = early ? tick : due;
+		const double guest = early ? Vrr::NextVblank(tick, due, true, t) : tick;
+		Check(Near(guest, due), "spare real leaves the guest flip on schedule in the model");
+		Check(Near(real, std::min(due, t.max_hold)), "real drains on idle timeout or next flip");
+		Check(early == (ready > t.period), "no spare slot at full cadence");
+	}
 }
 
 // A title that flips every `frame` seconds (its frame is done `frame` after the previous one was shown,
@@ -247,10 +268,10 @@ void TestDisplayVblank() {
 	Check(std::fabs(phase) < 50e-6, "the ticks keep the lead, following the display's rate");
 	Check(Dv::Correction(tick, p60, Dv::Reading {100.0, 1.0 / 50.0}, lead, 0.0005) == 0, "no correction without a grid");
 
-	// VRR / FrameGen coexistence: active native FSR 3 FG pauses VRR pacing so fixed-rate ticks run.
+	// VRR / FrameGen coexistence: dynamic FSR 3 FG pauses VRR pacing so fixed-rate ticks run.
 	Check(Vrr::ShouldPaceVrr(true, false, false), "VRR active when enabled, unpegged, and FG inactive");
 	Check(!Vrr::ShouldPaceVrr(true, true, false), "VRR paused when title pegs fixed rate");
-	Check(!Vrr::ShouldPaceVrr(true, false, true), "VRR paused when native FSR 3 FG is active");
+	Check(!Vrr::ShouldPaceVrr(true, false, true), "VRR paused when dynamic FSR 3 FG is active");
 	Check(!Vrr::ShouldPaceVrr(false, false, false), "VRR stays off when disabled");
 }
 
@@ -259,6 +280,7 @@ void TestDisplayVblank() {
 int main() {
 	TestFlipDue();
 	TestNextVblank();
+	TestEarlyReal();
 	TestTitles();
 #if defined(__linux__)
 	TestHelixDescriptors();

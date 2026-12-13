@@ -496,7 +496,11 @@ static void scheduleDispatch(FfxOpticalflowContext_Private* context, const FfxPi
     jobDescriptor.dimensions[0] = dispatchX;
     jobDescriptor.dimensions[1] = dispatchY;
     jobDescriptor.dimensions[2] = dispatchZ;
+#if defined(KYTY_FFX_COMPUTE_ONLY)
+    jobDescriptor.pipeline = pipeline;
+#else
     jobDescriptor.pipeline = *pipeline;
+#endif
 
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex) {
 #ifdef FFX_DEBUG

@@ -1,4 +1,5 @@
 #include "common/quietPlay.h"
+#include "diagnostics/criticalPath.h"
 #include "graphics/presentation/window/frameGen.h"
 
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -310,6 +311,7 @@ struct Generator::Impl {
 	uint32_t                  ts_cursor      = 0;
 	int                       ts_active      = -1; // slot recorded in the current Begin..Record CB
 	std::deque<std::pair<uint64_t, uint32_t>> ts_inflight;
+	uint64_t                  ts_boundary[kTimingSlots] {};
 	double                    ts_sum[7] {};
 	uint32_t                  ts_samples = 0;
 
@@ -361,6 +363,11 @@ struct Generator::Impl {
 			if (rc == vk::Result::eSuccess && q[7] >= q[0]) {
 				const double s = ts_ns_per_tick * 1e-6; // ms per tick
 				const double total_ms  = (q[7] - q[0]) * s;
+				if (auto* trace = Kyty::CriticalPath::Get()) {
+					// Raw Vulkan timestamps are a separate clock. Only convert their difference.
+					trace->Put(Kyty::CriticalPath::Event::FgGpu, ts_boundary[slot], q[0], q[7],
+					           static_cast<uint64_t>(total_ms * 1e6 + 0.5), Kyty::CriticalPath::Now());
+				}
 				const double oflow_ms  = (q[5] - q[4]) * s;
 				const double interp_ms = (q[6] - q[5]) * s;
 				PerformanceOverlayRecordFrameGenGpuMs(static_cast<float>(total_ms),
@@ -1797,6 +1804,7 @@ void Generator::Submitted(uint64_t tick) {
 		m_impl->pending_set = -1;
 	}
 	if (m_impl->ts_active >= 0) {
+		m_impl->ts_boundary[m_impl->ts_active] = m_impl->frame.seq;
 		m_impl->ts_inflight.emplace_back(tick, static_cast<uint32_t>(m_impl->ts_active));
 		m_impl->ts_active = -1;
 	}

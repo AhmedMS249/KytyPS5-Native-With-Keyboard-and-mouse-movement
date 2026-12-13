@@ -1,4 +1,5 @@
 #include "common/quietPlay.h"
+#include "diagnostics/criticalPath.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -48,6 +49,7 @@ struct Presenter::Frame {
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
 	bool          fg_generated = false;
+	uint64_t      fg_parent    = 0; // trace only: newer real boundary for a generated image
 	uint64_t      fg_boundary  = 0; // frame generation: the boundary whose guides are this frame's (SetFrameGuides)
 
 	[[nodiscard]] bool IsHdr() const { return (source_flags & 4u) != 0; }
@@ -324,7 +326,7 @@ public:
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
-	[[nodiscard]] Status Present();
+	[[nodiscard]] Status Present(const Presenter::Frame* source);
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -1097,12 +1099,18 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
 	submit.AddSignal(m_render_complete[m_image_index]);
-	const auto tick                       = scheduler.Submit(submit);
+	auto* trace = Kyty::CriticalPath::Get();
+	const auto before = trace ? Kyty::CriticalPath::Now() : 0;
+	const auto tick = scheduler.Submit(submit);
+	if (trace) {
+		trace->Put(Kyty::CriticalPath::Event::PresentSubmit, tick, before, Kyty::CriticalPath::Now(),
+		           scheduler.GetMasterSemaphore().KnownGpuTick());
+	}
 	m_image_acquired_ticks[m_frame_index] = tick;
 	return tick;
 }
 
-Swapchain::Status Swapchain::Present() {
+Swapchain::Status Swapchain::Present(const Presenter::Frame* source) {
 	const auto         ready = m_render_complete[m_image_index];
 	vk::PresentInfoKHR present {};
 	present.sType              = vk::StructureType::ePresentInfoKHR;
@@ -1112,10 +1120,19 @@ Swapchain::Status Swapchain::Present() {
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
 
+	namespace cp = Kyty::CriticalPath;
+	auto* trace = cp::Get();
+	uint64_t before = 0, after = 0;
 	vk::Result result;
 	{
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
+		if (trace) before = cp::Now();
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		if (trace) after = cp::Now();
+	}
+	if (trace && source && !source->blank) {
+		trace->Put(cp::Event::Present, source->fg_generated ? source->fg_parent : source->fg_boundary,
+		           before, after, source->fg_generated, static_cast<uint32_t>(result), source->present_tick, ImageCount());
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
@@ -1375,7 +1392,7 @@ void Presenter::Impl::Present() {
 				layer.frame->present_tick = tick;
 			}
 		}
-		status = swapchain.Present();
+		status = swapchain.Present(layers[0].frame);
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;
@@ -1394,8 +1411,9 @@ void Presenter::Discard(Frame& frame) {
 	m_impl->frames.Release(&frame);
 }
 
-bool Presenter::PresentPendingFrame() {
+bool Presenter::PresentPendingFrame(bool allow_repeat) {
 	Common::LockGuard lock(m_impl->present_mutex);
+	if (!allow_repeat && m_impl->fg_real == nullptr) return false;
 	return m_impl->PresentPendingReal();
 }
 
@@ -1500,6 +1518,10 @@ bool Presenter::Impl::DynamicTick() {
 	for (const uint64_t g: fg_gaps) gap = std::max(gap, g);
 	gap                 = std::min<uint64_t>(gap, 4);
 	const uint64_t tau  = fg_tick - (gap - 1); // the content time this vblank shows, in ticks
+	if (auto* trace = Kyty::CriticalPath::Get()) {
+		trace->Put(Kyty::CriticalPath::Event::DynamicTick, Kyty::CriticalPath::Now(), fg_tick, gap - 1,
+		           fg_reals.size(), fg_reals.back().frame->fg_boundary);
+	}
 	// A: the newest real frame at or before tau; B: the one after it.
 	size_t a = 0;
 	for (size_t i = 0; i < fg_reals.size(); i++) {
@@ -1564,6 +1586,7 @@ bool Presenter::Impl::DynamicTick() {
 		generated->blank        = false;
 		generated->fg_generated = true;
 		generated->fg_boundary  = 0;
+		generated->fg_parent    = B->frame->fg_boundary;
 		generated->Configure(window.graphic_ctx, out_extent, B->frame->image.format);
 		B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command->Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
@@ -1703,6 +1726,7 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		generated->blank        = false;
 		generated->fg_generated = true;
 		generated->fg_boundary  = 0;
+		generated->fg_parent    = real.fg_boundary;
 		generated->Configure(window.graphic_ctx, out_extent, real.image.format);
 		real.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
@@ -1744,7 +1768,7 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 					layer.frame->present_tick = tick;
 				}
 			}
-			const auto present_status = swapchain.Present();
+			const auto present_status = swapchain.Present(layers[0].frame);
 			if (present_status == Swapchain::Status::Success) {
 				presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 				window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);

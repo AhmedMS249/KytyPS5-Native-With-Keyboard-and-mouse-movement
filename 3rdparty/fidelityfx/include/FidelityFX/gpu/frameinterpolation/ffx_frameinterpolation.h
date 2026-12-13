@@ -53,16 +53,21 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
         const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
         const FfxInt32x2 iSamplePos = bilinearInfo.iBasePos + iOffset;
 
-        if (IsInRect(iSamplePos, InterpolationRectBase(), InterpolationRectSize()))
-        {
-            FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
-
-            if (isCurrent)
-                fColor += LoadCurrentBackbuffer(iSamplePos).rgb * fWeight;
-            else
-                fColor += LoadPreviousBackbuffer(iSamplePos).rgb * fWeight;
-            fWeightSum += fWeight;
-        }
+        // Kyty: issue the four independent fetches without divergent branches.
+        // Invalid taps read a safe in-bounds texel, then select zero for both the
+        // color and the weight: an HDR texel at (0,0) may be Inf/NaN, and NaN*0 is
+        // NaN. Inside taps keep the original FP32 fma(c, w, sum) and the edge
+        // renormalization (no sampler rounding).
+        const FfxBoolean inside = IsInRect(iSamplePos, InterpolationRectBase(), InterpolationRectSize());
+        const FfxInt32x2 pos = inside ? iSamplePos : FfxInt32x2(0, 0);
+        const FfxFloat32 fWeight = inside ? bilinearInfo.fWeights[iSampleIndex] : 0.0f;
+        FfxFloat32x3 fTap;
+        if (isCurrent)
+            fTap = LoadCurrentBackbuffer(pos).rgb;
+        else
+            fTap = LoadPreviousBackbuffer(pos).rgb;
+        fColor += (inside ? fTap : FfxFloat32x3(0.0f, 0.0f, 0.0f)) * fWeight;
+        fWeightSum += fWeight;
     }
 
     //normalize colors

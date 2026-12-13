@@ -1,4 +1,5 @@
 #include "libs/controller.h"
+#include "diagnostics/criticalPath.h"
 
 #include <SDL3/SDL.h>
 #include <chrono>
@@ -1956,6 +1957,14 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 	return OK;
 }
 
+// A successful guest poll, not proof of a physical input event or causal consumption.
+static void TracePadSample(int handle, int count) {
+	namespace cp = Kyty::CriticalPath;
+	if (const auto guest = cp::GuestId(); guest != 0) {
+		cp::Get()->Put(cp::Event::PadSample, cp::Now(), guest, handle, count);
+	}
+}
+
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
 
@@ -1971,6 +1980,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	if (connected) TracePadSample(handle, 1);
 
 	pad_fill_data(data, state, connected, connected_count);
 
@@ -2004,6 +2014,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 		ret_num = 1;
 	}
 
+	if (connected) TracePadSample(handle, ret_num);
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);
 	}

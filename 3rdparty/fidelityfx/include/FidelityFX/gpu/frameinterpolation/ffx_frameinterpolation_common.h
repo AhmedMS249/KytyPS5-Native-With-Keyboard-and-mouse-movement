@@ -386,20 +386,19 @@ void SampleOpticalFlowMotionVectorField(FfxFloat32x2 fUv, out VectorFieldEntry v
         const FfxInt32x2 iOffset    = bilinearInfo.iOffsets[iSampleIndex];
         const FfxInt32x2 iSamplePos = bilinearInfo.iBasePos + iOffset;
 
-        if (IsOnScreen(iSamplePos, FfxInt32x2(GetOpticalFlowSize2() * scaleFactor)))
-        {
-            const FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
+        // Kyty: as for the color taps, keep border normalization while
+        // allowing independent loads. Invalid taps unpack a zero vector.
+        const FfxBoolean inside = IsOnScreen(iSamplePos, FfxInt32x2(GetOpticalFlowSize2() * scaleFactor));
+        const FfxFloat32 fWeight = inside ? bilinearInfo.fWeights[iSampleIndex] : 0.0f;
+        const FfxInt32x2 pos = inside ? iSamplePos : FfxInt32x2(0, 0);
+        const FfxUInt32x2 packedMv = LoadOpticalFlowFieldMv(pos);
+        VectorFieldEntry fOfVectorSample = NewVectorFieldEntry();
+        UnpackVectorFieldEntries(inside ? packedMv : FfxUInt32x2(0, 0), fOfVectorSample);
 
-            VectorFieldEntry fOfVectorSample = NewVectorFieldEntry();
-            FfxInt32x2 packedOpticalFlowMv = FfxInt32x2(LoadOpticalFlowFieldMv(iSamplePos));
-            UnpackVectorFieldEntries(packedOpticalFlowMv, fOfVectorSample);
-
-            vfElement.fMotionVector += fOfVectorSample.fMotionVector * fWeight;
-            vfElement.uHighPriorityFactor += fOfVectorSample.uHighPriorityFactor * fWeight;
-            vfElement.uLowPriorityFactor += fOfVectorSample.uLowPriorityFactor * fWeight;
-
-            fWeightSum += fWeight;
-        }
+        vfElement.fMotionVector += fOfVectorSample.fMotionVector * fWeight;
+        vfElement.uHighPriorityFactor += fOfVectorSample.uHighPriorityFactor * fWeight;
+        vfElement.uLowPriorityFactor += fOfVectorSample.uLowPriorityFactor * fWeight;
+        fWeightSum += fWeight;
     }
 
     if (fWeightSum > 0.0f)

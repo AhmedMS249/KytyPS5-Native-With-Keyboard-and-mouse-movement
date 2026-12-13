@@ -59,6 +59,12 @@ inline double NextVblank(double last_vblank, double flip_due, bool flip_pending,
 	return std::min(idle, std::max(flip_due, last_vblank + t.min_vblank));
 }
 
+// Only use a spare VRR tick for the pending real half of fixed 2x.
+// Guest flips (including a retry) keep priority. Never add a vblank.
+inline bool SpareRealSlot(bool for_flip, bool presented, double elapsed, const Timing& t) {
+	return !for_flip && !presented && elapsed >= std::max(t.min_frame, t.period) - 1e-9;
+}
+
 // Whether flips are timed for VRR now. KYTY_VRR=1 turns it on, KYTY_VRR=0 off; otherwise it is on while
 // gamescope reports VRR in use on its display (GAMESCOPE_VRR_FEEDBACK on the root window, read once a
 // second, and followed as it changes). gamescope's root window is the one of KYTYPS5_ROOT_DISPLAY when
@@ -66,7 +72,7 @@ inline double NextVblank(double last_vblank, double flip_due, bool flip_pending,
 // title that pegs the output to a fixed rate (sceVideoOutVrrPegToFixedRate) gets the fixed rate until
 // it unpegs.
 // Pure pacing decision: VRR is active only when enabled, not pegged by the title, and not paused
-// for fixed-rate native FSR 3 frame generation (PresentPendingFrame / FrameGenTick).
+// for dynamic frame generation (FrameGenTick).
 [[nodiscard]] inline constexpr bool ShouldPaceVrr(bool vrr_enabled, bool pegged, bool fg_paused) noexcept {
 	return vrr_enabled && !pegged && !fg_paused;
 }

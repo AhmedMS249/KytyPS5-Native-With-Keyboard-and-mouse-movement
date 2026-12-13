@@ -9017,6 +9017,9 @@ private:
 				p.ib.assign(r.ib.begin() + p.seg.begin, r.ib.begin() + p.seg.end);
 			}
 			for (auto& point: p.seg.points) {
+				if (p0.id && point.kind == TrackerPoint::Kind::UpscalerBoundary) {
+					CpTrace::Get()->Put(P0Event::FrameBoundary, point.addr, p0.id);
+				}
 				point.dw -= p.seg.begin;
 			}
 			p.seg.barrier_dw -= p.seg.held ? p.seg.begin : 0;

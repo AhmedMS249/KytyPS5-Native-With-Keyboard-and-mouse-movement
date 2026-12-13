@@ -609,7 +609,11 @@ static void scheduleDispatch(FfxFrameInterpolationContext_Private* context, cons
     jobDescriptor.dimensions[0] = dispatchX;
     jobDescriptor.dimensions[1] = dispatchY;
     jobDescriptor.dimensions[2] = 1;
+#if defined(KYTY_FFX_COMPUTE_ONLY)
+    jobDescriptor.pipeline = pipeline;
+#else
     jobDescriptor.pipeline = *pipeline;
+#endif
 
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex) {
 #ifdef FFX_DEBUG

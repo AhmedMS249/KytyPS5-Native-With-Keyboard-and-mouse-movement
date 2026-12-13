@@ -1179,6 +1179,11 @@ void addBarrier(BackendContext_VK* backendContext, FfxResourceInternal* resource
 
     BackendContext_VK::Resource& ffxResource = backendContext->pResources[resource->internalIndex];
 
+    // Kyty: no layout transition or memory dependency between two
+    // compute reads. Preserve initial transitions and all UAV barriers.
+    if (!ffxResource.undefined && newState == FFX_RESOURCE_STATE_COMPUTE_READ && ffxResource.currentState == newState)
+        return;
+
     if (ffxResource.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER)
     {
         VkBuffer vkResource = ffxResource.bufferResource;
@@ -1538,7 +1543,6 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         const uint32_t     kytyMaxSets           = 1536;
         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
         VkDescriptorPoolSize poolSizes[] = {
-            { VK_DESCRIPTOR_TYPE_SAMPLER, kytyMaxSets * kytyDescriptorsPerSet },
             { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kytyMaxSets * kytyDescriptorsPerSet },
             { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kytyMaxSets * kytyDescriptorsPerSet },
             { VK_DESCRIPTOR_TYPE_SAMPLER, kytyMaxSets * kytyDescriptorsPerSet },
@@ -1549,7 +1553,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         descriptorPoolCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         descriptorPoolCreateInfo.pNext = nullptr;
         descriptorPoolCreateInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        descriptorPoolCreateInfo.poolSizeCount = 5;
+        descriptorPoolCreateInfo.poolSizeCount = _countof(poolSizes);
         descriptorPoolCreateInfo.pPoolSizes = poolSizes;
         descriptorPoolCreateInfo.maxSets = backendContext->maxEffectContexts * FFX_MAX_PASS_COUNT * MAX_PIPELINE_USAGE_PER_FRAME * FFX_MAX_QUEUED_FRAMES;
 
@@ -3788,7 +3792,12 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
                                          VkCommandBuffer       vkCommandBuffer,
                                          FfxUInt32             effectContextId)
 {
-    BackendContext_VK::PipelineLayout* pipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(job->computeJobDescriptor.pipeline.rootSignature);
+#if defined(KYTY_FFX_COMPUTE_ONLY)
+    const FfxPipelineState& pipeline = *job->computeJobDescriptor.pipeline;
+#else
+    const FfxPipelineState& pipeline = job->computeJobDescriptor.pipeline;
+#endif
+    BackendContext_VK::PipelineLayout* pipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(pipeline.rootSignature);
 
     // bind texture & buffer UAVs (note the binding order here MUST match the root signature mapping order from CreatePipeline!)
     uint32_t               descriptorWriteIndex = 0;
@@ -3807,7 +3816,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
         bufferDescriptorInfos[i] = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
 
     // bind texture UAVs
-    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < job->computeJobDescriptor.pipeline.uavTextureCount; ++currentPipelineUavIndex)
+    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < pipeline.uavTextureCount; ++currentPipelineUavIndex)
     {
         FfxTextureUAV& textureUAV = job->computeJobDescriptor.uavTextures[currentPipelineUavIndex];
 
@@ -3817,10 +3826,10 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &textureUAV.resource, FFX_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.uavTextureBindings[currentPipelineUavIndex];
+        const FfxResourceBinding binding = pipeline.uavTextureBindings[currentPipelineUavIndex];
 
         // where to bind it
-        const uint32_t currentUavResourceIndex = job->computeJobDescriptor.pipeline.uavTextureBindings[currentPipelineUavIndex].slotIndex;
+        const uint32_t currentUavResourceIndex = pipeline.uavTextureBindings[currentPipelineUavIndex].slotIndex;
 
         // source: UAV of resource to bind
         const uint32_t resourceIndex = textureUAV.resource.internalIndex;
@@ -3847,7 +3856,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // bind buffer UAVs
-    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < job->computeJobDescriptor.pipeline.uavBufferCount; ++currentPipelineUavIndex) 
+    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < pipeline.uavBufferCount; ++currentPipelineUavIndex)
     {
         FfxBufferUAV& bufferUAV = job->computeJobDescriptor.uavBuffers[currentPipelineUavIndex];
 
@@ -3857,13 +3866,13 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &bufferUAV.resource, FFX_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.uavBufferBindings[currentPipelineUavIndex];
+        const FfxResourceBinding binding = pipeline.uavBufferBindings[currentPipelineUavIndex];
 
         // source: UAV of buffer to bind
         const uint32_t resourceIndex = bufferUAV.resource.internalIndex;
 
         // where to bind it
-        const uint32_t currentUavResourceIndex = job->computeJobDescriptor.pipeline.uavBufferBindings[currentPipelineUavIndex].slotIndex;
+        const uint32_t currentUavResourceIndex = pipeline.uavBufferBindings[currentPipelineUavIndex].slotIndex;
 
         writeDescriptorSets[descriptorWriteIndex] = {};
         writeDescriptorSets[descriptorWriteIndex].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3884,7 +3893,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // bind texture SRVs
-    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < job->computeJobDescriptor.pipeline.srvTextureCount; ++currentPipelineSrvIndex)
+    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < pipeline.srvTextureCount; ++currentPipelineSrvIndex)
     {
         FfxTextureSRV& textureSRV = job->computeJobDescriptor.srvTextures[currentPipelineSrvIndex];
 
@@ -3894,10 +3903,10 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &textureSRV.resource, FFX_RESOURCE_STATE_COMPUTE_READ);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.srvTextureBindings[currentPipelineSrvIndex];
+        const FfxResourceBinding binding = pipeline.srvTextureBindings[currentPipelineSrvIndex];
 
         // where to bind it
-        const uint32_t currentSrvResourceIndex = job->computeJobDescriptor.pipeline.srvTextureBindings[currentPipelineSrvIndex].slotIndex;
+        const uint32_t currentSrvResourceIndex = pipeline.srvTextureBindings[currentPipelineSrvIndex].slotIndex;
 
         writeDescriptorSets[descriptorWriteIndex]                 = {};
         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3920,7 +3929,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // bind buffer SRVs
-    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < job->computeJobDescriptor.pipeline.srvBufferCount; ++currentPipelineSrvIndex)
+    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < pipeline.srvBufferCount; ++currentPipelineSrvIndex)
     {
         FfxBufferSRV& bufferSRV = job->computeJobDescriptor.srvBuffers[currentPipelineSrvIndex];
 
@@ -3930,13 +3939,13 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &bufferSRV.resource, FFX_RESOURCE_STATE_COMPUTE_READ);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.srvBufferBindings[currentPipelineSrvIndex];
+        const FfxResourceBinding binding = pipeline.srvBufferBindings[currentPipelineSrvIndex];
 
         // source: SRV of buffer to bind
         const uint32_t resourceIndex = bufferSRV.resource.internalIndex;
 
         // where to bind it
-        const uint32_t currentSrvResourceIndex = job->computeJobDescriptor.pipeline.srvBufferBindings[currentPipelineSrvIndex].slotIndex;
+        const uint32_t currentSrvResourceIndex = pipeline.srvBufferBindings[currentPipelineSrvIndex].slotIndex;
 
         writeDescriptorSets[descriptorWriteIndex]                 = {};
         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3957,7 +3966,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // update uniform buffers
-    for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < job->computeJobDescriptor.pipeline.constCount; ++currentRootConstantIndex)
+    for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline.constCount; ++currentRootConstantIndex)
     {
         uint32_t dataSize = job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t);
         
@@ -3975,7 +3984,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
         writeDescriptorSets[descriptorWriteIndex].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         writeDescriptorSets[descriptorWriteIndex].pBufferInfo     = &bufferDescriptorInfos[bufferDescriptorIndex];
         writeDescriptorSets[descriptorWriteIndex].dstBinding =
-            job->computeJobDescriptor.pipeline.constantBufferBindings[currentRootConstantIndex].slotIndex;
+            pipeline.constantBufferBindings[currentRootConstantIndex].slotIndex;
         writeDescriptorSets[descriptorWriteIndex].dstArrayElement = 0;
 
         bufferDescriptorInfos[bufferDescriptorIndex].buffer = static_cast<VkBuffer>(allocation.resource.resource);
@@ -3987,7 +3996,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // If we are dispatching indirectly, transition the argument resource to indirect argument
-    if (job->computeJobDescriptor.pipeline.cmdSignature)
+    if (pipeline.cmdSignature)
     {
         addBarrier(backendContext, &job->computeJobDescriptor.cmdArgument, FFX_RESOURCE_STATE_INDIRECT_ARGUMENT);
     }
@@ -3999,7 +4008,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     backendContext->vkFunctionTable.vkUpdateDescriptorSets(backendContext->device, descriptorWriteIndex, writeDescriptorSets, 0, nullptr);
 
     // bind pipeline
-    backendContext->vkFunctionTable.vkCmdBindPipeline(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, reinterpret_cast<VkPipeline>(job->computeJobDescriptor.pipeline.pipeline));
+    backendContext->vkFunctionTable.vkCmdBindPipeline(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, reinterpret_cast<VkPipeline>(pipeline.pipeline));
 
     // bind descriptor sets
     {
@@ -4007,21 +4016,21 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[effectContextId];
 
-        if (job->computeJobDescriptor.pipeline.staticTextureSrvCount > 0)
+        if (pipeline.staticTextureSrvCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticTextureSrvSet, 1, &effectContext.bindlessTextureSrvDescriptorSet, 0, nullptr);
 
-        if (job->computeJobDescriptor.pipeline.staticBufferSrvCount > 0)
+        if (pipeline.staticBufferSrvCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticBufferSrvSet, 1, &effectContext.bindlessBufferSrvDescriptorSet, 0, nullptr);
 
-        if (job->computeJobDescriptor.pipeline.staticTextureUavCount > 0)
+        if (pipeline.staticTextureUavCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticTextureUavSet, 1, &effectContext.bindlessTextureUavDescriptorSet, 0, nullptr);
 
-        if (job->computeJobDescriptor.pipeline.staticBufferUavCount > 0)
+        if (pipeline.staticBufferUavCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticBufferUavSet, 1, &effectContext.bindlessBufferUavDescriptorSet, 0, nullptr);
     }
     
     // Dispatch (or dispatch indirect)
-    if (job->computeJobDescriptor.pipeline.cmdSignature)
+    if (pipeline.cmdSignature)
     {
         const uint32_t resourceIndex = job->computeJobDescriptor.cmdArgument.internalIndex;
         VkBuffer buffer = backendContext->pResources[resourceIndex].bufferResource;
