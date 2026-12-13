@@ -1583,7 +1583,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
             static uint64_t oxygen_address = 0;
             oxygen_address = main->base_vaddr + 0x248edb4;
             struct OriginalImage { Elf64* elf; uint64_t base, offset, size; };
-            OriginalImage original {main->elf, main->base_vaddr, text_offset, text_size};
+            OriginalImage original {main->elf.get(), main->base_vaddr, text_offset, text_size};
             const int rc = !exact ? -15 : KeroseneProbe::Install(
                 path, main->base_vaddr, text_size, []() -> void* { return TlsMainGetAddr(); },
                 [] { return !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled(); },
