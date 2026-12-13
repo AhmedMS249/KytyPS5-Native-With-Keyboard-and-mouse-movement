@@ -10,6 +10,7 @@
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/hlxDescriptors.h"
 #include "graphics/native_gpu/upscaler/hlxSkipNote.h"
+#include "graphics/native_gpu/upscaler/liveResizeGuard.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
 #include "loader/gtaLiveRender.h"
 #include "loader/systemContent.h"
@@ -195,6 +196,40 @@ std::atomic<int>      g_live_render_result{0};    // last render request: 1 conf
 std::atomic<int>      g_live_render_reason{0};    // GtaLiveRender::RejectReason, or -1 timeout / -2 GPU mismatch
 
 std::atomic<bool> g_hlx_reset {true}; // the next HLX frame starts a new history (activation, resolution change)
+// The render generation (upscaler/liveResizeGuard.h): +1 at an explicit render or output size change (ApplySettings,
+// an in-place live resize), never at a title's own dynamic resolution. Caches of descriptors, constants and jitter
+// predictions are only served within one generation.
+std::atomic<uint64_t> g_render_generation {1};
+// KYTY_GTA_LIVE_INPLACE=1: a live render-size step the running helper can take (LiveGuard::DecideInPlace) keeps it.
+std::atomic<bool>     g_live_inplace {false};  // the transaction in flight is an in-place one
+std::atomic<uint32_t> g_hlx_slow_size {0};     // LiveGuard::PackSize of the first frame that gets the start's reply window
+std::atomic<uint32_t> g_layout_flags {0};      // the flags the running helper's layout was sent with
+bool LiveInPlaceWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_GTA_LIVE_INPLACE");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+// KYTY_GTA_IMAGE_PROBE=1 (diagnostic, GTA VI's composite route): per render generation, the jitter range HLX gets,
+// the route each TAA invocation took, and the title's 1x1 exposure image as read (logged, never given to HLX).
+bool ImageProbeWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_GTA_IMAGE_PROBE");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+// KYTY_HLX_COLOR_TRANSFER=srgb (A/B, HLX FSR 4 on a display-referred composite route only): the layout tells FidelityFX the
+// colour is perceptual (FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE, 0x100) instead of linear. Off: unchanged flags.
+bool ColorTransferSrgbWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_HLX_COLOR_TRANSFER");
+		return v != nullptr && std::strcmp(v, "srgb") == 0;
+	}();
+	return on;
+}
+uint64_t BumpRenderGeneration(const char* why, int level, int output_h);
 // KYTY_NATIVE_UPSCALER: test modes (probe/roundtrip/passthrough) fix the mode; "hlx" only sets the initial choice.
 Mode EnvMode() {
 	static const Mode m = [] {
@@ -282,6 +317,13 @@ void LogJson(const char* fmt, ...) {
 			fdatasync(fileno(f));
 		}
 	}
+}
+
+uint64_t BumpRenderGeneration(const char* why, int level, int output_h) {
+	const uint64_t g = g_render_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+	LogJson("{\"event\":\"render_generation\",\"generation\":%llu,\"why\":\"%s\",\"level\":%d,\"output_h\":%d}",
+	        static_cast<unsigned long long>(g), why, level, output_h);
+	return g;
 }
 
 double MonoSec() {
@@ -933,7 +975,11 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss) {
 	CalibratedHlxFlags(&l.flags); // (a calibrated static TAA: its measured depth convention)
 	g_layout_hdr.store(CompositeHdr()?1:0);
 	if (CompositeLdr() && CompositeRouteWanted()) l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
+	// (A/B) The display-referred scene is gamma-encoded; FidelityFX's LDR default is linear. HLX FSR 4 only: DLSS's LDR mode
+	// already expects encoded colour (DLSS programming guide 3.1), and its NGX layer receives these flags too.
+	if (ColorTransferSrgbWanted() && CompositeLdr() && CompositeRouteWanted() && backend == UpscalerKind::Hlx) l.flags |= 0x100u;
 	if (const char* f = std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS")) l.flags = static_cast<uint32_t>(std::strtoul(f, nullptr, 0));
+	g_layout_flags.store(l.flags, std::memory_order_release);
 	// An older helper ignores these and sends no note.
 	l.pad = (EarlyReleaseWanted() || EarlyStartOn() ? kLayoutWantSubmitted : 0u) | (EarlyStartOn() ? kLayoutEarlyStart : 0u);
 	for (unsigned k = 0; k < 6; k++) {
@@ -3079,6 +3125,12 @@ void Worker() {
 			const WireFrame f = prepared ? prepared_frame : build_wire_frame(*s, kFrameMagic);
 			WireDone        d {};
 			const bool      first      = static_cast<int>(f.backend) != g_hlx_backend.load();
+			// An in-place live resize (KYTY_GTA_LIVE_INPLACE): HLX DLSS re-creates its NGX feature at the first frame of the
+			// new size, which can take as long as a start. That one frame gets the start's window.
+			uint32_t        slow_armed = g_hlx_slow_size.load(std::memory_order_acquire);
+			const bool      resized    = !first && slow_armed != 0 && slow_armed == LiveGuard::PackSize(f.rw, f.rh) &&
+			                     g_hlx_slow_size.compare_exchange_strong(slow_armed, 0u, std::memory_order_acq_rel);
+			const bool      slow       = first || resized;
 			const bool      use_go     = prepared;
 			const bool      started    = use_go && started_id == s->id; // KYTY_HLX_EARLY_START: already submitted
 			if (!use_go && prepared_id != 0) cancel_prepared();
@@ -3114,9 +3166,9 @@ void Worker() {
 			}
 			// The first frame of a network (start, or a switch: the history reset) builds its pipelines and, for
 			// HLX DLSS, its NGX feature: seconds once. Every other frame keeps the 0.5 s limit.
-			if (first) {
-				timeval slow {15, 0};
-				setsockopt(g_hlx, SOL_SOCKET, SO_RCVTIMEO, &slow, sizeof(slow));
+			if (slow) {
+				timeval slow_tv {15, 0};
+				setsockopt(g_hlx, SOL_SOCKET, SO_RCVTIMEO, &slow_tv, sizeof(slow_tv));
 			}
 			bool released_early = s->released_early; // KYTY_HLX_EARLY_START: already at the helper's note
 			while (ok) { // a late reply to an abandoned frame is skipped by id; EINTR is retried, the timeout is not
@@ -3141,10 +3193,14 @@ void Worker() {
 				if (!ok || d.id >= s->id) break;
 			}
 			ok              = ok && d.id == s->id && d.status == 0;
-			if (first) {
+			if (slow) {
 				timeval normal {0, 500000};
 				setsockopt(g_hlx, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof(normal));
-				LogJson("{\"event\":\"hlx_startup\",\"phase\":\"first_game_result\",\"ok\":%d}", ok ? 1 : 0);
+				if (first) LogJson("{\"event\":\"hlx_startup\",\"phase\":\"first_game_result\",\"ok\":%d}", ok ? 1 : 0);
+			}
+			if (resized) {
+				LogJson("{\"event\":\"live_inplace\",\"phase\":\"first_frame\",\"ok\":%d,\"render\":[%u,%u],\"output\":[%u,%u],\"reset\":%u,\"ms\":%.1f}",
+				        ok ? 1 : 0, f.rw, f.rh, f.ow, f.oh, unsigned(f.reset), (MonoSec() - t0) * 1e3);
 			}
 			const double rt = measure && ok ? (MonoSec() - t0) * 1e3 : 0.0;
 			if (ok) {
@@ -3196,7 +3252,7 @@ void Worker() {
                 LogJson("{\"event\":\"hlx_failed\",\"invocation\":%llu,\"available_mib\":%ld,\"why\":\"%s\",\"errno\":%d,\"status\":%d,"
                         "\"reply_id\":%llu,\"waited_ms\":%.1f,\"limit_ms\":%d}",
                         static_cast<unsigned long long>(s->id), avail, why, io_errno, static_cast<int>(d.status),
-                        static_cast<unsigned long long>(d.id), (MonoSec()-t0)*1e3, first ? 15000 : 500);
+                        static_cast<unsigned long long>(d.id), (MonoSec()-t0)*1e3, slow ? 15000 : 500);
 				if (avail >= 0 && avail < 200) {
 					std::lock_guard lock(g_up_note_mutex);
 					g_up_note = std::string(UpscalerName(static_cast<UpscalerKind>(g_upscaler.load()))) +
@@ -3668,6 +3724,7 @@ void ApplySettings(const Settings& in) {
 		g_hlx_reset = true; // the other network starts its own history
 	}
 	if (level != g_level.load()) g_hlx_reset = true;
+	if (level != g_level.load() || output_h != g_output_h.load()) BumpRenderGeneration("settings", level, output_h);
 	if (level != g_level.load() || output_h != g_output_h.load() ||
 	    static_cast<int>(in.upscaler) != g_upscaler.load()) {
 		g_completed_composite_size.store(0);
@@ -4654,43 +4711,128 @@ namespace {
 std::array<std::atomic<uint64_t>, 9> g_taa_diag {}; // [6] inputs reused, [7] jitter predicted, [8] composite reused
 // table_bicubic_v1: the last TAA invocation whose four descriptors were read (under g_mutex), and the jitter history.
 Resource        g_taa_good[4];
-bool            g_taa_good_valid = false;
-double          g_taa_good_time  = 0;
-struct JitterSample {
-	uint64_t index = ~0ull;
-	float    x = 0, y = 0;
-};
-std::array<JitterSample, 128> g_jitter_ring {};
-std::mutex                    g_jitter_mutex;
+LiveGuard::Stamp g_taa_good_stamp; // (under g_mutex) its generation and time: never reused across a resize
+LiveGuard::JitterRing g_jitter_ring;
+std::mutex            g_jitter_mutex;
 // Records this invocation's jitter, or (unread) predicts it: the title's sequence repeats with a period P (Halton-like,
-// exact floats), found from the last 2P invocations. Returns whether `j` holds a value.
+// exact floats), found from the last 2P invocations of this render generation. Returns whether `j` holds a value.
 bool JitterRecordOrPredict(uint64_t index, bool have, float* j) {
 	std::lock_guard lock(g_jitter_mutex);
-	auto at = [&](uint64_t i) -> const JitterSample* {
-		const JitterSample& e = g_jitter_ring[i % g_jitter_ring.size()];
-		return e.index == i ? &e : nullptr;
-	};
-	if (have) {
-		g_jitter_ring[index % g_jitter_ring.size()] = {index, j[0], j[1]};
-		return true;
+	bool predicted = false;
+	const bool ok = g_jitter_ring.RecordOrPredict(index, g_render_generation.load(std::memory_order_acquire), have, j, &predicted);
+	if (predicted) g_taa_diag[7].fetch_add(1, std::memory_order_relaxed);
+	return ok;
+}
+
+// ---- KYTY_GTA_IMAGE_PROBE=1: per render generation and size, what HLX was given and what the frame showed ----------
+// Read-only: nothing here changes a frame. One summary line per 600 TAA invocations and at each generation or size
+// change: the route counts (LiveGuard::Route), the jitter range HLX got (LiveGuard::JitterRange), and the title's
+// 1x1 exposure image as read from guest memory (GTA VI's TAA reads it at [2,272]; logged, never given to HLX: the
+// composite route's HLX input is the display-referred scene after the title's own exposure and tone mapping).
+struct ImageProbe {
+	std::mutex             m;
+	uint64_t               generation = 0;
+	uint32_t               w = 0, h = 0;
+	LiveGuard::JitterRange jitter;
+	bool                   jitter_told = false;
+	LiveGuard::RouteCounts routes;
+	uint64_t               invocations = 0;
+	double                 since       = 0;
+	// exposure image
+	uint32_t exp_reads = 0, exp_failed = 0, exp_format = 0, exp_w = 0, exp_h = 0, exp_tile = 0, exp_meta = 0;
+	float    exp_min[4] {}, exp_max[4] {}, exp_last[4] {};
+};
+ImageProbe g_probe;
+// Caller holds g_probe.m.
+void ProbeFlushLocked(const char* why) {
+	ImageProbe& p = g_probe;
+	if (p.invocations != 0 || p.routes.Get(LiveGuard::Route::Hlx) != 0) {
+		const auto& r = p.routes;
+		LogJson("{\"event\":\"gta_image_probe\",\"why\":\"%s\",\"generation\":%llu,\"render\":[%u,%u],\"seconds\":%.2f,\"level\":%d,"
+		        "\"routes\":{\"armed\":%llu,\"hlx\":%llu,\"lost\":%llu,\"wait_size\":%llu,\"wait_helper\":%llu,\"live_transition\":%llu},"
+		        "\"hlx_share\":%.4f,\"jitter\":{\"n\":%u,\"max_abs\":[%.4f,%.4f],\"verdict\":\"%s\"},"
+		        "\"exposure\":{\"reads\":%u,\"failed\":%u,\"format\":%u,\"size\":[%u,%u],\"tile\":%u,\"meta\":%u,"
+		        "\"last\":[%.6g,%.6g,%.6g,%.6g],\"min\":[%.6g,%.6g,%.6g,%.6g],\"max\":[%.6g,%.6g,%.6g,%.6g]}}",
+		        why, static_cast<unsigned long long>(p.generation), p.w, p.h, MonoSec() - p.since, g_level.load(),
+		        static_cast<unsigned long long>(r.Get(LiveGuard::Route::Armed)), static_cast<unsigned long long>(r.Get(LiveGuard::Route::Hlx)),
+		        static_cast<unsigned long long>(r.Lost()), static_cast<unsigned long long>(r.Get(LiveGuard::Route::WaitSize)),
+		        static_cast<unsigned long long>(r.Get(LiveGuard::Route::WaitHelper)),
+		        static_cast<unsigned long long>(r.Get(LiveGuard::Route::LiveTransition)), r.HlxShare(), p.jitter.Count(), p.jitter.MaxX(),
+		        p.jitter.MaxY(), p.jitter.Verdict(), p.exp_reads, p.exp_failed, p.exp_format, p.exp_w, p.exp_h, p.exp_tile, p.exp_meta,
+		        p.exp_last[0], p.exp_last[1], p.exp_last[2], p.exp_last[3], p.exp_min[0], p.exp_min[1], p.exp_min[2], p.exp_min[3],
+		        p.exp_max[0], p.exp_max[1], p.exp_max[2], p.exp_max[3]);
 	}
-	for (uint64_t period = 2; period <= 32 && index >= 2 * period + 1; period++) {
-		bool ok = true;
-		for (uint64_t k = 1; k <= period && ok; k++) {
-			const JitterSample* a = at(index - k);
-			const JitterSample* b = at(index - k - period);
-			ok = a != nullptr && b != nullptr && a->x == b->x && a->y == b->y;
-		}
-		const JitterSample* p = ok ? at(index - period) : nullptr;
-		if (p != nullptr) {
-			j[0] = p->x;
-			j[1] = p->y;
-			g_jitter_ring[index % g_jitter_ring.size()] = {index, j[0], j[1]};
-			g_taa_diag[7].fetch_add(1, std::memory_order_relaxed);
-			return true;
-		}
+	p.routes      = {};
+	p.invocations = 0;
+	p.since       = MonoSec();
+	p.exp_reads = p.exp_failed = 0;
+}
+// Caller holds g_probe.m: a new generation or render size starts new statistics (the old ones are logged).
+void ProbeEnterLocked(uint32_t w, uint32_t h) {
+	ImageProbe&    p = g_probe;
+	const uint64_t g = g_render_generation.load(std::memory_order_acquire);
+	if (g == p.generation && w == p.w && h == p.h) return;
+	ProbeFlushLocked(g != p.generation ? "generation" : "size");
+	p.generation  = g;
+	p.w           = w;
+	p.h           = h;
+	p.jitter.Reset();
+	p.jitter_told = false;
+	for (int i = 0; i < 4; i++) p.exp_min[i] = p.exp_max[i] = p.exp_last[i] = 0.0f;
+	p.exp_format = p.exp_w = p.exp_h = p.exp_tile = p.exp_meta = 0;
+}
+// One TAA invocation of the composite route (w x h: its render size), or one composite (Route::Hlx).
+void ProbeRoute(LiveGuard::Route r, uint32_t w, uint32_t h) {
+	if (!ImageProbeWanted()) return;
+	std::lock_guard lock(g_probe.m);
+	if (r != LiveGuard::Route::Hlx) ProbeEnterLocked(w, h);
+	g_probe.routes.Add(r);
+	if (r != LiveGuard::Route::Hlx && ++g_probe.invocations >= 600) ProbeFlushLocked("window");
+}
+void ProbeJitter(float jx, float jy, uint32_t w, uint32_t h) {
+	if (!ImageProbeWanted()) return;
+	std::lock_guard lock(g_probe.m);
+	ProbeEnterLocked(w, h);
+	if (g_probe.jitter.Add(jx, jy) && !g_probe.jitter_told) {
+		g_probe.jitter_told = true;
+		LogJson("{\"event\":\"gta_jitter_range\",\"generation\":%llu,\"render\":[%u,%u],\"n\":%u,\"max_abs\":[%.4f,%.4f],\"verdict\":\"%s\"}",
+		        static_cast<unsigned long long>(g_probe.generation), w, h, g_probe.jitter.Count(), g_probe.jitter.MaxX(),
+		        g_probe.jitter.MaxY(), g_probe.jitter.Verdict());
 	}
-	return false;
+}
+// The TAA's 1x1 exposure image (GTA VI: [2,272], RGBA32F per the 11-26 captures): its descriptor and first texel, every
+// 30th invocation. A texel at (0, 0) is at the image's base in every tiling mode; a metadata-compressed one is not read.
+void ProbeExposure(const uint32_t* ud, uint32_t ud_have, uint64_t index, uint32_t w, uint32_t h) {
+	if (!ImageProbeWanted() || index % 30 != 0) return;
+	TitleProfile::Path path;
+	path.ud   = 2;
+	path.offs = {272};
+	ShaderTextureResource t {};
+	uint64_t              at = 0;
+	float                 v[4] {};
+	const bool desc = ReadPath(ud, ud_have, path, t.fields, 32, &at);
+	const bool one  = desc && t.Width5() == 0 && t.Height5() == 0 && t.Base40() >= 0x10000 && !t.MetaCompress();
+	const bool read = one && TryRead(t.Base40(), v, sizeof(v)) == sizeof(v);
+	std::lock_guard lock(g_probe.m);
+	ProbeEnterLocked(w, h);
+	ImageProbe& p = g_probe;
+	if (desc) {
+		p.exp_format = static_cast<uint32_t>(t.Format());
+		p.exp_w      = t.Width5() + 1u;
+		p.exp_h      = t.Height5() + 1u;
+		p.exp_tile   = static_cast<uint32_t>(t.TileMode());
+		p.exp_meta   = t.MetaCompress() ? 1u : 0u;
+	}
+	if (!read || !std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3])) {
+		p.exp_failed++;
+		return;
+	}
+	for (int i = 0; i < 4; i++) {
+		p.exp_min[i]  = p.exp_reads == 0 ? v[i] : std::fmin(p.exp_min[i], v[i]);
+		p.exp_max[i]  = p.exp_reads == 0 ? v[i] : std::fmax(p.exp_max[i], v[i]);
+		p.exp_last[i] = v[i];
+	}
+	p.exp_reads++;
 }
 // A patched copy whose original could not be hashed: never a profile's shader, and nothing to read again.
 bool PatchedUnhashed(uint64_t shader) {
@@ -5391,7 +5533,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			bool reused = false;
 			if (P.taa_composite_table) {
 				std::lock_guard lock(g_mutex);
-				if (g_taa_good_valid && MonoSec() - g_taa_good_time < 0.5) {
+				if (LiveGuard::Reusable(g_taa_good_stamp, g_render_generation.load(std::memory_order_acquire), MonoSec(), 0.5)) {
 					for (unsigned q = 0; q < 4; q++) s.res[slot[q]] = g_taa_good[q];
 					reused = true;
 				}
@@ -5417,8 +5559,7 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	if (P.taa_composite_table && s.res[kColor].present && s.res[kDepth].present && s.res[kMotion].present && s.res[kOutput].present) {
 		std::lock_guard lock(g_mutex);
 		for (unsigned q = 0; q < 4; q++) g_taa_good[q] = s.res[slot[q]];
-		g_taa_good_valid = true;
-		g_taa_good_time  = MonoSec();
+		g_taa_good_stamp = {g_render_generation.load(std::memory_order_acquire), MonoSec(), true};
 	}
 	if (P.taa_out_consumer_hash != 0) {
 		// The scene image the consumer pass writes is this TAA's output (known once that pass ran once).
@@ -5545,6 +5686,10 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		    e > 0.0f && e < 1e6f) {
 			scale = e;
 		}
+	}
+	if (P.taa_composite_table && calibrated) {
+		ProbeJitter(jx, jy, rw, rh);                       // (KYTY_GTA_IMAGE_PROBE only)
+		ProbeExposure(ud, ud_have, taa_index, rw, rh);
 	}
 	SetField<float>(s, 0x6e8, jx);
 	SetField<float>(s, 0x6ec, jy);
@@ -6051,7 +6196,8 @@ std::string LiveSwitchStatus() {
     case LivePhase::Drain: return "Live switch: native TAA while GPU work drains.";
     case LivePhase::Retire: return "Live switch: retiring previous Helix helper.";
     case LivePhase::NativeGap: return "Live switch: native TAA while resources settle.";
-    case LivePhase::Starting: return "Live switch: starting and verifying selected Helix network.";
+    case LivePhase::Starting: return g_live_inplace.load() ? "Live switch: Helix continues at the new size; verifying its first frames."
+                                                           : "Live switch: starting and verifying selected Helix network.";
     case LivePhase::Resize: return "Live switch: the title is re-creating its render targets.";
     case LivePhase::Confirm: return "Live switch: verifying the new render size on the GPU.";
     case LivePhase::Failed: return "Live switching stopped. Restart to try again.";
@@ -6060,6 +6206,52 @@ std::string LiveSwitchStatus() {
     return "";
 }
 namespace {
+// KYTY_GTA_LIVE_INPLACE=1: can the running helper take a live render-size step without a restart? Caller holds g_mutex.
+LiveGuard::InPlaceInput InPlaceInputFor(UpscalerKind target, uint32_t render_h) {
+	LiveGuard::InPlaceInput in;
+	const auto cur  = LevelSize(g_level.load());
+	in.wanted       = LiveInPlaceWanted();
+	in.same_backend = CurrentSettings().upscaler == target;
+	in.helper_ready = GetMode() == Mode::Hlx && g_dev.state.load(std::memory_order_acquire) == 2 && g_hlx.load() >= 0 &&
+	                  g_hlx_healthy.load() && !g_hlx_retire.load() && g_hlx_good.load() > 0 &&
+	                  g_hlx_backend.load() == (target == UpscalerKind::HlxDlss ? 1 : 0);
+	in.fg_idle      = FrameGen() == FrameGenMode::Off && !FgBusy();
+	in.layout_flags = g_layout_flags.load(std::memory_order_acquire);
+	in.cur_w = cur.first, in.cur_h = cur.second;
+	in.new_w = render_h * 16u / 9u, in.new_h = render_h;
+	auto extent = [](unsigned i) { return LiveGuard::Extent {g_dev.region[i].w, g_dev.region[i].h}; };
+	in.color    = extent(kColor);
+	in.depth    = extent(kDepth);
+	in.motion   = extent(kMotion);
+	in.reactive = g_dev.region[kReactive].bytes != 0 ? extent(kReactive) : LiveGuard::Extent {1, 1};
+	in.output   = extent(kOutput);
+	return in;
+}
+// The in-place step's settings change: the preset's level at the confirmed size, the upscaler and its helper kept.
+// A new render generation: no reuse of the previous size's descriptors, composite constants or jitter samples; the
+// next HLX frame starts a new history, and its first frame at this size gets the start's reply window. Caller holds g_mutex.
+bool ApplyLevelInPlace(Preset preset, uint32_t w, uint32_t h) {
+	const int level = PresetLevelFor(preset, PresetTargetHeight(static_cast<UpscalerKind>(g_upscaler.load()), g_output_h.load()));
+	if (LevelSize(level) != std::pair<uint32_t, uint32_t> {w, h}) return false;
+	g_preset = static_cast<int>(preset);
+	g_level  = level;
+	BumpRenderGeneration("live_inplace", level, g_output_h.load());
+	g_hlx_reset.store(true);
+	g_completed_composite_size.store(0);
+	g_last_hlx_ms.store(0);
+	g_hlx_good.store(0);
+	g_composite_time = 0; // (the first composite at the new size also resets: elapsed 0)
+	g_composite_taa.reset();
+	g_taa_good_stamp.valid = false;
+	{
+		std::lock_guard lock(g_jitter_mutex);
+		g_jitter_ring.Clear();
+	}
+	g_hlx_slow_size.store(LiveGuard::PackSize(w, h), std::memory_order_release);
+	LogJson("{\"event\":\"settings\",\"upscaler\":\"%s\",\"preset\":\"%s\",\"level\":%d,\"output_h\":%d,\"in_place\":1}",
+	        UpscalerName(static_cast<UpscalerKind>(g_upscaler.load())), PresetName(preset), level, g_output_h.load());
+	return true;
+}
 // Caller holds g_mutex at the serial graphics TAA boundary. In a drain,
 // only the stage-4 title TAA is allowed; an already-armed composite keeps
 // its original backend until its GPU work completes.
@@ -6080,6 +6272,7 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
     static const LiveRenderAdapter* resize_adapter=nullptr;
     static double queued_at=0;
     static FrameGenMode resume_fg=FrameGenMode::Off; // owned by this serial boundary under g_mutex
+    static int inplace_told=-1; // the in-place verdict last logged for this request
     const auto eop=g_live_probe_eop.load(std::memory_order_acquire);
     const auto now=MonoSec();
     ++frames;
@@ -6129,6 +6322,9 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
             std::fprintf(stderr,"[live transition] FG restored, game=%u lines, FG=%u lines\n",LevelSize(g_level.load()).second,FgWorkingHeight());
         }
         resume_fg=FrameGenMode::Off;
+        g_live_inplace.store(false);
+        g_hlx_slow_size.store(0);
+        inplace_told=-1;
         transition(ok?LivePhase::Idle:LivePhase::Failed,label);
         g_live_request.store(kNoLiveRequest,std::memory_order_release);
         queued_at=0;
@@ -6170,7 +6366,7 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
             finish(true,"memory_guard");return;
         }
         g_hlx_good.store(0);g_composite_time=0;
-        g_composite_taa.reset();g_taa_good_valid=false;
+        g_composite_taa.reset();g_taa_good_stamp.valid=false;
         g_hlx_reset.store(true);
         auto settings=CurrentSettings();settings.upscaler=target;
         ApplySettings(settings);
@@ -6203,6 +6399,24 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
         }
         if (!g_hlx_healthy.load() || g_dev.state.load()<0) {
             finish(false,"old_backend_failed");return true;
+        }
+        // KYTY_GTA_LIVE_INPLACE=1: a size the running helper's layout holds, same upscaler, same output: the title
+        // resizes while HLX keeps its helper (the title's TAA covers the resize and its confirmation, as before).
+        if (render_h!=0 && LiveInPlaceWanted()) {
+            const auto in=InPlaceInputFor(target,render_h);
+            const auto verdict=LiveGuard::DecideInPlace(in);
+            if (static_cast<int>(verdict)!=inplace_told) {
+                inplace_told=static_cast<int>(verdict);
+                LogJson(R"({"event":"live_inplace","phase":"decide","verdict":"%s","from":[%u,%u],"to":[%u,%u],"layout":{"color":[%u,%u],"depth":[%u,%u],"motion":[%u,%u],"reactive":[%u,%u],"output":[%u,%u],"flags":"0x%x"}})",
+                        LiveGuard::InPlaceName(verdict),in.cur_w,in.cur_h,in.new_w,in.new_h,in.color.w,in.color.h,in.depth.w,in.depth.h,
+                        in.motion.w,in.motion.h,in.reactive.w,in.reactive.h,in.output.w,in.output.h,in.layout_flags);
+            }
+            if (verdict==LiveGuard::InPlace::Ok && g_composite_armed==0) {
+                g_live_inplace.store(true);
+                resize_adapter=nullptr;confirm_frames=0;
+                transition(LivePhase::Resize,"title_resize_inplace");
+                return true;
+            }
         }
         if (g_dev.state.load()==2 && g_hlx_good.load()>0 && !g_hlx_retire.load() && g_composite_armed==0) {
             transition(LivePhase::Drain,"drain_old");
@@ -6238,14 +6452,15 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
         if (g_dev.state.load(std::memory_order_acquire)==0 && !g_hlx_retire.load()) {
             auto settings=CurrentSettings();settings.upscaler=UpscalerKind::Game;
             ApplySettings(settings);
-            g_composite_taa.reset();g_taa_good_valid=false;g_hlx_good.store(0);
+            g_composite_taa.reset();g_taa_good_stamp.valid=false;g_hlx_good.store(0);
             if (render_h!=0) begin_resize();
             else if (target==UpscalerKind::Game) finish(true,"native_active");
             else transition(LivePhase::NativeGap,"native_gap");
         }
         return true;
     case LivePhase::Resize: {
-        // The title's TAA runs meanwhile; no Helix device exists (retired above, or never started).
+        // The title's TAA runs meanwhile (this tick keeps it); no Helix device exists (retired above, or never started),
+        // or, in place, the kept helper gets no frame until the new size is confirmed and applied.
         if (!resize_adapter) {
             resize_adapter=LiveAdapter();
             if (!resize_adapter) {render_failed(-3,"adapter_gone");return true;}
@@ -6285,6 +6500,17 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
         if (confirm_frames>=30 && eop-phase_eop>=30) {
             Preset preset=Preset::Custom;
             for (Preset p: resize_adapter->presets) if (LevelSize(PresetLevelFor(p,2160)).second==render_h) preset=p;
+            if (g_live_inplace.load()) {
+                // The helper stays: same upscaler, the new preset's level, a new render generation and history.
+                if (preset==Preset::Custom || !ApplyLevelInPlace(preset,rw,rh)) {render_failed(-2,"level_mismatch");return true;}
+                resize_adapter->cancel_pending();
+                g_live_render_confirmed.store((rw<<16u)|rh,std::memory_order_release);
+                g_live_render_result.store(1,std::memory_order_release);
+                g_live_render_reason.store(0,std::memory_order_release);
+                g_live_request.store(EncodeLiveRequest(target),std::memory_order_release);
+                transition(LivePhase::Starting,"inplace_applied");
+                return true;
+            }
             auto settings=CurrentSettings();
             settings.upscaler=UpscalerKind::Game;settings.preset=preset;
             ApplySettings(settings);
@@ -6308,6 +6534,19 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
         if (frames>=30 && eop-phase_eop>=30 && now-phase_time>=1.0) {start();return true;}
         return false;
     case LivePhase::Starting: {
+        // In place: the kept helper must complete a composite at the new size; otherwise the safe path takes over
+        // at this size (retire, native gap, a new helper), as a non-in-place step would have done.
+        if (g_live_inplace.load() && (!g_hlx_healthy.load() || g_dev.state.load()<0 || g_hlx_retire.load() || now-phase_time>20.0)) {
+            LogJson(R"({"event":"live_inplace","phase":"fallback","healthy":%d,"device":%d,"retire":%d,"seconds":%.2f,"good":%u})",
+                    g_hlx_healthy.load()?1:0,g_dev.state.load(),g_hlx_retire.load()?1:0,now-phase_time,g_hlx_good.load());
+            g_live_inplace.store(false);
+            g_hlx_slow_size.store(0);
+            if (g_dev.state.load()<0) {finish(false,"inplace_backend_failed");return true;}
+            if (g_dev.state.load()==2 && !g_hlx_retire.load()) RequestHlxRetirement();
+            g_live_request.store(EncodeLiveRequest(target),std::memory_order_release);
+            transition(LivePhase::Retire,"inplace_fallback_restart");
+            return true;
+        }
         if (!g_hlx_healthy.load() || g_dev.state.load()<0 || now-phase_time>65.0) {
             finish(false,"backend_failed_or_timeout");return true;
         }
@@ -6315,7 +6554,7 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
         if (g_hlx_backend.load()==(target==UpscalerKind::HlxDlss?1:0) &&
             g_hlx_good.load()>0 && CompletedCompositeSize(cw,ch,ow,oh) &&
             cw==level_size.first && ch==level_size.second && ow==3840 && oh==2160) {
-            finish(true,"network_active");
+            finish(true,g_live_inplace.load()?"inplace_active":"network_active");
         }
         return false;
     }
@@ -6346,7 +6585,12 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 
 static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_ring, Boundary* out) {
 	s->compute_ring = compute_ring;
-	if (LiveSwitchTick(*s, compute_ring)) return false;
+	if (LiveSwitchTick(*s, compute_ring)) {
+		if (s->stage == 4 && !compute_ring && Prof().taa_composite_table) {
+			ProbeRoute(LiveGuard::Route::LiveTransition, s->Field<uint32_t>(0x6f8), s->Field<uint32_t>(0x6fc));
+		}
+		return false;
+	}
 	const Mode mode = GetMode();
 	if (CompositeRouteWanted() && s->stage != 5 && !Calibrating()) {
 		// The game post-processes at render size. Leave an exposed, jittered scene
@@ -6365,6 +6609,8 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 				LogJson("{\"event\":\"composite_route_waits\",\"why\":\"render size is not the preset's\",\"render\":[%u,%u],\"preset\":[%u,%u]}", w, h,
 				        level.first, level.second);
 			}
+			const bool size_wait = w != o.Width5() + 1u || h != o.Height5() + 1u || w != level.first || h != level.second;
+			ProbeRoute(size_wait ? LiveGuard::Route::WaitSize : LiveGuard::Route::WaitHelper, w, h);
 			return false;
 		}
 		static bool logged_first = false; // under g_mutex
@@ -6382,6 +6628,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		std::memcpy(&bits, &exposure, sizeof(bits));
 		*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab + 64) = bits;
 		g_composite_armed = s->id; // (this frame's composite reconstructs with exactly these inputs)
+		ProbeRoute(LiveGuard::Route::Armed, w, h);
 		// Early guides: depth and motion vectors are copied here, where the title's TAA reads them. By the final composite
 		// GTA VI has reused their memory for other targets; the composite points HLX and frame generation at these copies.
 		auto& early = out->before;
@@ -6787,8 +7034,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		// replaced must not lose its HLX frame to a busy lock (it would show the jittered scene): the last good reads
 		// stand in, while recent (the scene image and the constants' layout stay; only the dither's slice moves).
 		static std::mutex cache_mutex;
-		static bool       cache_valid = false;
-		static double     cache_time  = 0;
+		static LiveGuard::Stamp cache_stamp; // (one render generation only: a resize changes the scene image and constants)
 		static ShaderTextureResource cache_scene {};
 		static uint64_t   cache_scene_at = 0;
 		static uint32_t   cache_table[16] {}, cache_consts[64] {};
@@ -6802,9 +7048,9 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 			ok = consts_va >= 0x10000 && TryRead(consts_va, globals, cb) == cb;
 		}
 		std::lock_guard lock(cache_mutex);
+		const uint64_t generation = g_render_generation.load(std::memory_order_acquire);
 		if (ok) {
-			cache_valid    = true;
-			cache_time     = MonoSec();
+			cache_stamp    = {generation, MonoSec(), true};
 			cache_scene    = scene;
 			cache_scene_at = scene_at;
 			std::memcpy(cache_table, table_words, sizeof(cache_table));
@@ -6815,7 +7061,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 				std::lock_guard g(g_mutex);
 				armed = g_composite_armed != 0;
 			}
-			if (!armed || !cache_valid || MonoSec() - cache_time > 0.5) return false;
+			if (!armed || !LiveGuard::Reusable(cache_stamp, generation, MonoSec(), 0.5)) return false;
 			scene    = cache_scene;
 			scene_at = cache_scene_at;
 			std::memcpy(table_words, cache_table, sizeof(table_words));
@@ -6963,6 +7209,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	// reversal. Its displayed scene and guides use the native render orientation.
 	// (A display-referred scene, GTA VI's, is already encoded: the HUD-less copy takes it as it is.)
 	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame_id, out->after, false, CompositeLdr());
+	ProbeRoute(LiveGuard::Route::Hlx, width, height);
 	static std::atomic<unsigned> logged {0};
 	const unsigned seen = logged.fetch_add(1);
 	if (seen == 0) {
