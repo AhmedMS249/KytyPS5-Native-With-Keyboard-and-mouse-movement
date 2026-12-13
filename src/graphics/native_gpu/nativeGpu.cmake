@@ -98,6 +98,18 @@ if(BUILD_TESTING)
 	add_dependencies(kyty_tests native_gpu_hlx_skip_note_tests)
 endif()
 
+# Live render-size changes under Helix (upscaler/liveResizeGuard.h): reuse across a resize, the jitter predictor's
+# generations, the in-place decision, the per-size evidence counters. Header-only and pure.
+add_executable(native_gpu_live_resize_guard_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuLiveResizeGuardTests.cpp"
+)
+target_include_directories(native_gpu_live_resize_guard_tests PRIVATE ${inc_headers})
+
+if(BUILD_TESTING)
+	add_test(NAME native_gpu_live_resize_guard COMMAND $<TARGET_FILE:native_gpu_live_resize_guard_tests>)
+	add_dependencies(kyty_tests native_gpu_live_resize_guard_tests)
+endif()
+
 # Hang watchdog decisions (nativeWatch.h): header-only and pure, so it runs everywhere.
 add_executable(native_gpu_watch_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuWatchTests.cpp"
