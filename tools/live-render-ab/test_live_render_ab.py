@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import analyze_live_log as A  # noqa: E402
 import compare_crops as C  # noqa: E402
+import stage_arms as S  # noqa: E402
 
 
 def j(**e):
@@ -201,3 +202,25 @@ class CropTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StageTest(unittest.TestCase):
+    def test_arm_sets(self):
+        self.assertEqual(len(S.arms()), 44)  # the helix-image stage, unchanged
+        base = S.arms('pssr-inputs')
+        self.assertEqual(len(base), 12)
+        self.assertFalse(any(n.startswith('pro-') for n in base))
+        self.assertTrue(all(a['env']['KYTY_FRAMEGEN'] == 'off' for a in base.values()))
+        self.assertEqual(base['taa-dlss-1080-jitter-base']['env']['KYTY_GTA_JITTER32'], '0')
+        self.assertEqual(base['taa-fsr4-1440-inplace']['env']['KYTY_UPSCALE_PRESET'], 'quality')
+        pro = S.arms('pssr-inputs', '00' * 13)
+        self.assertEqual(sorted(n for n in pro if n.startswith('pro-')), ['pro-linear-1080', 'pro-probe-1080'])
+        for n in ('pro-linear-1080', 'pro-probe-1080'):
+            a = pro[n]
+            self.assertEqual(a['args'], ['--trinity'])
+            self.assertEqual(a['env']['KYTY_UPSCALER'], 'game')  # no HLX composite next to the PSSR route
+            m = a['patch_mods'][0]['memory'][0]
+            self.assertEqual(len(bytes.fromhex(m['on'])), S.PRO_PIN['bytes'])
+            self.assertEqual(len(bytes.fromhex(m['off'])), S.PRO_PIN['bytes'])
+        # jmp rel8 lands on the store of the height: 0x62e6bc5 + 13 + 0x50
+        self.assertEqual(int(S.PRO_PIN['offset'], 16) + 13 + 0x50, 0x62e6c22)
