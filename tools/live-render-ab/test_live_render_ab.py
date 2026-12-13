@@ -80,6 +80,20 @@ class LogTest(unittest.TestCase):
         self.assertIn('unresolved_frames', names)
         self.assertIn('jitter_scale', names)
 
+    def test_layout_flags(self):
+        comp = j(event='hlx_composite', invocation=1, render=[1920, 1080], output=[3840, 2160], scene_va='0x1', sampled_va='0x2', user_data=2)
+        bad = self.run_lines([j(event='hlx_connected', flags='0x79'), comp])
+        self.assertIn('hdr_flags_on_sdr', [r[0] for r in bad['reasons']])
+        good = self.run_lines([j(event='hlx_connected', flags='0x58'), comp])
+        self.assertNotIn('hdr_flags_on_sdr', [r[0] for r in good['reasons']])
+        with tempfile.NamedTemporaryFile('w', suffix='.log', delete=False) as f:
+            f.write(j(event='hlx_connected', flags='0x79') + '\n' + comp + '\n')
+        try:
+            hdr = A.summarise(A.events([f.name]), hdr_run=True)
+        finally:
+            os.unlink(f.name)
+        self.assertNotIn('hdr_flags_on_sdr', [r[0] for r in hdr['reasons']], '0x79 is right for an HDR run')
+
     def test_stderr_transition_lines(self):
         s = self.run_lines(['[live transition] drain_old target=2 height=720 render=1920x1080 mono=5.000 fg=0',
                             '[live transition] network_active target=2 height=720 render=1280x720 mono=19.500 fg=0'])

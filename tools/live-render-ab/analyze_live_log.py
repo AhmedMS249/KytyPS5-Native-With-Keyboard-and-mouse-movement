@@ -11,7 +11,7 @@ title-TAA waits by reason, the forwarded jitter range verdict, and the title's 1
 It classifies what the log can prove about a soft or hazy picture after a step (see REASONS). Nothing here measures
 the picture itself: use compare_crops.py on matching screenshots for that.
 
-usage: analyze_live_log.py LOG [LOG...] [--json OUT.json]
+usage: analyze_live_log.py LOG [LOG...] [--json OUT.json] [--hdr]   (--hdr: the run used HDR output)
 """
 import json
 import re
@@ -28,6 +28,7 @@ REASONS = {
     'helper_failed': 'hlx_failed after the step (timeout / status)',
     'no_hlx_at_new_size': 'no completed HLX composite at the new size was logged',
     'inplace_fallback': 'in-place step fell back to a helper restart',
+    'hdr_flags_on_sdr': 'HLX created with HDR (0x1) or auto exposure (0x20) on an SDR run: the display-referred scene treated as linear HDR',
 }
 
 
@@ -102,7 +103,7 @@ def probe_windows(evs):
     return [e for e in evs if e['event'] == 'gta_image_probe']
 
 
-def summarise(evs):
+def summarise(evs, hdr_run=False):
     s = {'transactions': transactions(evs), 'reasons': [], 'notes': []}
     s['generations'] = [{k: e.get(k) for k in ('generation', 'why', 'level', 'output_h')} for e in evs if e['event'] == 'render_generation']
     s['inplace'] = [{k: v for k, v in e.items() if k != '_src'} for e in evs if e['event'] == 'live_inplace']
@@ -153,6 +154,15 @@ def summarise(evs):
                 s['reasons'].append(('jitter_scale', h, a['jitter']))
     if any(e.get('phase') == 'fallback' for e in s['inplace']):
         s['reasons'].append(('inplace_fallback',))
+    # GTA VI's SDR composite route strips HDR and auto exposure (0x58; 0x158 with KYTY_HLX_COLOR_TRANSFER=srgb). The HDR
+    # composite variant keeps 0x79. On an SDR run (the default; --hdr for an HDR one) 0x1 or 0x20 is a wrong setup.
+    for f in s['layout_flags']:
+        try:
+            v = int(str(f), 0)
+        except ValueError:
+            continue
+        if (v & 0x21) and not hdr_run and any(e['event'] == 'hlx_composite' for e in evs):
+            s['reasons'].append(('hdr_flags_on_sdr', hex(v)))
     if s['hlx_failed']:
         s['reasons'].append(('helper_failed', len(s['hlx_failed'])))
     if not probe_windows(evs):
@@ -197,10 +207,12 @@ def main(argv):
         i = argv.index('--json')
         js = argv[i + 1]
         argv = argv[:i] + argv[i + 2:]
+    hdr = '--hdr' in argv
+    argv = [a for a in argv if a != '--hdr']
     if not argv:
         print(__doc__)
         return 2
-    s = summarise(events(argv))
+    s = summarise(events(argv), hdr)
     sys.stdout.write(markdown(s))
     if js:
         with open(js, 'w') as f:

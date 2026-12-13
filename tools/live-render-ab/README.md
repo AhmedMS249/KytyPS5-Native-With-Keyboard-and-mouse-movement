@@ -44,7 +44,7 @@ every change before a screenshot (eye adaptation settles), one screenshot per st
 After each run:
 
 ```
-python3 -I analyze_live_log.py RUN/game.log RUN/upscaler-events.jsonl --json RUN/summary.json
+python3 -I analyze_live_log.py RUN/game.log RUN/upscaler-events.jsonl --json RUN/summary.json   # --hdr for an HDR run
 python3 -I compare_crops.py --a A.png --b B.png --crop 1664,824,512,512 --crop 1664,120,512,512
 python3 -I compare_crops.py --seq-a burstA/ --seq-b burstB/
 ```
@@ -62,5 +62,7 @@ Frame times: `RUN/frames.csv` (same window in both arms).
   a unit conversion error at that size.
 - Exposure: `format`/`size` confirm the 1x1 image; `last/min/max` over a window show whether it moves with eye
   adaptation (channel 0 only, or more). It is never given to HLX.
+- `hdr_flags_on_sdr`: HLX was created with HDR or auto exposure on an SDR run (expected `0x58`, `0x158` with the
+  srgb arm); HelixSR's `HLX_FSR.log` prints the same flags.
 - Haze proxies rise together (dark channel, p01) while contrast and gradient fall; a single metric moving alone is
   more likely a scene difference.
