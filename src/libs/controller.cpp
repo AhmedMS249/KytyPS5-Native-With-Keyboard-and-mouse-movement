@@ -1302,8 +1302,12 @@ static PadPorts AudioPortsForPad(int id) {
 	auto       ports  = PadPorts::None;
 	SDL_LockJoysticks();
 	if (auto* pad = SDL_GetGamepadFromID(device)) {
-		if (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5) {
+		const auto type = SDL_GetGamepadType(pad);
+		if (type == SDL_GAMEPAD_TYPE_PS5) {
 			ports = PadPorts::SpeakerAndVibration;
+		} else if (type == SDL_GAMEPAD_TYPE_XBOX360 || type == SDL_GAMEPAD_TYPE_XBOXONE) {
+			// XInput pads consume vibration PCM via their motors, not a pad speaker.
+			ports = PadPorts::Vibration;
 		} else if (SteamGrip::IsGripDevice(SDL_GetGamepadVendorForID(device), SDL_GetGamepadProductForID(device)) &&
 		           SteamGrip::Enabled()) {
 			ports = SteamGrip::SpeakerEnabled() ? PadPorts::SpeakerAndVibration : PadPorts::Vibration;

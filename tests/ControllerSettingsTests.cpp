@@ -229,6 +229,13 @@ void TestPadAudioRouting() {
 	Disconnect(2);
 	Check(ActivePadPorts() == PadPorts::None, "removed DualSense retained audio");
 	Disconnect(1);
+	for (auto type : {SDL_GAMEPAD_TYPE_XBOX360, SDL_GAMEPAD_TYPE_XBOXONE}) {
+		Fake::first_type = type;
+		Connect(1);
+		Check(ActivePadPorts() == PadPorts::Vibration, "Xbox pad did not advertise vibration only");
+		Disconnect(1);
+		Check(ActivePadPorts() == PadPorts::None, "Xbox disconnection retained audio ports");
+	}
 
 	Fake::first_type   = SDL_GAMEPAD_TYPE_UNKNOWN;
 	Fake::first_vendor = 0x28de;
