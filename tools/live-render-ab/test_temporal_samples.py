@@ -46,13 +46,18 @@ class TemporalTests(unittest.TestCase):
                  early_release=1, ms=25.0, rt_ms=4.0,
                  gpu_ms=3.0 if i in (0, 2) else 99.0,
                  gpu_total_ms=3.5 if i in (0, 2) else 99.0,
-                 gpu_sample=1 if i in (0, 2, 3) else 0)
+                 gpu_sample=1 if i in (0, 2, 3) else 0,
+                 live_cam=1 if i > 0 else 0,
+                 camera=[1e30, 0.15, 0.317 + i * 0.01])
             for i in range(8)
         ]
         report = ts.summary(rows)
         self.assertEqual(report["timestamp_samples"], 2)
         self.assertEqual(report["gpu_ms"], dict(mean=3.0, p99=3.0))
         self.assertEqual(report["gpu_total_ms"], dict(mean=3.5, p99=3.5))
+        self.assertEqual(report["live_cam"], 7)
+        self.assertEqual(report["camera"]["far"], [0.15, 0.15])
+        self.assertEqual(report["camera"]["fov_y"], [0.317, 0.387])
 
 
 if __name__ == "__main__":

@@ -41,6 +41,15 @@ def summary(rows):
                   distinct=len(set(jitter)), period=min(periods, default=None),
                   gaps=sum(a["source"] + 1 != b["source"] for a, b in zip(rows, rows[1:])))
     result.update({k: sum(row[k] for row in rows) for k in keys})
+    if any("live_cam" in row for row in rows):
+        result["live_cam"] = sum(row.get("live_cam", 0) for row in rows)
+    cams = [row["camera"] for row in rows if "camera" in row and len(row["camera"]) == 3]
+    if cams:
+        result["camera"] = {
+            "near": [min(c[0] for c in cams), max(c[0] for c in cams)],
+            "far": [min(c[1] for c in cams), max(c[1] for c in cams)],
+            "fov_y": [round(min(c[2] for c in cams), 5), round(max(c[2] for c in cams), 5)],
+        }
     for key in ("render", "output", "backend", "flags", "mv", "pre"):
         result[key] = sorted(set(str(row[key]) for row in rows))
     # The helper repeats its last GPU time between timestamp samples.
