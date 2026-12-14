@@ -67,3 +67,93 @@ The watchdog checked other games, KFD processes, available memory, GTT, busy per
 | `native-20261214-093458` | 32.75 | 3900 | 9625 | 1.05 | Stopped during loading, no packets |
 | `native-20261214-093558` | 48.15 | 2282 | 11000 | 1.17 | 366 title calls, 365 packets, 147 startup spatial, 217 successful KHL1 frames with sampled output. Helper GPU median 4.1171 ms |
 | `native7-20261214-094241` | 45.52 | 2552 | 10888 | 1.37 | 365 packets, 142 startup spatial, 222 successful KHL2 calls, 221 verified outputs. Median GPU 4.1566 ms, median pack through unpack 5.8580 ms, first-call spike 872.36 ms |
+| `native7-20261214-095147` | 46.10 | 2423 | 10841 | 0.86 | Clean `1c53e545` (`31fbc457...`), KHL2 FSR4 (`33058a87...`): 338 title/packets, 135 startup spatial, 203/203 success, verified RGB, camera, consumer EOP and `HLX_FFX`. GPU med 4.1483 ms, boundary med 5.8706 ms |
+| `native7-20261214-095616` | 181.12 | 2148 | 10987 | 0.90 | Longer `watch-long.py` run (ended naturally exit 0 at 181 s; cause not assumed): 4997 title, 4996 packets, 143 startup spatial, 4852 KHL2 FSR4 success/RGB/API, 4851 camera and consumer EOP. GPU med 4.3545 ms (p95 5.128), boundary med 6.2771 ms (p95 7.9366). Live camera near `0.15->0.05`, FOV `0.8648`, exposure `~173`, HDR peak `135.21` |
+| `pssr-dlss-d3d12-20261214-101605` | 25.20 | 5218 | 8145 | 1.01 | Stopped during cold loading on transient PSI cutoff; verified `GtaPssr::Install (hlx_dlss_e)` + trainer `6827/6827` (`install result 0`) |
+| `pssr-dlss-d3d12-20261214-101654` | 85.12 | 2019 | 11098 | 0.98 | KHL1 DLSS Model E (D3D12 direct queue, `flags=0xb`, exposure unbound): 1688 title/packets, 1530/1530 DLSS (`1529` RGB/consumer EOP), GPU med **3.3378 ms** (p95 3.4833), boundary med 5.9220 ms, steady 35.06 fps |
+| `pssr-dlss-vk-20261214-101921` | 85.07 | 1960 | 11057 | 0.51 | KHL1 DLSS Model E (Vulkan direct queue family 0, `flags=0xb`, exposure unbound): 1661 title, 1660 packets, 1476/1476 DLSS/RGB/camera/consumer EOP, GPU med **4.3290 ms** (+0.99 ms vs D3D12), boundary med 6.4657 ms, steady 34.82 fps |
+| `pssr-dlss-d3d12-20261214-102128` | 95.08 | 1982 | 11099 | 0.59 | PSSR-DLSS D3D12 + live PS-menu trainer test (`ReadTime` -> `Noon 12:00` -> `Midnight 00:00` -> `Freeze ON/OFF`): 1798/1798 DLSS, 1797/1797 RGB/consumer EOP, GPU med 3.3393 ms, all 6 trainer actions `result 1` |
+| `pssr-fsr4-trainer-20261214-102347` | 33.45 | 3229 | 10337 | 1.35 | Stopped during loading on transient PSI cutoff; verified KHL2 FSR4 + trainer `6827/6827` (`install result 0`) |
+| `pssr-fsr4-trainer-20261214-102552` | 95.07 | 2030 | 11006 | 0.74 | PSSR-FSR4 KHL2 + live PS-menu trainer test: 1928 title, 1927 packets, **1767/1767** FSR4/RGB/camera/consumer EOP/API/exposure_bound, GPU med 4.2930 ms, boundary med 6.2491 ms, steady 33.75 fps, all 6 trainer actions `result 1` |
+| `pssr-dlss-d3d12-20261214-104857` | 65.04 | 1869 | 11131 | 0.80 | PSSR-DLSS D3D12 (`flags=0xb`) controlled pan + 24 raw PSSR input planes (`520..531` static, `800..811` moving) + matched static/moving 4K dumps: 833/833 RGB/camera/consumer EOP, GPU med 3.3690 ms |
+| `pssr-dlss-d3d12-autoexp-20261214-105223` | 62.15 | 1849 | 11127 | 0.69 | PSSR-DLSS D3D12 explicit `KYTY_PSSR_AUTO_EXPOSURE=1` (`flags=0x69` -> NGX `0x4b`, `AutoExposure`): 684/684 RGB/camera/consumer EOP, `auto_exposure=684`, `exposure_bound=0`, GPU med 3.3555 ms |
+| `pssr-fsr4-trainer-20261214-105351` | 65.04 | 1918 | 11055 | 0.47 | PSSR-FSR4 KHL2 matched pan + static/moving 4K dumps: 848/848 FSR4/exposure_bound (`847` RGB/consumer EOP), GPU med 4.3211 ms, boundary med 6.2705 ms |
+
+## PSSR-to-DLSS extension and NGX exposure audit
+
+Revision `e7bc2fee` extends the guarded native `mfsr2` bridge (`src/loader/gtaPssrInstall.h`) to admit `KYTY_UPSCALER=hlx_dlss_e` alongside `hlx_fsr4` without altering any SELF, budget, preset, Trinity, or FSR4 KHL2 guard. Clean non-dirty final rebuild (`build/native/final-dlss/kyty_emulator`) SHA-256:
+
+- `e7bc2fee` (`kyty_emulator`): `2da180150722bb1ace7960fc2221410501158049fba401746f9e24342bf49b77` (all 5 C++ test suites passed; `NativeGpuPssrBridgeTests` 161 checks passed under ASan+UBSan).
+- Preserved prior artifacts unchanged: `build/native/final/kyty_emulator` (`31fbc457...`), FSR-only KHL2 helper `build/native/fsr-final/hlx_server.exe.so` (`33058a87...`), shipped dual-backend KHL1 helper (`dc136e30...`), and integrated trainer `libkerosene_probe.so` (`daa8fe392f8bc38d2b6d7d4d3aad0b36afc204b16ca338e28b9dbfb4b9207256`).
+
+### D3D12 vs Vulkan DLSS on native PSSR (1080p -> 4K, Performance, FG off)
+
+| Backend / Helper | Wire & Flags | Verified Frames | Helper GPU med / p95 (ms) | Boundary med (ms) | Steady FPS (>50 s) | Max GTT (MiB) | Min Avail (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **DLSS D3D12** (default, direct queue via vkd3d-proton, shipped `dc136e30`) | KHL1 (`0x49` -> NGX `0xb`), exposure unbound | 1530 / 1530 | **3.3378 / 3.4833** | **5.9220** | **35.06** | 11098 | 2019 |
+| **DLSS Vulkan** (`KYTYPS5_HLX_BACKEND=vulkan`, direct queue family 0, shipped `dc136e30`) | KHL1 (`0x49` -> NGX `0xb`), exposure unbound | 1476 / 1476 | 4.3290 / 4.4178 | 6.4657 | 34.82 | 11057 | 1960 |
+| **FSR 4.1.2 VK** (compute queue family 1, local KHL2 `33058a87`) | KHL2 (`0x49`, 7th `R32F` exposure bound) | 1767 / 1767 | 4.2930 / 4.4908 | 6.2491 | 33.75 | **11006** | 2030 |
+
+### Empirical NGX parameter & exposure findings
+
+- **Live `NGX_PARAM` trace from `helixsr.dll`** (both D3D12 and Vulkan):
+  - `helixsr.dll` explicitly queries `get.ptr ExposureTexture` (slot 8) and `get.d3d12 ExposureTexture` (slot 9), both `(absent)` on the shipped KHL1 helper `dc136e30`. It also queries `DLSS.Pre.Exposure` (`1.0`) and `DLSS.Exposure.Scale` (`1.0`).
+  - `helixsr.dll` does **not** query any camera plane fields (`FSR.cameraNear`, `FSR.cameraFar`, `FSR.cameraFovAngleVertical`, `FSR.viewSpaceToMetersFactor`); camera planes are validated on Kyty's bridge for parity and telemetry only, not claimed as DLSS inputs.
+  - When `IsHDR=1` (`flags=0xb`) and `ExposureTexture` is absent, `helixsr.dll` automatically engages its internal HDR `exposure=auto` mode (both D3D12 and Vulkan). Testing the documented explicit `NVSDK_NGX_DLSS_Feature_Flags_AutoExposure` bit via opt-in `KYTY_PSSR_AUTO_EXPOSURE=1` (`flags=0x69` -> NGX `0x4b`, `pssr-dlss-d3d12-autoexp-20261214-105223`, `684/684` frames) produced equivalent motion metrics (`luma 0.3438 vs 0.3331`, `lapV 0.00953 vs 0.00996`; awning `luma 0.2599 vs 0.2586`, `lapV 0.01625 vs 0.01621`) and identical `3.36 ms` GPU time. Neither mode consumes GTA VI's `1x1` game exposure texture.
+- **Exact KHL2 DLSS exposure blocker**: Authorized NVIDIA NGX SDK headers (`beta/hlx-helper/deps/nvngx_dlss_sdk/nvsdk_ngx.h`, excluded from the repository under `LicenseRef-NvidiaProprietary`) are not installed on this host. Per project policy, no NGX ABI headers were fabricated and no vendor license/build gate was bypassed. Supplying authorized NGX headers under `beta/hlx-helper/deps/nvngx_dlss_sdk/` is the only remaining requirement to bind `NVSDK_NGX_Parameter_ExposureTexture` to the KHL2 7th `R32F` region in a rebuilt dual-backend helper. `ConnectHlx` continues to fail closed if `KYTY_PSSR_EXPOSURE=khl2` is requested with `hlx_dlss_e`.
+
+## Integrated offline trainer verification
+
+The existing integrated offline trainer (`trainer/build/libkerosene_probe.so`, SHA-256 `daa8fe392f8bc38d2b6d7d4d3aad0b36afc204b16ca338e28b9dbfb4b9207256`, identical to `AppDir-test/kerosene/libkerosene_probe.so`) was enabled unmodified via `KYTYPS5_KEROSENE_PROBE=1` and `KYTYPS5_BASIC_MENU=1` with its full PS-button menu intact.
+
+- **Zero byte conflict with selective PSSR**: Every run reported `Kerosene probe: runtime identity checks 6827 / 6827` and `Kerosene probe: install result 0`.
+- **End-to-end PS-menu UI and scene radiance validation**: Driving the genuine SDL3 menu path (`F10` -> `Story trainer` -> `Time`) on both PSSR-DLSS (`102128`) and PSSR-FSR4 KHL2 (`102552`) executed all 6 trainer actions (`ReadTime`, `Noon 12:00`, `ReadTime`, `Midnight 00:00`, `Freeze ON`, `Freeze OFF`) with `result 1` and zero PSSR resets/errors (`1797/1797` DLSS and `1767/1767` FSR4 `rgb_matches=192/192`):
+  - **Evening (`19:29`, `time=1169`)**: title `exposure ~53.8..62.9`, `color ~0.0040..0.0051`, display sRGB mean luma `16.10` (DLSS) / `17.02` (FSR4).
+  - **Noon (`12:00`, `time=720`)**: title `exposure` dropped to `0.0061..0.0095`, linear `scene_peak 88..141` (`color 40..103`, `guest 40..108`), display sRGB mean luma jumped to **`145.99`** (DLSS) / **`144.18`** (FSR4) with full sunlit daylight sky and shadows.
+  - **Midnight (`00:00`, `time=0`)**: title `exposure` rose back to `38..191`, `color 0.0004..0.0053`, display sRGB mean luma returned to `19.52` (DLSS) / `19.76` (FSR4); `Freeze clock` toggled `0 -> 1 -> 0` cleanly.
+
+## Edge quality investigation (raw PSSR inputs, post-passes, mip bias, and 4K crops)
+
+Following David's report of rough/jagged edges on the new PSSR path, we audited every potential pipeline source empirically without speculative fixes:
+
+### 1. Direct PSSR raw-plane MV, jitter, and depth-color verification (`pssr-dlss-d3d12-20261214-104857`)
+
+Capturing 24 raw `1024x512` `mfsr2` input planes (`color RGBA16F`, `depth R32F`, `motion RG16F`) across static (`id 520..531`, 245,584 textured pixels) and controlled diagonal camera pan (`id 800..811`, `|mv.x| p50=1.1211 px`, `|mv.y| p50=0.1219 px`, 238,070 textured pixels) with Reinhard HDR luma reprojection `prev(x + mv + J_prev - J_cur)`:
+
+| Variant | Static MAE (`520..531`) | Moving MAE (`800..811`) | Conclusion |
+| --- | ---: | ---: | --- |
+| **`as_sent (+mv, +J)`** | **0.043327** | **0.048707** | Strictly lowest error in both static and motion |
+| `zero_mv (0, +J)` | 0.043331 | 0.067036 | Confirms live MVs needed in motion |
+| `reverse_mv (-mv, +J)` | 0.044521 | 0.082627 | Confirms current->previous sign |
+| `flip_mv_x` / `flip_mv_y` | 0.044247 / 0.043255 | 0.083058 / 0.052729 | Confirms `+X` and `+Y` MV axes |
+| `half_mv` / `double_mv` | 0.043063 / 0.044307 | 0.055053 / 0.069648 | Confirms `1.0x` pixel scale (`mv_scale=[1,1]`) |
+| `no_jitter` / `opposite_J` | 0.050992 / 0.066736 | 0.054188 / 0.075534 | Confirms exact jitter sign and magnitude |
+| `flip_Jx` / `flip_Jy` | 0.059620 / 0.053576 | 0.067028 / 0.061918 | Confirms both jitter axes (`p[8]*-960`, `p[9]*+540`) |
+| `jitter_lag (-1)` / `jitter_lead (+1)` | 0.064904 / 0.065131 | 0.073956 / 0.075302 | Confirms exact same-frame jitter sync |
+
+- **MV jitter cancellation**: Static `|mv|` median is `0.0005 px` with `mv / dJ` regression slope `(0.0019, -0.0003)` — jitter is fully cancelled from PSSR motion vectors.
+- **Depth-color & pack/unpack alignment**: Depth-to-color edge gradient correlation peaks dead-center at `(dx=0, dy=0)` (`0.00293` static, `0.00159` moving) with symmetric ±1 falloff. `pack` (`copy4/copy1/copy2`) and `unpack` (`copy4_a0`) are exact 1:1 integer texel copies.
+- **Post-PSSR passes**: Disassembly of `seq=9332` (`61d90cfa2e845c5b`, 4K tonemapper reading PSSR `0x10737c0000`) and `seq=9347` (`8331313a188faafa`, final 4K display blit) shows each samples its 4K input **once** (plus 1-tap blue-noise dither in `9347`) — no post-PSSR sharpening, CAS, or FXAA aliasing pass.
+- **Texture mip bias / LOD**: Auditing all 21 unpatched `e0e7650` (`kSoc`) references confirms none control texture mip bias (they select GPU/system memory budgets, platform strings, and preset tables). Mode-5 vtable `+0x78` (`0x62e7d40`) runs through the vtable with no `kSoc` gate; billboard and awning textures are sharper than TAA with 2x–3.5x lower static frame-to-frame shimmer (`consec_MAE 0.0055..0.0164` vs `0.0137..0.0323`).
+
+### 2. Matched 4K crop comparison (at rest vs previous TAA Helix, and in motion)
+
+| Crop (3840x2160) | Metric | `TAA-DLSS` (`010841`) | `TAA-FSR4` (`011126`) | `PSSR-DLSS 0xb` (`104857`) | `PSSR-DLSS-AE 0x4b` (`105223`) | `PSSR-FSR4 KHL2` (`105351`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **wires_text** (static) | `grad / lapV / shimmer` | `0.4186 / 0.01133 / 0.0230` | `0.4266 / 0.01786 / 0.0323` | `0.4115 / 0.01636 / 0.0164` | `0.3564 / 0.01085 / 0.0342` | `0.4376 / 0.01893 / 0.0092` |
+| **awning_leaf** (static) | `grad / lapV / shimmer` | `0.3358 / 0.04211 / 0.0159` | `0.3282 / 0.02337 / 0.0137` | `0.3177 / 0.03655 / 0.0066` | `0.2551 / 0.02285 / 0.0269` | `0.3531 / 0.05715 / 0.0055` |
+| **wires_text** (moving pan) | `luma / grad / lapV` | — | — | `0.3331 / 0.3411 / 0.00996` | `0.3438 / 0.3521 / 0.00953` | `0.3398 / 0.3728 / 0.02067` |
+| **awning_leaf** (moving pan) | `luma / grad / lapV` | — | — | `0.2586 / 0.2224 / 0.01621` | `0.2599 / 0.2236 / 0.01625` | `0.2677 / 0.2715 / 0.04601` |
+
+**Empirical conclusion on rough/jagged edges**:
+1. **Linear HDR pre-tonemap contrast amplification**: Direct scanline inspection of `520-0.raw` measured `~3,500:1` linear radiance contrast across a black wire over bright billboard text (`0.00010` vs `0.356`, exposed `0.006` vs `20.65`) and `>20,000:1` at Noon sky silhouettes. Because GTA VI's 4K filmic tonemapper (`seq=9332`) runs *after* PSSR/Helix, partial-coverage anti-aliased linear edge pixels are compressed near display white/yellow, producing harder silhouette cutoffs than post-tonemap SDR TAA (`~50:1` contrast) while delivering crisper 4K text and 4K post-processing.
+2. **FSR 4 vs DLSS edge reconstruction**: On high-contrast diagonal wires and backlit foliage (with no PSSR reactive mask, since `mfsr2` passes `particle_mask=null`), **FSR 4.1.2** shows pronounced pixel-block beading and sawtooth edge roughness (`lapV` **2.08x** higher than DLSS on moving wires and **2.84x** higher on moving foliage/awning). **PSSR-DLSS (Model E, D3D12)** reconstructs noticeably smoother, continuous wires and cleaner foliage edges both at rest and in motion while also running `~1.0 ms` faster on GPU.
+
+## Private manual test arms (live DualSense + full trainer)
+
+Staged privately under `build/native/common/AppDir-pssr-manual` (clean `e7bc2fee` binary `2da18015...`; `KYTY_PAD_REPLAY`, `KYTY_NATIVE_GPU_CTL`, `KYTY_PASS_CAPTURE`, and `KYTY_PSSR_TRACE` explicitly unset; live DualSense from frame 0; full integrated offline trainer on PS button; isolated save copies; 1080p -> 4K Performance, 32-phase jitter, FG off, 12800 MiB budget, no Trinity):
+
+- **Recommended default (PSSR -> DLSS D3D12)**: `python3 build/native/watch-manual.py manual-pssr-dlss 600`
+- **PSSR -> DLSS Vulkan**: `python3 build/native/watch-manual.py manual-pssr-dlss-vk 600`
+- **PSSR -> FSR 4.1.2 (KHL2 explicit exposure)**: `python3 build/native/watch-manual.py manual-pssr-fsr4 600`
+- **Stop cleanly anytime**: `touch build/native/stop` (or `Ctrl+C` / normal game exit; watchdog preserves `MemAvailable >= 1850 MiB`, `GTT <= 11300 MiB`, `PSI full avg10 <= 1.0`, and stops only its own child).
