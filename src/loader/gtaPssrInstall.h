@@ -81,8 +81,12 @@ inline bool Install(Program* p) {
     const bool capture = eq("KYTY_GTA_PSSR_BASE", "capture") && eq("KYTY_NATIVE_PSSR", "probe") &&
                          eq("KYTY_NATIVE_GPU_NULL", "1") && eq("KYTY_NATIVE_GPU_PRIMARY", "0") &&
                          eq("KYTY_NATIVE_GPU_GEM", "0") && !std::getenv("KYTY_NATIVE_GPU_SHADOW");
+    const bool native = eq("KYTY_GTA_PSSR_BASE", "hlx-hdr") && eq("KYTY_NATIVE_PSSR", "hlx-hdr") &&
+                        eq("KYTY_UPSCALER", "hlx_fsr4") && eq("KYTY_NATIVE_GPU_PRIMARY", "1") &&
+                        eq("KYTY_NATIVE_GPU_GEM", "1") && !eq("KYTY_NATIVE_GPU", "0") &&
+                        !std::getenv("KYTY_NATIVE_GPU_NULL");
     std::string title, version;
-    if (!capture || Enabled() || !p || !p->elf || p->elf->IsShared() || p->file_name.filename() != "eboot.bin" ||
+    if ((!capture && !native) || Enabled() || !p || !p->elf || p->elf->IsShared() || p->file_name.filename() != "eboot.bin" ||
         p->mapped_size < 0xe7c54e8 || SystemContentIsTrinityMode() ||
         !SystemContentParamSfoGetString("TITLE_ID", &title) || title != "PPSA38500" ||
         !SystemContentParamSfoGetString("APP_VER", &version) || version != "01.002.001" ||
@@ -111,8 +115,8 @@ inline bool Install(Program* p) {
     if (!Common::VirtualMemory::FlushInstructionCache(base + kSize, kPin.size())) return false;
     static const Session session {base, CheckStage};
     active.store(&session, std::memory_order_release);
-    std::fprintf(stderr, "[pssr-base] exact SELF %s, %zu reconstruction sites, capture only\n",
-                 GtaLiveRender::kSelfSha256, kChecks.size());
+    std::fprintf(stderr, "[pssr-base] exact SELF %s, %zu reconstruction sites, %s\n",
+                 GtaLiveRender::kSelfSha256, kChecks.size(), native ? "HLX HDR" : "capture only");
     return true;
 }
 

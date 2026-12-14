@@ -30,6 +30,9 @@ struct Boundary {
 	uint32_t              gate_ref = 0; // released when *gate == gate_ref
 	std::vector<uint32_t> before;       // PM4 before the gate (pack dispatches)
 	std::vector<uint32_t> after;        // PM4 after the gate (COND_EXEC-guarded unpack); may be empty
+	std::vector<uint32_t> inspect; // optional typed readback after the output barrier
+	uint32_t              dispatch_id = 0; // selective PSML source for pass capture
+	uint64_t              output_va = 0;
 	uint64_t              retire_id = 0; // track the last read of a shared PSSR output
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
 };

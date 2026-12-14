@@ -1,8 +1,8 @@
 // PSSR packets on the BC-250 native path (upscaler/pssrBridge.h): which packets the GPU-side spatial upscale may take
 // (KYTY_NATIVE_PSSR=linear), the opt-in HLX HDR contract, and the probe's bounded
-// log policy. Pure, so it runs everywhere. The reference packet is the one GTA VI 01.002.001's PS5 Pro path would
-// send at a 1080p render size (its static stores: output 4K, colour/depth/motion slots filled, no particle mask,
-// flags 1) with the image formats libPsml requires (11_11_10 float output, standard 256B).
+// log policy. The generic fixture exercises the legacy output restriction.
+// TestCapturedViews covers the observed GTA mfsr2 shapes independently.
+#include "loader/gtaPssr.h"
 #include "graphics/native_gpu/upscaler/pssrBridge.h"
 
 #include <cstdio>
@@ -59,6 +59,51 @@ Packet Gta1080() {
 	return p;
 }
 Verdict AssessGpu(const Packet& p, bool ext = true) { return Assess(true, p.r, ext ? &p.e : nullptr, false, false, true); }
+
+void TestCapturedViews() {
+	namespace Base = Loader::GtaPssr;
+	Base::Renderer state {0, 0x30, 5, 1920, 1080, 3840, 2160, 3840, 2160, 0x2d80};
+	Check(state.Ready(), "base mode 5 sizing and pool");
+	state.soc = 1;
+	Check(!state.Ready(), "refuse Trinity");
+	state.soc = 0;
+	state.mode = 6;
+	Check(!state.Ready(), "refuse TAA");
+	state.mode = 5;
+	state.post_w = 1920;
+	Check(!state.Ready(), "refuse smaller post chain");
+	struct Block { uint64_t offset, size; } blocks[] = {{0, Base::kBlock}, {Base::kBlock, Base::kBlock}};
+	Check(Base::Contiguous(blocks, 2, 2), "dmem units");
+	blocks[1].offset *= 2;
+	Check(!Base::Contiguous(blocks, 2, 2), "hole");
+	blocks[0].offset = Base::kBudget - Base::kBlock;
+	blocks[1].offset = Base::kBudget;
+	Check(!Base::Contiguous(blocks, 2, 2), "outside base budget");
+	Packet p = Gta1080();
+	p.e.dispatch_id = p.e.context_generation = 1;
+	SetTexture(p.r.output, 3840, 2160, kRgba16f, 0x100000000ull, 27);
+	SetTexture(p.r.input, 1920, 1080, kRgba16f, 0x200000000ull, 27);
+	SetTexture(p.r.depth, 1920, 1080, kR32f, 0x300000000ull, 24);
+	SetTexture(p.r.motion, 1920, 1080, kRg16f, 0x400000000ull, 27);
+	SetTexture(p.r.exposure, 1, 1, 77, 0x500000000ull);
+	p.r.depth[6] = p.r.motion[6] = 1u << 21u;
+	p.r.depth[3] = (p.r.depth[3] & ~4095u) | 516;
+	p.r.motion[3] = (p.r.motion[3] & ~4095u) | 556;
+	p.e.present |= Pssr::kHasDepthRange;
+	p.e.depth_range[0] = 0.15f;
+	p.e.depth_range[1] = 10000;
+	auto base = [&] { return Assess(true, p.r, &p.e, false, false, true, {}, true); };
+	Check(!AssessGpu(p).LinearReady(), "new output forbidden without session");
+	Check(base().TemporalReady() && HlxContract(p.r, p.e, base()), "title mfsr2 descriptors");
+	p.r.output[6] |= 1u << 21u;
+	Check(!base().LinearReady(), "compressed output");
+	p.r.output[6] = 0;
+	p.e.dispatch_id = 0;
+	Check(!base().LinearReady(), "no title ID");
+	p.e.dispatch_id = 3;
+	p.r.exposure[0] = p.r.motion[0];
+	Check(!base().LinearReady(), "exposure aliases motion");
+}
 
 void TestReference() {
 	const Packet p = Gta1080();
@@ -331,6 +376,7 @@ void TestModeAndLogGate() {
 } // namespace
 
 int main() {
+	TestCapturedViews();
 	TestReference();
 	TestLinearRefusals();
 	TestTemporalReport();

@@ -105,8 +105,35 @@ inline uint32_t LevelHeight(const Texture& t) { return std::max(1u, (t.Height5()
 // X, Y, Z read from components 0, 1, 2 (DST_SEL values 4..7 are X..W); W is free.
 inline bool RgbInOrder(const Texture& t) { return t.DstSelX() == 4 && t.DstSelY() == 5 && t.DstSelZ() == 6; }
 
+// Observed PPSA38500 01.002.001 mfsr2 views. RGBA16F render targets use
+// their own T# for image_store. Never change a format or tile bit in place.
+// Only the loader-approved session can select this second output contract.
+inline bool GtaMfsr2(const Pssr::Request& r, const Pssr::Extension& e) {
+	if (e.source != uint32_t(Pssr::Source::Mfsr2) || !e.dispatch_id || !e.context_generation ||
+	    e.context_width != 3840 || e.context_height != 2160 || e.title_flags != Pssr::kReverseDepth ||
+	    e.color_space || e.encoding || r.x || r.y || r.width != 1920 || r.height != 1080) return false;
+	const auto c = Tex(r.input), d = Tex(r.depth), m = Tex(r.motion), o = Tex(r.output), x = Tex(r.exposure);
+	const Texture* views[] = {&c, &d, &m, &o, &x};
+	constexpr uint32_t formats[] = {71, 22, 29, 71, 77};
+	for (unsigned i = 0; i < 5; ++i) {
+		const auto& t = *views[i];
+		const uint32_t w = i == 4 ? 1 : i == 3 ? 3840 : 1920;
+		const uint32_t h = i == 4 ? 1 : i == 3 ? 2160 : 1080;
+		if (!Temporal::SingleView(t, w, h) || t.Width5() + 1 != w || t.Height5() + 1 != h ||
+		    uint32_t(t.Format()) != formats[i]) return false;
+		for (unsigned j = 0; j < i; ++j) if (t.Base40() == views[j]->Base40()) return false;
+	}
+	if (o.TileMode() != Gpu::TileMode::kRenderTarget ||
+	    o.MetaCompress() || o.WriteCompress() || o.DstSelXYZW() != 0xfac ||
+	    c.TileMode() != Gpu::TileMode::kRenderTarget || !RgbInOrder(c) ||
+	    d.TileMode() != Gpu::TileMode::kDepth || m.TileMode() != Gpu::TileMode::kRenderTarget ||
+	    d.DstSelX() != 4 || m.DstSelX() != 4 || m.DstSelY() != 5 ||
+	    x.MetaCompress() || x.TileMode() != Gpu::TileMode::kStandard256B || x.DstSelXYZW() != 0xfac) return false;
+	return true;
+}
+
 inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension* ext, bool compute_ring, bool cond_exec,
-                      bool barrier, const Limits& lim = {}) {
+                      bool barrier, const Limits& lim = {}, bool base = false) {
 	Verdict v;
 	if (!parsed) {
 		v.linear = kShortPacket;
@@ -119,8 +146,9 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 	if (!Is2D(out) || out.BaseLevel() != 0 || out.LastLevel() != 0 || out.BaseArray5() != 0 || out.Depth() != 0) {
 		v.linear |= kOutputNot2D;
 	}
-	if (out.Format() != Gpu::BufferFormat::k11_11_10Float) v.linear |= kOutputFormat;
-	if (out.TileMode() != Gpu::TileMode::kStandard256B) v.linear |= kOutputTiling;
+	const bool captured = base && ext && GtaMfsr2(r, *ext);
+	if (base ? !captured : out.Format() != Gpu::BufferFormat::k11_11_10Float) v.linear |= kOutputFormat;
+	if (!captured && out.TileMode() != Gpu::TileMode::kStandard256B) v.linear |= kOutputTiling;
 	if (out.MetaCompress()) v.linear |= kOutputCompressed;
 	if (!RgbInOrder(out)) v.linear |= kOutputSwizzle;
 	// (scale4_a0 normalises by the image's level-0 size: a selected mip is refused)

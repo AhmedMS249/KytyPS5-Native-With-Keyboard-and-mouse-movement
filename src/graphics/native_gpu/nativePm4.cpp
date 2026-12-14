@@ -6021,6 +6021,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
 		}
+		if (!upscaler.inspect.empty()) {
+			body.insert(body.end(), upscaler.inspect.begin(), upscaler.inspect.end());
+			body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+			body.push_back((4u << 8u) | 7u);
+			emit_barrier_raw(true);
+		}
 		if (upscaler.retire_id) {
 			TrackerPoint p;
 			p.kind = TrackerPoint::Kind::UpscalerOutput;
@@ -6597,6 +6603,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
 						body.push_back(0x2cu); // FLUSH_AND_INV_DB_META
 						emit_upscaler_boundary(pssr);
+						if (pssr.dispatch_id && NativePassCapture::Active()) {
+							NativePassCapture::Pass marker_pass;
+							marker_pass.pssr = pssr.dispatch_id;
+							marker_pass.shader = pssr.output_va;
+							NativePassCapture::Submit(marker_pass);
+						}
 					}
 #endif
 				}

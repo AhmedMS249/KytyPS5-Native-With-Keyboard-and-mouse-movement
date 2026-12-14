@@ -12,6 +12,7 @@
 #include "graphics/native_gpu/upscaler/hlxSkipNote.h"
 #include "graphics/native_gpu/upscaler/liveResizeGuard.h"
 #include "graphics/native_gpu/upscaler/pssrBridge.h"
+#include "loader/gtaPssr.h"
 #include "graphics/native_gpu/upscaler/temporalInputs.h"
 #include "graphics/native_gpu/upscaler/taaCalibration.h"
 #include "loader/gtaLiveRender.h"
@@ -458,6 +459,14 @@ constexpr uint64_t kCodeGlintTaa = 0x20400; // pre-bloom ranked clamp and exposu
 constexpr uint64_t kPssrTables  = 0x21000; // KYTY_NATIVE_PSSR=linear: scale4_a0 tables, a ring of kPssrTableCount
 constexpr uint32_t kPssrTableCount = 32;    // (128 bytes each; the translator runs at most a few frames ahead)
 constexpr uint64_t kControlSize = 0x22000;
+constexpr uint64_t kSampleStride = 8192; // per slot, six 8x8 float4 planes plus tables
+bool PssrSamples() {
+	static const bool requested = [] {
+		const auto* opt = std::getenv("KYTY_PSSR_TRACE");
+		return opt && std::strcmp(opt, "1") == 0;
+	}();
+	return requested && Loader::GtaPssr::Enabled();
+}
 static_assert(kCodeGlintTaa + sizeof(k_upscaler_despeckle4gs) <= kPssrTables && kPssrTables + kPssrTableCount * 128u <= kControlSize);
 // Early TAA and final composite IDs advance independently. Never let a queued
 // composite overwrite an early dispatch's descriptors before the GPU reads them.
@@ -1113,11 +1122,11 @@ bool EnsureControl() {
 		return true;
 	}
 	KfdBuffer control;
-	if (!control.Create(kControlSize, true)) {
+	if (!control.Create(kControlSize + (PssrSamples() ? kSlots * kSampleStride : 0), true)) {
 		LogJson("{\"event\":\"error\",\"what\":\"control buffer\"}");
 		return false;
 	}
-	std::memset(control.cpu, 0, kControlSize);
+	std::memset(control.cpu, 0, control.size);
 	// Astro's composite is UI.rgb + scene.rgb * UI.a. A UI-free texel has alpha 1, not 0.
 	if (Prof().taa_hl_replay) {
 		auto* rgba = reinterpret_cast<uint16_t*>(control.cpu + kTransparentUi);
@@ -3150,6 +3159,11 @@ void Worker() {
 			if (!s->released_early) Release(*s, false); // (released early: its rest is on the GPU already)
 			continue;
 		}
+		if (s->stage == kPssrStage && Loader::GtaPssr::Enabled()) {
+			LogJson(R"({"event":"pssr_pack_eop","id":%llu,"source":%llu,"formats":[%u,%u,%u],"exposure_bound":false})",
+			        (unsigned long long)s->id, (unsigned long long)s->source_id, g_dev.region[kColor].format,
+			        g_dev.region[kDepth].format, g_dev.region[kMotion].format);
+		}
 		if (w.id <= 2) {
 			// For tools/verify_contract.py --log: decoded from the descriptors the named jobs were verified with.
 			std::string list;
@@ -3350,7 +3364,7 @@ void Worker() {
 				g_early_failed++;
 				LogJson("{\"event\":\"hlx_early_release_failed_frame\",\"invocation\":%llu}", static_cast<unsigned long long>(s->id));
 			}
-			if (ImageProbeWanted() && s->source_id && (s->stage == 5 || s->stage == kPssrStage)) {
+			if ((ImageProbeWanted() || Loader::GtaPssr::Enabled()) && s->source_id && (s->stage == 5 || s->stage == kPssrStage)) {
 				LogJson(R"({"event":"temporal_done","id":%llu,"source":%llu,"route":"%s","backend":%u,"render":[%u,%u],"output":[%u,%u],)"
 				        R"("jitter":[%.8g,%.8g],"mv":[%.5g,%.5g],"pre":%.7g,"ms":%.4f,"reset":%u,"flags":%u,"early_guides":%d,)"
 				        R"("camera":[%.6g,%.6g,%.6g],"live_cam":%d,)"
@@ -6210,7 +6224,7 @@ PssrBridge::Mode PssrMode() {
 bool PssrSession() {
 	// Exclusivity is decided before any TAA work can be armed. This flag
 	// never enables Trinity or changes a title preset.
-	return PssrMode() == PssrBridge::Mode::HlxHdr && Loader::SystemContentIsTrinityMode() &&
+	return PssrMode() == PssrBridge::Mode::HlxHdr && (Loader::SystemContentIsTrinityMode() || Loader::GtaPssr::Enabled()) &&
 	       VerifiedGtaGuideTitle() && Prof().sha256 == GtaLiveRender::kSelfSha256;
 }
 struct PssrState {
@@ -6238,7 +6252,7 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	}
 	auto s = std::make_shared<Snapshot>();
 	s->id = id;
-	s->source_id = seq;
+	s->source_id = e.dispatch_id ? e.dispatch_id : seq;
 	s->packet = packet;
 	s->stage = kPssrStage;
 	s->pssr_flags = PssrBridge::HlxFlags(r);
@@ -6246,7 +6260,7 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	s->res[kDepth] = {0, PssrBridge::Tex(r.depth), true};
 	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};
 	s->res[kOutput] = {0, PssrBridge::Tex(r.output), true};
-	const Temporal::History next {seq, r.context, r.width, r.height, MonoSec()};
+	const Temporal::History next {s->source_id, r.context, r.width, r.height, MonoSec()};
 	const bool reset = g_pssr.history.Reset(next, (r.flags & Libs::Graphics::Pssr::kReset) ||
 	                                                 e.context_generation != g_pssr.context_generation);
 	SetField<float>(*s, 0x6e8, r.jitter[0]);
@@ -6281,6 +6295,52 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	return nullptr;
 }
 
+// Diagnostics only. Reuse pack.s through the original descriptor. Inspect
+// both outputs only after the post-unpack barrier, before the reader retires.
+void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx) {
+	const uint64_t base = kControlSize + (out->retire_id % kSlots) * kSampleStride;
+	const auto sample = [&](unsigned i, const ShaderTextureResource& image, unsigned n) {
+		const Region plane {0, 16u * n * n, n, n, 16, n, 77};
+		const uint64_t table = base + 6144 + i * 64;
+		WriteTableAt(table, image, plane, g_dev.control.va + base + i * 1024);
+		EmitDispatch(i < 4 ? out->before : out->inspect, kCodePack, table, plane, n, n, false);
+	};
+	sample(0, PssrBridge::Tex(r.input), 8);
+	sample(1, PssrBridge::Tex(r.depth), 8);
+	sample(2, PssrBridge::Tex(r.motion), 8);
+	sample(3, PssrBridge::Tex(r.exposure), 1);
+	sample(4, PssrBridge::Tex(r.output), 8);
+	if (hlx) sample(5, g_dev.hlx[kOutput], 8);
+}
+
+void ReadPssrSamples(uint64_t id, bool hlx) {
+	const uint64_t slot = id % kSlots;
+	float planes[6][64][4];
+	std::memcpy(planes, g_dev.control.cpu + kControlSize + slot * kSampleStride, sizeof(planes));
+	const auto flag = [&](uint64_t off) {
+		return *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + off + slot * 4);
+	};
+	const bool unpack = hlx && flag(kFlags) == 1 && flag(kFailFlags) == 0;
+	unsigned equal = 0, values = 0;
+	float peak = 0;
+	for (unsigned i = 0; i < 64; ++i) {
+		for (unsigned k = 0; k < 3; ++k) {
+			peak = std::max(peak, planes[0][i][k]);
+			if (unpack && planes[4][i][k] == planes[5][i][k]) {
+				++equal;
+				if (planes[4][i][k] != 0) ++values;
+			}
+		}
+	}
+	const auto* x = planes[3][0];
+	LogJson(R"({"event":"pssr_samples","id":%llu,"unpack":%d,"rgb_matches":%u,"nonzero":%u,)"
+	        R"("color":[%.9g,%.9g,%.9g],"peak":%.9g,"depth":%.9g,"motion":[%.9g,%.9g],)"
+	        R"("exposure":[%.9g,%.9g,%.9g,%.9g],"guest":[%.9g,%.9g,%.9g]})",
+	        (unsigned long long)id, unpack, equal, values, planes[0][0][0], planes[0][0][1], planes[0][0][2], peak,
+	        planes[1][0][0], planes[2][0][0], planes[2][0][1], x[0], x[1], x[2], x[3],
+	        planes[4][0][0], planes[4][0][1], planes[4][0][2]);
+}
+
 // A descriptor's shape for the log: no address (only whether it is present), nothing read from guest memory.
 std::string PssrDescribe(const uint32_t (&words)[8]) {
 	const auto t = PssrBridge::Tex(words);
@@ -6297,8 +6357,9 @@ std::string PssrDescribe(const uint32_t (&words)[8]) {
 // Do not allocate KFD memory on the translation thread. The staging
 // textures and helper are still created asynchronously on a valid packet.
 void PreparePssr() {
-	if (PssrMode() == PssrBridge::Mode::HlxHdr && Loader::SystemContentIsTrinityMode()) {
+	if (PssrMode() == PssrBridge::Mode::HlxHdr && (Loader::SystemContentIsTrinityMode() || Loader::GtaPssr::Enabled())) {
 		g_pssr.ready = EnsureControl();
+		if (Loader::GtaPssr::Enabled()) LogJson(R"({"event":"pssr_control","ready":%d})", g_pssr.ready);
 	}
 }
 
@@ -6310,7 +6371,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	Pssr::Extension        e {};
 	bool                   has_ext = false;
 	const bool             parsed  = Pssr::ParsePacket(body, count, &r, &e, &has_ext);
-	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier);
+	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier, {}, Loader::GtaPssr::Enabled());
 	const bool temporal = mode == PssrBridge::Mode::HlxHdr;
 	std::lock_guard lock(g_pssr.m);
 	const uint64_t  seq = ++g_pssr.seen;
@@ -6371,13 +6432,20 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		if (temporal) std::fprintf(stderr, "[native PSSR] no safe output for packet %llu (%s)\n",
 		                           static_cast<unsigned long long>(seq), reason);
 	}
+	if (Loader::GtaPssr::Enabled() && (hlx || linear)) {
+		if (PssrSamples() && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
+		out->dispatch_id = e.dispatch_id;
+		out->output_va = PssrBridge::Tex(r.output).Base40();
+		LogJson(R"({"event":"pssr_boundary","source":%u,"id":%llu,"hlx":%d,"output":"0x%llx"})",
+		        e.dispatch_id, (unsigned long long)out->retire_id, hlx, (unsigned long long)out->output_va);
+	}
 	const uint64_t action = hlx ? 2 : linear ? 1 : 0;
-	if (g_pssr.gate.Take(PssrBridge::Kind(r, has_ext ? &e : nullptr, v) ^ (action << 62u))) {
+	if (Loader::GtaPssr::Enabled() || g_pssr.gate.Take(PssrBridge::Kind(r, has_ext ? &e : nullptr, v) ^ (action << 62u))) {
 		if (temporal && linear && Common::QuietPlay() && !UpscalerDiagnosticsWanted()) {
 			std::fprintf(stderr, "[native PSSR] packet %llu using spatial fallback (%s)\n",
 			             static_cast<unsigned long long>(seq), reason);
 		}
-		LogJson("{\"event\":\"pssr_packet\",\"mode\":\"%s\",\"seq\":%llu,\"version\":%d,\"source\":%u,\"ring\":\"%s\",\"render\":[%u,%u],"
+		LogJson("{\"event\":\"pssr_packet\",\"mode\":\"%s\",\"seq\":%llu,\"dispatch\":%u,\"generation\":%u,\"version\":%d,\"source\":%u,\"ring\":\"%s\",\"render\":[%u,%u],"
 		        "\"rect\":[%u,%u],\"flags\":%u,\"title_flags\":%u,\"present\":%u,\"issues\":%u,\"jitter\":[%.5f,%.5f],"
 		        "\"motion_scale\":[%.5g,%.5g],\"pre_exposure\":%.6g,\"depth_range\":[%.6g,%.6g],\"motion_offset\":[%.5g,%.5g],"
 		        "\"motion_gamma\":%.5g,\"sharpness\":%.5g,\"particle_bits\":%u,\"encoding\":%u,\"color_space\":%u,\"context\":[%u,%u],"
@@ -6385,7 +6453,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		        "\"linear_refusals\":%u,\"temporal_refusals\":%u,\"action\":\"%s\",\"reason\":\"%s\",\"counts\":{\"linear\":%llu,\"refused\":%llu},"
 		        "\"jitter_seq\":{\"n\":%u,\"max_abs\":[%.4f,%.4f],\"range\":\"%s\",\"period\":%u,\"distinct\":%u,\"mean\":[%.4f,%.4f],"
 		        "\"phases\":\"%s\"}}",
-		        PssrBridge::ModeName(mode), static_cast<unsigned long long>(seq), has_ext ? 2 : 1, e.source, compute_ring ? "compute" : "gfx",
+		        PssrBridge::ModeName(mode), static_cast<unsigned long long>(seq), e.dispatch_id, e.context_generation, has_ext ? 2 : 1, e.source, compute_ring ? "compute" : "gfx",
 		        r.width, r.height, r.x, r.y, r.flags, e.title_flags, e.present, e.issues, r.jitter[0], r.jitter[1], r.motion_scale[0],
 		        r.motion_scale[1], r.pre_exposure, e.depth_range[0], e.depth_range[1], e.motion_offset[0], e.motion_offset[1],
 		        e.motion_gamma, e.sharpness, e.particle_bits, e.encoding, e.color_space, e.context_width, e.context_height,
@@ -8224,6 +8292,10 @@ void BoundarySubmitted(uint64_t id, int fence_fd) {
 void OutputComplete(uint64_t id, bool reached) {
 	std::lock_guard lock(g_mutex);
 	auto& reader = g_pssr_readers[id % kSlots];
+	if (Loader::GtaPssr::Enabled()) {
+		LogJson(R"({"event":"pssr_output_eop","id":%llu,"reached":%d,"hlx":%d})", (unsigned long long)id, reached, reader == id);
+		if (reached && PssrSamples() && g_dev.control.size > kControlSize) ReadPssrSamples(id, reader == id);
+	}
 	if (reader == id && reached) reader = 0;
 	auto& spatial = g_pssr_spatial[id % kSlots];
 	if (spatial == id && reached) spatial = 0;
