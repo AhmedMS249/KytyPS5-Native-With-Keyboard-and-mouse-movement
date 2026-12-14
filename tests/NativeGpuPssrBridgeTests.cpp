@@ -234,6 +234,78 @@ void TestHlxContract() {
 	Check(h.Reset({3,4,1920,1080,2.033}, false) && h.Reset({2,5,1920,1080,2.033}, false), "gap or new owner");
 	Check(h.Reset({2,4,2560,1440,2.033}, false) && h.Reset({2,4,1920,1080,2.5}, false), "resize or pause");
 	Check(std::fabs(h.FrameMs(next.time) - 33.0) < .001, "elapsed milliseconds");
+
+	// GTA VI per-frame R8 reactive/particle mask contract ([2, 336]).
+	Packet m = Gta1080();
+	SetTexture(m.r.output, 2560, 1440, kRgba16f, 0x100000000ull);
+	uint32_t mask_t[8] {};
+	SetTexture(mask_t, 2560, 1440, kR8, 0x500000000ull, 27);
+	auto mask_ok = [&] {
+		return T::GtaMaskView(Tex(mask_t), Tex(m.r.input), Tex(m.r.depth), Tex(m.r.motion), Tex(m.r.output), 2560, 1440);
+	};
+	Check(mask_ok(), "valid GTA VI R8 reactive mask");
+	uint32_t bad_mask[8] {};
+	SetTexture(bad_mask, 2560, 1440, kRgba8, 0x500000000ull, 27);
+	Check(!T::GtaMaskView(Tex(bad_mask), Tex(m.r.input), Tex(m.r.depth), Tex(m.r.motion), Tex(m.r.output), 2560, 1440), "mask must be R8");
+	SetTexture(bad_mask, 1920, 1080, kR8, 0x500000000ull, 27);
+	Check(!T::GtaMaskView(Tex(bad_mask), Tex(m.r.input), Tex(m.r.depth), Tex(m.r.motion), Tex(m.r.output), 2560, 1440), "mask must match render size");
+	SetTexture(bad_mask, 2560, 1440, kR8, 0x200000000ull, 27);
+	Check(!T::GtaMaskView(Tex(bad_mask), Tex(m.r.input), Tex(m.r.depth), Tex(m.r.motion), Tex(m.r.output), 2560, 1440), "mask must not alias color");
+	SetTexture(bad_mask, 2560, 1440, kR8, 0x100000000ull, 27);
+	Check(!T::GtaMaskView(Tex(bad_mask), Tex(m.r.input), Tex(m.r.depth), Tex(m.r.motion), Tex(m.r.output), 2560, 1440), "mask must not alias output");
+	SetTexture(bad_mask, 2560, 1440, kR8, 0x500000000ull, 27);
+	bad_mask[3] ^= 1u; // wrong DstSelX
+	Check(!T::GtaMaskView(Tex(bad_mask), Tex(m.r.input), Tex(m.r.depth), Tex(m.r.motion), Tex(m.r.output), 2560, 1440), "mask must read X from R");
+
+	// Live reversed-Z projection matrix extraction (exact values captured from GTA VI TAA block [2, 656, 0] dw 16..31).
+	float gta_proj[16] {};
+	gta_proj[0]  = 3.515013f;      // m00 = cot(fovY/2) / (16/9)
+	gta_proj[5]  = 6.248912f;      // m11 = cot(fovY/2)
+	gta_proj[8]  = 0.0001953125f;  // m20 = jitter X
+	gta_proj[9]  = 0.0002400548f;  // m21 = jitter Y
+	gta_proj[10] = 1.500023e-05f;  // m22 = near / (far - near)
+	gta_proj[11] = -1.0f;          // m23 = -1 (RH)
+	gta_proj[14] = 0.1500023f;     // m32 = near * far / (far - near)
+	T::CameraPlanes cam {};
+	Check(T::ExtractReversedZCamera(gta_proj, 1920, 1080, &cam), "extracts live GTA VI projection");
+	Check(!cam.infinite && std::fabs(cam.near_plane - 0.15f) < 1e-4f, "exact 0.15 m near plane");
+	Check(std::fabs(cam.far_plane - 10000.0f) < 1.0f, "exact 10000 m far plane");
+	Check(std::fabs(cam.fov_y - 2.0f * std::atan(1.0f / 6.248912f)) < 1e-5f, "exact vertical FOV");
+
+	float out_near = 0, out_far = 0, out_fov = 0;
+	T::ApplyCameraPlanes(cam, T::kInverted | T::kInfinite | T::kDynamic, &out_near, &out_far, &out_fov);
+	Check(out_near == 1e30f && std::fabs(out_far - 0.15f) < 1e-4f && std::fabs(out_fov - cam.fov_y) < 1e-6f,
+	      "reversed-infinite convention sets near=1e30, far=near_plane");
+	T::ApplyCameraPlanes(cam, T::kInverted | T::kDynamic, &out_near, &out_far, &out_fov);
+	Check(std::fabs(out_near - 10000.0f) < 1.0f && std::fabs(out_far - 0.15f) < 1e-4f,
+	      "reversed-finite convention sets near=far_plane, far=near_plane");
+	T::ApplyCameraPlanes(cam, T::kDynamic, &out_near, &out_far, &out_fov);
+	Check(std::fabs(out_near - 0.15f) < 1e-4f && std::fabs(out_far - 10000.0f) < 1.0f,
+	      "forward-finite convention preserves near/far");
+
+	// Infinite reversed-Z projection (m22 = 0, m32 = near).
+	float inf_proj[16] {};
+	inf_proj[0] = 0.9f; inf_proj[5] = 1.6f; inf_proj[10] = 0.0f; inf_proj[11] = -1.0f; inf_proj[14] = 0.25f;
+	Check(T::ExtractReversedZCamera(inf_proj, 1920, 1080, &cam) && cam.infinite && std::fabs(cam.near_plane - 0.25f) < 1e-5f,
+	      "infinite reversed-Z extraction");
+
+	// Reject malformed / non-projection matrices.
+	float bad_proj[16];
+	std::memcpy(bad_proj, gta_proj, sizeof(bad_proj));
+	bad_proj[11] = 1.0f;
+	Check(!T::ExtractReversedZCamera(bad_proj, 1920, 1080, &cam), "rejects non-RH m23");
+	std::memcpy(bad_proj, gta_proj, sizeof(bad_proj));
+	bad_proj[15] = 1.0f;
+	Check(!T::ExtractReversedZCamera(bad_proj, 1920, 1080, &cam), "rejects non-zero m33 (ortho/identity)");
+	std::memcpy(bad_proj, gta_proj, sizeof(bad_proj));
+	bad_proj[0] = 6.248912f; // aspect 1.0 instead of 16:9
+	Check(!T::ExtractReversedZCamera(bad_proj, 1920, 1080, &cam), "rejects aspect ratio mismatch");
+	std::memcpy(bad_proj, gta_proj, sizeof(bad_proj));
+	bad_proj[14] = -0.15f;
+	Check(!T::ExtractReversedZCamera(bad_proj, 1920, 1080, &cam), "rejects negative m32");
+	std::memcpy(bad_proj, gta_proj, sizeof(bad_proj));
+	bad_proj[5] = NAN;
+	Check(!T::ExtractReversedZCamera(bad_proj, 1920, 1080, &cam), "rejects NaN");
 }
 
 void TestModeAndLogGate() {

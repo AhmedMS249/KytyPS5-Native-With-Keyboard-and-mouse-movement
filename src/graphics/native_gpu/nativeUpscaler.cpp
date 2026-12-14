@@ -132,7 +132,8 @@ struct Snapshot {
 	uint64_t                   generation = 0;
 	uint32_t                   pssr_flags = 0;
 	uint32_t                   capture = 0;
-	bool                       predicted = false, reused = false, early_guides = false, filtered = false;
+	bool                       predicted = false, reused = false, early_guides = false, filtered = false, live_camera = false;
+	Temporal::CameraPlanes     camera {};
 	Resource                   raster_history; // second MRT, kept current for native-TAA fallback
 	std::array<uint64_t, 4>    job_packets {}; // each verified job's DISPATCH_DIRECT in the guest command buffer
 	int                        use_hlx = -1;   // decided once, at the first translated job: 1 HLX replaces FSR3
@@ -3352,11 +3353,13 @@ void Worker() {
 			if (ImageProbeWanted() && s->source_id && (s->stage == 5 || s->stage == kPssrStage)) {
 				LogJson(R"({"event":"temporal_done","id":%llu,"source":%llu,"route":"%s","backend":%u,"render":[%u,%u],"output":[%u,%u],)"
 				        R"("jitter":[%.8g,%.8g],"mv":[%.5g,%.5g],"pre":%.7g,"ms":%.4f,"reset":%u,"flags":%u,"early_guides":%d,)"
+				        R"("camera":[%.6g,%.6g,%.6g],"live_cam":%d,)"
 				        R"("predicted":%d,"reused":%d,"mask":%d,"filtered":%d,"prepared":%d,"early_release":%d,"ok":%d,)"
 				        R"("gpu_ms":%.4f,"gpu_total_ms":%.4f,"gpu_sample":%d,"rt_ms":%.4f})",
 				        static_cast<unsigned long long>(f.id), static_cast<unsigned long long>(s->source_id),
 				        s->stage == 5 ? "composite" : "pssr", f.backend, f.rw, f.rh, f.ow, f.oh, f.jitter[0], f.jitter[1],
 				        f.mv_scale[0], f.mv_scale[1], f.pre_exposure, f.frame_ms, unsigned(f.reset), g_layout_flags.load(), s->early_guides,
+				        f.camera_near, f.camera_far, f.fov_y, s->live_camera ? 1 : 0,
 				        s->predicted, s->reused, s->res[kReactive].present, s->filtered, prepared, released_early, ok, d.gpu_ms_hlx,
 				        d.gpu_ms_total, d.gpu_ts_end > d.gpu_ts_begin, rt);
 			}
@@ -4986,8 +4989,8 @@ void ProbeExposure(const uint32_t* ud, uint32_t ud_have, uint64_t index, uint32_
 }
 // Every TAA invocation (KYTY_GTA_IMAGE_PROBE): the eight bindings' descriptors from the title's own table, compared
 // with the previous invocation's. A ping-pong history shows history_read == the previous history_write; the R8 image at
-// [2,336] (KYTY_GTA_TAA_MASK feeds it as reactive/bias; its meaning is not proven) shows whether it is one stable image,
-// the TAA's previous write (then it is history state, not a per-frame mask) or another binding. Read-only.
+// [2,336] (KYTY_GTA_TAA_MASK feeds it as reactive/bias; verified from captured planes as GTA VI's per-frame reactive
+// particle mask) shows whether it stays one stable image distinct from TAA history writes. Read-only.
 void ProbeBindings(const uint32_t* ud, uint32_t ud_have, uint32_t w, uint32_t h) {
 	if (!ImageProbeWanted()) return;
 	std::array<ShaderTextureResource, 8> t {};
@@ -5681,7 +5684,10 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			uint32_t two[2] {};
 			if (TryRead(table + g_cal.jitter_path.offs[0], two, 8) == 8) {
 				const uint64_t block = ((static_cast<uint64_t>(two[0]) | (static_cast<uint64_t>(two[1]) << 32u)) & 0xffffffffffffull) + g_cal.jitter_path.offs[1];
-				prefetch.Add(block + jlo * 4u, (jhi - jlo + 1u) * 4u);
+				const bool     proj  = P.taa_composite_table && StrictTemporal() && jlo >= 16u && jhi <= 31u;
+				const uint32_t blo   = proj ? 16u : jlo;
+				const uint32_t bhi   = proj ? 31u : jhi;
+				prefetch.Add(block + blo * 4u, (bhi - blo + 1u) * 4u);
 			}
 		} else if (prefetched && cal && g_cal.jitter_buffer) {
 			// a buffer descriptor (V#) at the path, the floats at its base: both into the cache
@@ -5782,15 +5788,18 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
         path.offs = {336};
         auto& mask = s.res[kReactive];
         uint64_t at = 0;
-        // Never reuse a previous frame mask. It is an optional history-control signal, not a proven alpha mask.
-        if (ReadPath(ud, ud_have, path, mask.t.fields, 32, &at) &&
-            Plain2D(mask.t) && static_cast<uint32_t>(mask.t.Format()) == 1u &&
-            mask.t.Base40() != 0 && mask.t.Width5() == s.res[kColor].t.Width5() &&
-            mask.t.Height5() == s.res[kColor].t.Height5() &&
-            mask.t.Base40() != s.res[kColor].t.Base40() &&
-            mask.t.Base40() != s.res[kDepth].t.Base40() &&
-            mask.t.Base40() != s.res[kMotion].t.Base40() &&
-            mask.t.Base40() != s.res[kOutput].t.Base40()) {
+        // Never reuse a previous frame mask. Verified from captured planes as GTA VI's per-frame R8 reactive/particle mask.
+        const uint32_t mw = s.res[kColor].t.Width5() + 1u, mh = s.res[kColor].t.Height5() + 1u;
+        const bool ok = ReadPath(ud, ud_have, path, mask.t.fields, 32, &at) &&
+                        (strict ? Temporal::GtaMaskView(mask.t, s.res[kColor].t, s.res[kDepth].t, s.res[kMotion].t, s.res[kOutput].t, mw, mh)
+                                : (Plain2D(mask.t) && static_cast<uint32_t>(mask.t.Format()) == 1u &&
+                                   mask.t.Base40() != 0 && mask.t.Width5() == s.res[kColor].t.Width5() &&
+                                   mask.t.Height5() == s.res[kColor].t.Height5() &&
+                                   mask.t.Base40() != s.res[kColor].t.Base40() &&
+                                   mask.t.Base40() != s.res[kDepth].t.Base40() &&
+                                   mask.t.Base40() != s.res[kMotion].t.Base40() &&
+                                   mask.t.Base40() != s.res[kOutput].t.Base40()));
+        if (ok) {
             mask.handle = at;
             mask.present = true;
         }
@@ -5910,6 +5919,17 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			LogJson(R"({"event":"temporal_reject","source":%llu,"why":"inputs"})", static_cast<unsigned long long>(taa_index));
 			return;
 		}
+		if (!g_cal.jitter_buffer && g_cal.jitter_path.offs.size() == 2 &&
+		    g_cal.jitter_dword >= 16u && g_cal.jitter_dword <= 31u &&
+		    g_cal.jitter_dword_y >= 16u && g_cal.jitter_dword_y <= 31u) {
+			uint64_t proj_base = 0;
+			float    proj[16] {};
+			if (ResolvePath(ud, ud_have, g_cal.jitter_path, &proj_base) &&
+			    TryRead(proj_base + 16u * 4u, proj, sizeof(proj)) == sizeof(proj) &&
+			    Temporal::ExtractReversedZCamera(proj, rw, rh, &s.camera)) {
+				s.live_camera = true;
+			}
+		}
 	}
 	if (P.taa_composite_table && calibrated) {
 		ProbeJitter(jx, jy, rw, rh, read_j);               // (KYTY_GTA_IMAGE_PROBE only)
@@ -5929,9 +5949,15 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	SetField<float>(s, 0x710, dt > 0.001 && dt < 0.1 ? static_cast<float>(dt * 1e3) : 16.6667f);
 	SetField<float>(s, 0x714, 1.0f);   // pre-exposure
 	SetField<uint8_t>(s, 0x718, dt == 0 || dt > 0.5 ? 1 : 0); // a first frame or a pause: new history
-	SetField<float>(s, 0x71c, P.taa_near);
-	SetField<float>(s, 0x720, P.taa_far);
-	SetField<float>(s, 0x724, P.taa_fov);
+	float cam_near = P.taa_near, cam_far = P.taa_far, cam_fov = P.taa_fov;
+	if (s.live_camera) {
+		uint32_t cam_flags = g_layout_flags.load(std::memory_order_acquire);
+		if (cam_flags == 0) CalibratedHlxFlags(&cam_flags);
+		Temporal::ApplyCameraPlanes(s.camera, cam_flags, &cam_near, &cam_far, &cam_fov);
+	}
+	SetField<float>(s, 0x71c, cam_near);
+	SetField<float>(s, 0x720, cam_far);
+	SetField<float>(s, 0x724, cam_fov);
 	SetField<float>(s, 0x728, 1.0f);
 	SetField<float>(s, 0x72c, scale);  // (HLX output -> the title's output; copy4_scale.s)
 	std::lock_guard guard(g_mutex);
@@ -7611,11 +7637,19 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		const bool reset = StrictTemporal() ? history.Reset(next, frame.Field<uint8_t>(0x718) != 0) : elapsed == 0 || elapsed > 0.1;
 		SetField<uint8_t>(frame, 0x718, reset ? 1 : 0);
 		if (StrictTemporal() && CompositeLdr()) {
-			// The calibrated guides are device Z, reversed with an infinite far
-			// plane. Match the helper's reversed defaults instead of overriding
-			// them with the generic title profile's forward-Z placeholders.
+			// Apply live projection camera planes when extracted from the TAA constant block; otherwise match the
+			// helper's reversed-infinite defaults instead of the generic title profile's forward-Z placeholders.
 			SetField<float>(frame, 0x714, 1.0f);
-			if ((g_layout_flags.load() & 0x18u) == 0x18u) {
+			const uint32_t flags = g_layout_flags.load(std::memory_order_acquire);
+			if (frame.live_camera) {
+				float cam_near = frame.Field<float>(0x71c);
+				float cam_far  = frame.Field<float>(0x720);
+				float cam_fov  = frame.Field<float>(0x724);
+				Temporal::ApplyCameraPlanes(frame.camera, flags, &cam_near, &cam_far, &cam_fov);
+				SetField<float>(frame, 0x71c, cam_near);
+				SetField<float>(frame, 0x720, cam_far);
+				SetField<float>(frame, 0x724, cam_fov);
+			} else if ((flags & 0x18u) == 0x18u) {
 				SetField<float>(frame, 0x71c, 1e30f);
 				SetField<float>(frame, 0x720, 0.1f);
 			}
