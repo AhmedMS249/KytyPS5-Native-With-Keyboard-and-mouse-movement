@@ -416,6 +416,68 @@ void TestComputeCuClampNeverEmpty() {
 	Check(seen, "the SET_SH_REG passes through");
 }
 
+void TestGeometryCuMask() {
+	// SET_SH_REG of SPI_SHADER_PGM_RSRC3_GS: CU_EN ANDed, the other fields kept; RSRC3_PS untouched.
+	{
+		Pm4Translator t;
+		t.SetGeometryCuMask(0x003fu);
+		std::vector<uint32_t> dcb;
+		Append(dcb, IT_SET_SH_REG, {Pm4Translator::kShRsrc3Gs, 0x0123ffffu}, false);
+		Append(dcb, IT_SET_SH_REG, {0x007u, 0x0000ffffu}, false); // RSRC3_PS
+		auto r  = t.Translate(dcb);
+		bool gs = false;
+		bool ps = false;
+		for (const auto& p: Decode(r.ib)) {
+			if (p.op == IT_SET_SH_REG && p.body.size() == 2 && p.body[0] == Pm4Translator::kShRsrc3Gs) {
+				gs = true;
+				Check(p.body[1] == 0x0123003fu, "RSRC3_GS CU_EN ANDed with the geometry mask, WAVE_LIMIT and the rest kept");
+			}
+			if (p.op == IT_SET_SH_REG && p.body.size() == 2 && p.body[0] == 0x007u) {
+				ps = true;
+				Check(p.body[1] == 0x0000ffffu, "RSRC3_PS untouched");
+			}
+		}
+		Check(r.ok && gs && ps, "both SET_SH_REGs pass through");
+	}
+	// A CU_EN naming only CUs outside the mask gets the mask, not none; without a mask the value goes as written.
+	{
+		Pm4Translator t;
+		t.SetGeometryCuMask(0x003fu);
+		std::vector<uint32_t> dcb;
+		Append(dcb, IT_SET_SH_REG, {Pm4Translator::kShRsrc3Gs, 0x0000ff00u}, false);
+		bool seen = false;
+		for (const auto& p: Decode(t.Translate(dcb).ib)) {
+			if (p.op == IT_SET_SH_REG && p.body.size() == 2 && p.body[0] == Pm4Translator::kShRsrc3Gs) {
+				seen = true;
+				Check(p.body[1] == 0x0000003fu, "a CU_EN outside the mask gets the mask's CUs");
+			}
+		}
+		Check(seen, "RSRC3_GS passes through");
+		Pm4Translator plain;
+		Check(plain.PatchSh(Pm4Translator::kShRsrc3Gs, 0x0000ffffu) == 0x0000ffffu, "no mask: RSRC3_GS as written");
+	}
+	// A SET_SH_REG_INDIRECT table (libSceAgc's shader state) holding RSRC3_GS is patched too, not run as written.
+	{
+		Pm4Translator t;
+		t.SetTranslateFast(true);
+		t.SetGeometryCuMask(0x003fu);
+		std::vector<uint32_t> pairs = {Pm4Translator::kShRsrc3Gs, 0x0000ffffu, 0x089u, 0x12345678u};
+		std::vector<uint32_t> dcb;
+		AppendIndirect(dcb, IT_SET_SH_REG_INDIRECT, pairs);
+		auto r = t.Translate(dcb);
+		Check(r.ok && r.stats.loads_verbatim == 0, "a table with RSRC3_GS is not run as written under a geometry mask");
+		bool seen = false;
+		for (const auto& p: Decode(r.ib)) {
+			if (p.op == IT_SET_SH_REG && p.body.size() >= 2 && p.body[0] <= Pm4Translator::kShRsrc3Gs &&
+			    p.body[0] + p.body.size() - 1 > Pm4Translator::kShRsrc3Gs) {
+				seen = true;
+				Check(p.body[1 + Pm4Translator::kShRsrc3Gs - p.body[0]] == 0x0000003fu, "the table's RSRC3_GS is ANDed");
+			}
+		}
+		Check(seen, "the table's RSRC3_GS reaches the IB");
+	}
+}
+
 void TestUconfigWhitelist() {
 	Pm4Translator t;
 	// 0x243 (VGT_INDEX_TYPE) is allowed; 0x300 is not.
@@ -6120,11 +6182,14 @@ void TestCondExecRecount() {
 	cond_exec(past, 100);
 	past.insert(past.end(), after.begin(), after.end());
 	Check(!t.Translate(past).ok, "a range past the buffer refuses");
-	std::vector<uint32_t> split; // a wait no write satisfies: the IB would be cut inside the range
+	std::vector<uint32_t> split; // a wait no write satisfies: with the rule off the IB is cut inside the range
 	cond_exec(split, 7);
 	AppendWait(split, wait_b, 1);
 	split.insert(split.end(), after.begin(), after.end());
-	Check(!t.Translate(split).ok, "a segment cut inside the range refuses");
+	t.SetCondWaitsNative(false);
+	Check(!t.Translate(split).ok, "a segment cut inside the range refuses with the COND_EXEC rule off");
+	t.SetCondWaitsNative(true);
+	Check(t.Translate(split).ok, "a wait inside the range stays on the GPU");
 }
 
 // A title's COND_EXEC over a draw with its own context (as a title writes it with libSceAgc): a push then clear, the draw's
@@ -7865,6 +7930,7 @@ void RunAllCases() {
 	TestIndirectShComputeBit();
 	TestComputeCuClamp();
 	TestComputeCuClampNeverEmpty();
+	TestGeometryCuMask();
 	TestRegisterRangeIdentity();
 	TestUconfigWhitelist();
 	TestUconfigProbed();

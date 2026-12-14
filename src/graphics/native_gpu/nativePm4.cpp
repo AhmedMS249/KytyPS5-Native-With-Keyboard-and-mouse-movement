@@ -3737,7 +3737,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		       (m_depth_mode != DepthDebugMode::NoHtile || (!contains(base, count, kDbZInfo) && !contains(base, count, kDbStencilInfo)));
 	};
 	auto sh_identity = [&](uint32_t base, uint32_t count) {
-		return (m_cu_clamp[0] == 0 || !contains(base, count, 0x216u)) &&
+		return (m_gs_cu_mask == 0 || !contains(base, count, kShRsrc3Gs)) &&
+		       (m_cu_clamp[0] == 0 || !contains(base, count, 0x216u)) &&
 		       (m_cu_clamp[1] == 0 || !contains(base, count, 0x217u)) &&
 		       (m_cu_clamp[2] == 0 || !contains(base, count, 0x219u)) &&
 		       (m_cu_clamp[3] == 0 || !contains(base, count, 0x21au));
@@ -5878,6 +5879,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			if (!reads_memory && plan == LabelOracle::Plan::Native) {
 				plan = met ? LabelOracle::Plan::Met : LabelOracle::Plan::Split;
 			}
+			// Opt-in: preserve a title memory wait within COND_EXEC on the GPU.
+			// Never turn a constant comparison into a GPU wait.
+			if (m_cond_waits_native && reads_memory && cond.active && plan == LabelOracle::Plan::Split && m_native_waits &&
+			    label_gpu(addr, wide ? 8u : 4u)) {
+				plan = LabelOracle::Plan::Native;
+				NoteOnce(120, "guest WAIT_REG_MEM inside COND_EXEC kept on the GPU (opt-in)");
+			}
 			if (plan == LabelOracle::Plan::Native && !m_native_waits) {
 				plan = LabelOracle::Plan::Met;
 			}
@@ -6910,7 +6918,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						const uint32_t raw   = pairs[2 * i];
 						const uint32_t value = pairs[2 * i + 1];
 						// No program address, no NOP and no patch (user data mostly): the copy, mark_sh, the writer.
-						if (raw < RegFile::kDense && (kShFlags[raw] & (kShProgram | kShSpecial)) == 0) {
+						if (raw < RegFile::kDense && (kShFlags[raw] & (kShProgram | kShSpecial)) == 0 &&
+						    (raw != kShRsrc3Gs || m_gs_cu_mask == 0)) {
 							if constexpr (fast) {
 								sh.SetDense(raw, value);
 							} else {

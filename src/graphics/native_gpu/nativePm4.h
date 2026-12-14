@@ -1183,9 +1183,21 @@ public:
 		}
 	}
 	void SetCuClampName(const char* name) { m_cu_clamp_name = name; }
+	// SPI_SHADER_PGM_RSRC3_GS (SH 0x087): its CU_EN (bits 15:0) names the CUs of each shader array that geometry
+	// waves (gfx10's NGG primitive shaders run as GS) may launch on.
+	static constexpr uint32_t kShRsrc3Gs = 0x087u;
+	// KYTY_NATIVE_GPU_GS_CUS_PER_SH (nativeShadow, SetGeometryCuMask): RSRC3_GS's CU_EN is ANDed with `mask` (bits 15:0;
+	// 0: left alone), so geometry waves launch on those CUs only; pixel, hull and compute waves keep every CU. A CU_EN
+	// that would be left empty gets `mask` instead (a stage with no CU never finishes).
+	void SetGeometryCuMask(uint32_t mask) { m_gs_cu_mask = mask & 0xffffu; }
+	[[nodiscard]] uint32_t GeometryCuMask() const { return m_gs_cu_mask; }
 	[[nodiscard]] uint32_t PatchSh(uint32_t offset, uint32_t value) const {
 		static constexpr uint32_t kSe[4] = {0x216, 0x217, 0x219, 0x21a};
 		if (offset < 0x215u || offset > kSe[3]) {
+			if (offset == kShRsrc3Gs && m_gs_cu_mask != 0) {
+				const uint32_t en = value & m_gs_cu_mask;
+				return (value & ~0xffffu) | (en != 0 || (value & 0xffffu) == 0 ? en : m_gs_cu_mask);
+			}
 			return value; // every other SH register: one compare per write
 		}
 		NoteCuReg(offset, value);
@@ -1505,6 +1517,8 @@ public:
 	// backend turns it on (KYTY_NATIVE_GPU_WAITS_VERBATIM=0 leaves it off). Off: EmitNativeWait's form (the title's
 	// function, width and engine for 1..6; a barrier or a hold on the CPU for ALWAYS).
 	void SetWaitsVerbatim(bool on) { m_waits_verbatim = on; }
+	// Opt-in: native memory waits within COND_EXEC (Etisare 642e7e36, f7541a16).
+	void SetCondWaitsNative(bool on) { m_cond_waits_native = on; }
 	// DMA_DATA to or from GDS with CP_SYNC, and a CS_PARTIAL_FLUSH before a copy out of GDS, so the
 	// append counters are final and copied before an indirect dispatch reads them (experiment).
 	void SetGdsDmaSync(bool on) { m_gds_dma_sync = on; }
@@ -1628,6 +1642,7 @@ private:
 	bool                         m_drop_refused = false;
 	std::set<uint32_t>           m_dropped_seen;
 	std::array<uint32_t, 4>      m_cu_clamp {};
+	uint32_t                     m_gs_cu_mask = 0; // SetGeometryCuMask
 	const char*                  m_cu_clamp_name = "translator";
 	std::vector<std::pair<uint64_t, uint64_t>> m_display_ranges; // AddDisplayRange
 	uint64_t                     m_display_copy_shader = 0;       // SetDisplayCopies
@@ -1694,6 +1709,7 @@ private:
 	bool                         m_typed_base_elision = false;
 	bool                         m_cp_dma_idle       = true;
 	bool                         m_waits_verbatim    = false;
+	bool                         m_cond_waits_native = false;
 	bool                         m_gds_dma_sync      = false;
 	uint32_t                     m_write_data_native = 0;
 	bool                         m_collect_refs      = true;
