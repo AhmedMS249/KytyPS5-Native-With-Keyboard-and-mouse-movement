@@ -16,7 +16,9 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Loader::GtaPssr {
@@ -69,17 +71,44 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 	}
 	if (stage == Stage::Shared || stage == Stage::Context || stage == Stage::Dispatch)
 		ok = ok && state.Ready();
+	size_t demoted_bytes = 0;
+	{
+		static std::mutex                         scratch_mutex;
+		static std::pair<uint64_t, uint64_t>      shared_range {};
+		static std::pair<uint64_t, uint64_t>      context_range {};
+		std::pair<uint64_t, uint64_t>             demote_list[2] {};
+		size_t                                    demote_count = 0;
+		{
+			std::lock_guard lock(scratch_mutex);
+			if (ok && stage == Stage::Shared) {
+				shared_range = {addr, bytes};
+				demote_list[demote_count++] = shared_range;
+			} else if (ok && stage == Stage::Context) {
+				context_range = {addr, bytes};
+				if (shared_range.second != 0) demote_list[demote_count++] = shared_range;
+				demote_list[demote_count++] = context_range;
+			} else if (stage == Stage::ReleaseContext) {
+				context_range = {};
+			} else if (stage == Stage::ReleaseShared) {
+				shared_range = {};
+			}
+		}
+		if (demote_count != 0) {
+			demoted_bytes = Mem::DemoteUnmappedDirectBlocks(demote_list, demote_count);
+		}
+	}
 	constexpr const char* names[] = {"init",     "shared",          "context",
 	                                 "dispatch", "release_context", "release_shared"};
 	std::fprintf(stderr,
 	             "[pssr-base] %s ok=%d soc=%u mask=%x mode=%u render=%ux%u post=%ux%u "
 	             "display=%ux%u pool=%llu "
-	             "block_MiB=%llu used_MiB=%llu direct_MiB=%llu auto_MiB=%llu mapped_MiB=%llu "
+	             "block_MiB=%llu demoted_MiB=%llu used_MiB=%llu direct_MiB=%llu auto_MiB=%llu mapped_MiB=%llu "
 	             "budget_MiB=%llu\n",
 	             names[static_cast<unsigned>(stage)], ok, state.soc, state.support, state.mode,
 	             state.render_w, state.render_h, state.post_w, state.post_h, state.display_w,
 	             state.display_h, (unsigned long long)state.pages,
-	             (unsigned long long)(bytes >> 20), (unsigned long long)(used >> 20),
+	             (unsigned long long)(bytes >> 20), (unsigned long long)(demoted_bytes >> 20),
+	             (unsigned long long)(used >> 20),
 	             (unsigned long long)(stats.direct_allocated >> 20),
 	             (unsigned long long)(stats.automatic_allocated >> 20),
 	             (unsigned long long)(stats.direct_mapped >> 20),

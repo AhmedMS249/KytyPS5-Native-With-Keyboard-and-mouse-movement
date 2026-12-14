@@ -1314,6 +1314,8 @@ bool InitDevice(const Snapshot& s) {
 	} else if (GetMode() == Mode::Hlx) {
 		const auto backend = static_cast<UpscalerKind>(g_upscaler.load());
 		const bool warm_dlss = s.stage != kPssrStage && fixed && Prof().taa_startup_presets && backend == UpscalerKind::HlxDlss;
+		// Reclaim any idle, wholly-free AMM blocks before spawning the external helper (~550 MiB GTT).
+		Libs::LibKernel::Memory::DemoteUnusedAutomaticBlocks(true);
 		if (CropDirectory() && StrictTemporal() && !s.pssr_flags && !g_crops.cpu && !g_crops.Create(kCropBytes, false)) {
 			LogJson(R"({"event":"temporal_crop","error":"allocation"})");
 		}
@@ -3182,10 +3184,13 @@ void Worker() {
 			continue;
 		}
 		if (s->stage == kPssrStage && Loader::GtaPssr::Enabled()) {
-			LogJson(R"({"event":"pssr_pack_eop","id":%llu,"source":%llu,"formats":[%u,%u,%u],"exposure_bound":%d,"auto_exposure":%d})",
-			        (unsigned long long)s->id, (unsigned long long)s->source_id, g_dev.region[kColor].format,
-			        g_dev.region[kDepth].format, g_dev.region[kMotion].format, s->res[kExposure].present,
-			        (g_layout_flags.load(std::memory_order_relaxed) & Temporal::kAutoExposure) ? 1 : 0);
+			static std::atomic<bool> logged_first_pack {false};
+			if (PssrSamples() || !logged_first_pack.exchange(true, std::memory_order_relaxed)) {
+				LogJson(R"({"event":"pssr_pack_eop","id":%llu,"source":%llu,"formats":[%u,%u,%u],"exposure_bound":%d,"auto_exposure":%d})",
+				        (unsigned long long)s->id, (unsigned long long)s->source_id, g_dev.region[kColor].format,
+				        g_dev.region[kDepth].format, g_dev.region[kMotion].format, s->res[kExposure].present,
+				        (g_layout_flags.load(std::memory_order_relaxed) & Temporal::kAutoExposure) ? 1 : 0);
+			}
 			if (s->res[kExposure].present) {
 				// The scalar mapping was measured on replicated RGBA. Validate the actual
 				// same-frame source after the pack EOP before letting FSR consume X.
@@ -3399,7 +3404,8 @@ void Worker() {
 				g_early_failed++;
 				LogJson("{\"event\":\"hlx_early_release_failed_frame\",\"invocation\":%llu}", static_cast<unsigned long long>(s->id));
 			}
-			if ((ImageProbeWanted() || Loader::GtaPssr::Enabled()) && s->source_id && (s->stage == 5 || s->stage == kPssrStage)) {
+			if ((ImageProbeWanted() || PssrSamples() || (Loader::GtaPssr::Enabled() && first)) && s->source_id &&
+			    (s->stage == 5 || s->stage == kPssrStage)) {
 				LogJson(R"({"event":"temporal_done","id":%llu,"source":%llu,"route":"%s","backend":%u,"render":[%u,%u],"output":[%u,%u],)"
 				        R"("jitter":[%.8g,%.8g],"mv":[%.5g,%.5g],"pre":%.7g,"ms":%.4f,"reset":%u,"flags":%u,"early_guides":%d,)"
 				        R"("camera":[%.6g,%.6g,%.6g],"live_cam":%d,)"
@@ -6328,8 +6334,10 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 			far_plane = e.depth_range[0];
 			fov = camera.fov_y;
 		}
-		LogJson(R"({"event":"pssr_projection","source":%u,"matched":%d,"jitter":[%.8g,%.8g],"range":[%.8g,%.8g],"fov":%.8g})",
-		        e.dispatch_id, s->live_camera, -960 * p[8], 540 * p[9], camera.near_plane, camera.far_plane, camera.fov_y);
+		if (PssrSamples() || e.dispatch_id == 1) {
+			LogJson(R"({"event":"pssr_projection","source":%u,"matched":%d,"jitter":[%.8g,%.8g],"range":[%.8g,%.8g],"fov":%.8g})",
+			        e.dispatch_id, s->live_camera, -960 * p[8], 540 * p[9], camera.near_plane, camera.far_plane, camera.fov_y);
+		}
 	}
 	SetField<float>(*s, 0x71c, near_plane);
 	SetField<float>(*s, 0x720, far_plane);
@@ -6556,14 +6564,16 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		if ((PssrSamples() || (hlx && PssrExposure())) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
 		out->dispatch_id = e.dispatch_id;
 		out->output_va = PssrBridge::Tex(r.output).Base40();
-		LogJson(R"({"event":"pssr_views","source":%u,"color":"0x%llx","depth":"0x%llx","motion":"0x%llx","exposure":"0x%llx"})",
-		        e.dispatch_id, (unsigned long long)PssrBridge::Tex(r.input).Base40(), (unsigned long long)PssrBridge::Tex(r.depth).Base40(),
-		        (unsigned long long)PssrBridge::Tex(r.motion).Base40(), (unsigned long long)PssrBridge::Tex(r.exposure).Base40());
-		LogJson(R"({"event":"pssr_boundary","source":%u,"id":%llu,"hlx":%d,"output":"0x%llx"})",
-		        e.dispatch_id, (unsigned long long)out->retire_id, hlx, (unsigned long long)out->output_va);
+		if (PssrSamples() || e.dispatch_id == 1) {
+			LogJson(R"({"event":"pssr_views","source":%u,"color":"0x%llx","depth":"0x%llx","motion":"0x%llx","exposure":"0x%llx"})",
+			        e.dispatch_id, (unsigned long long)PssrBridge::Tex(r.input).Base40(), (unsigned long long)PssrBridge::Tex(r.depth).Base40(),
+			        (unsigned long long)PssrBridge::Tex(r.motion).Base40(), (unsigned long long)PssrBridge::Tex(r.exposure).Base40());
+			LogJson(R"({"event":"pssr_boundary","source":%u,"id":%llu,"hlx":%d,"output":"0x%llx"})",
+			        e.dispatch_id, (unsigned long long)out->retire_id, hlx, (unsigned long long)out->output_va);
+		}
 	}
 	const uint64_t action = hlx ? 2 : linear ? 1 : 0;
-	if (Loader::GtaPssr::Enabled() || g_pssr.gate.Take(PssrBridge::Kind(r, has_ext ? &e : nullptr, v) ^ (action << 62u))) {
+	if (PssrSamples() || g_pssr.gate.Take(PssrBridge::Kind(r, has_ext ? &e : nullptr, v) ^ (action << 62u))) {
 		if (temporal && linear && Common::QuietPlay() && !UpscalerDiagnosticsWanted()) {
 			std::fprintf(stderr, "[native PSSR] packet %llu using spatial fallback (%s)\n",
 			             static_cast<unsigned long long>(seq), reason);
@@ -8426,7 +8436,9 @@ void OutputComplete(uint64_t id, bool reached) {
 	std::lock_guard lock(g_mutex);
 	auto& reader = g_pssr_readers[id % kSlots];
 	if (Loader::GtaPssr::Enabled()) {
-		LogJson(R"({"event":"pssr_output_eop","id":%llu,"reached":%d,"hlx":%d})", (unsigned long long)id, reached, reader == id);
+		if (PssrSamples() || !reached) {
+			LogJson(R"({"event":"pssr_output_eop","id":%llu,"reached":%d,"hlx":%d})", (unsigned long long)id, reached, reader == id);
+		}
 		if (reached && PssrSamples() && g_dev.control.size > kControlSize) ReadPssrSamples(id, reader == id);
 	}
 	if (reader == id && reached) reader = 0;

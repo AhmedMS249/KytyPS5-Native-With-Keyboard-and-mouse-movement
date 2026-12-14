@@ -4,7 +4,9 @@
 #include "common/stringUtils.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -14,6 +16,12 @@
 #include <unordered_map>
 #include <utility>
 #include <zarchive/zarchivereader.h>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 // POSIX hosts and MinGW's pthread-backed libstdc++ have cancellable condition waits.
 // MSVC/ClangCL and MinGW's native Win32 threading backend do not use pthread waits.
@@ -44,8 +52,39 @@ namespace {
 
 class ZArchiveReaderBackend final: public ArchiveReader {
 public:
-	explicit ZArchiveReaderBackend(std::unique_ptr<ZArchiveReader> reader)
-	    : m_reader(std::move(reader)) {}
+	explicit ZArchiveReaderBackend(std::unique_ptr<ZArchiveReader> reader, const std::filesystem::path& path)
+	    : m_reader(std::move(reader)) {
+#if defined(__linux__)
+		static const bool dontneed_on = [] {
+			const char* v = std::getenv("KYTY_ZAR_DONTNEED");
+			return v == nullptr || v[0] != '0';
+		}();
+		if (dontneed_on) {
+			struct stat st {};
+			if (::stat(path.c_str(), &st) == 0 && st.st_size >= (256ll << 20u)) {
+				m_cache_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+				if (m_cache_fd >= 0) {
+					static std::once_flag logged;
+					std::call_once(logged, [&] {
+						std::fprintf(stderr, "ZArchiveReaderBackend: %s: bounding page cache (~64 MiB; KYTY_ZAR_DONTNEED=0 disables)\n",
+						             path.filename().string().c_str());
+					});
+				}
+			}
+		}
+#else
+		(void)path;
+#endif
+	}
+
+	~ZArchiveReaderBackend() override {
+#if defined(__linux__)
+		if (m_cache_fd >= 0) {
+			::posix_fadvise(m_cache_fd, 0, 0, POSIX_FADV_DONTNEED);
+			::close(m_cache_fd);
+		}
+#endif
+	}
 
 	std::optional<Entry> Find(std::string_view member) override {
 		const auto node = m_reader->LookUp(member);
@@ -79,16 +118,31 @@ public:
 		// Reader owns its I/O and cache synchronization.
 		Common::DebugCounters::ScopedTimer io_timer(Common::DebugCounters::Counter::ArchiveIoReads,
 		                                            Common::DebugCounters::Counter::ArchiveIoNs);
-		return m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
+		const uint64_t got = m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
+#if defined(__linux__)
+		if (m_cache_fd >= 0 && got != 0) {
+			constexpr uint64_t kEvictEvery = 64ull << 20u;
+			uint64_t           total       = m_read_since_evict.fetch_add(got, std::memory_order_relaxed) + got;
+			if (total >= kEvictEvery &&
+			    m_read_since_evict.compare_exchange_strong(total, 0, std::memory_order_relaxed)) {
+				::posix_fadvise(m_cache_fd, 0, 0, POSIX_FADV_DONTNEED);
+			}
+		}
+#endif
+		return got;
 	}
 
 private:
 	std::unique_ptr<ZArchiveReader> m_reader;
+#if defined(__linux__)
+	int                   m_cache_fd = -1;
+	std::atomic<uint64_t> m_read_since_evict {0};
+#endif
 };
 
 std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
 	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
-	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
+	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader), path) : nullptr;
 }
 
 struct ArchiveFormat {

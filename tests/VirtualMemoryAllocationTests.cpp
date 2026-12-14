@@ -4013,6 +4013,97 @@ void TestAutomaticFastReserveIndex() {
 	            test, fast_hits, reserves, ranges, legacy_ns, fast_ns);
 }
 
+void TestDemotableDirectScratchBlocks() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test       = "DemotableDirectScratchBlocks";
+	constexpr uint64_t block      = 0x200000ull; // 2 MiB synthetic backing block
+	constexpr uint64_t half       = block / 2;
+	constexpr uint64_t page       = 0x4000ull;
+	const uint64_t     direct_end = KernelGetDirectMemorySize();
+
+	// Place a contiguous window of 6 blocks:
+	//   b0: [0, half) non-owned direct + [half, block) owned shared
+	//   b1: wholly owned shared
+	//   b2: [0, half) owned shared + [half, block) owned context
+	//   b3: [0, half) owned context + [half, block) unallocated tail (then optionally another direct alloc)
+	//   b4: automatic pool (must never be eligible even if passed)
+	int64_t other_phys = -1, shared_phys = -1, ctx_phys = -1, auto_phys = -1;
+	CheckOk(test, KernelAllocateDirectMemory(0, static_cast<int64_t>(direct_end), half, block, SceKernelMtypeC, &other_phys),
+	        "alloc non-owned prefix");
+	const uint64_t base_phys = static_cast<uint64_t>(other_phys);
+	Check(test, (base_phys % block) == 0, "expected block-aligned prefix");
+	CheckOk(test,
+	        KernelAllocateDirectMemory(static_cast<int64_t>(base_phys + half), static_cast<int64_t>(base_phys + 3 * block),
+	                                   2 * block, half, SceKernelMtypeC, &shared_phys),
+	        "alloc owned shared");
+	Check(test, static_cast<uint64_t>(shared_phys) == base_phys + half, "shared contiguous after prefix");
+	CheckOk(test,
+	        KernelAllocateDirectMemory(static_cast<int64_t>(base_phys + 2 * block + half),
+	                                   static_cast<int64_t>(base_phys + 4 * block), block, half, SceKernelMtypeC, &ctx_phys),
+	        "alloc owned context");
+	Check(test, static_cast<uint64_t>(ctx_phys) == base_phys + 2 * block + half, "context contiguous after shared");
+	CheckOk(test,
+	        AllocateDirectMemory(static_cast<int64_t>(base_phys + 4 * block), static_cast<int64_t>(base_phys + 5 * block),
+	                             block, block, SceKernelMtypeC, &auto_phys, true),
+	        "alloc automatic block");
+
+	static uint64_t s_base_block = 0;
+	static uint64_t s_res_mask   = 0;
+	s_base_block                 = base_phys / block;
+	s_res_mask                   = 0x1Full; // b0..b4 all resident
+	TestSetAutomaticResidencyHook(block, [](uint64_t b) {
+		if (b < s_base_block || b - s_base_block >= 5) return false;
+		return (s_res_mask & (1ull << (b - s_base_block))) != 0;
+	});
+
+	const std::pair<uint64_t, uint64_t> shared_only[1] {{static_cast<uint64_t>(shared_phys), 2 * block}};
+	std::vector<uint64_t>               blocks;
+	TestCollectDemotableDirectBlocks(shared_only, 1, &blocks);
+	// b0 straddles non-owned prefix; b2 straddles unowned context -> only b1 eligible.
+	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1}, "shared-only should pick only b1");
+
+	const std::pair<uint64_t, uint64_t> both[2] {
+	    {static_cast<uint64_t>(shared_phys), 2 * block},
+	    {static_cast<uint64_t>(ctx_phys), block},
+	};
+	TestCollectDemotableDirectBlocks(both, 2, &blocks);
+	// b1, b2 (straddling shared|context), and b3 (context + unallocated tail) are eligible; b0 still excluded.
+	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1, s_base_block + 2, s_base_block + 3},
+	      "shared+context should pick b1, b2, b3");
+
+	// Mapping even one page inside b2 must disqualify b2 immediately.
+	void* map_addr = nullptr;
+	CheckOk(test, KernelMapDirectMemory(&map_addr, page, SceKernelProtCpuRw, 0, static_cast<int64_t>(base_phys + 2 * block), page),
+	        "map page in b2");
+	TestCollectDemotableDirectBlocks(both, 2, &blocks);
+	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1, s_base_block + 3},
+	      "mapped page in b2 must exclude b2");
+	CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(map_addr), page), "unmap page in b2");
+
+	// An unrelated allocation in the unallocated tail of b3 must disqualify b3.
+	int64_t tail_phys = -1;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(static_cast<int64_t>(base_phys + 3 * block + half),
+	                                   static_cast<int64_t>(base_phys + 4 * block), half, half, SceKernelMtypeC, &tail_phys),
+	        "alloc unrelated tail in b3");
+	TestCollectDemotableDirectBlocks(both, 2, &blocks);
+	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1, s_base_block + 2},
+	      "unrelated tail allocation in b3 must exclude b3");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(tail_phys, half), "release unrelated tail");
+
+	// Passing an Automatic block as owned must never select it.
+	const std::pair<uint64_t, uint64_t> auto_only[1] {{static_cast<uint64_t>(auto_phys), block}};
+	TestCollectDemotableDirectBlocks(auto_only, 1, &blocks);
+	Check(test, blocks.empty(), "automatic allocation must never be selected");
+
+	TestSetAutomaticResidencyHook(0, nullptr);
+	CheckOk(test, KernelCheckedReleaseDirectMemory(auto_phys, block), "release auto block");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(ctx_phys, block), "release context");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(shared_phys, 2 * block), "release shared");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(other_phys, half), "release prefix");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestMemoryPoolReserveInsideReservation() {
 	const char*        test  = "MemoryPoolReserveInsideReservation";
 	constexpr uint64_t len   = SceKernelMemoryPoolReserveLen;
@@ -6386,6 +6477,7 @@ int main(int argc, char** argv) {
 		RunTest(TestAutomaticMemoryFragmentedMap);
 		RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
 		RunTest(TestAutomaticFastReserveIndex);
+		RunTest(TestDemotableDirectScratchBlocks);
 		RunTest(TestFragmentedMemoryPoolBacking);
 		RunTest(TestMemoryPoolMiddleDecommitAndReuse);
 		RunTest(TestMemoryPoolMultiRangeDecommit);
@@ -6551,6 +6643,7 @@ int main(int argc, char** argv) {
 	RunTest(TestAutomaticMemoryFragmentedMap);
 	RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
 	RunTest(TestAutomaticFastReserveIndex);
+	RunTest(TestDemotableDirectScratchBlocks);
 	RunTest(TestMemoryPoolReserveInsideReservation);
 	RunTest(TestMemoryPoolAlignmentContracts);
 	RunTest(TestProsperoSampleMemoryPoolExpandCommit);

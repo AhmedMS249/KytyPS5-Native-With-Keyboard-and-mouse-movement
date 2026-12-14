@@ -8,6 +8,7 @@
 #include "loader/gtaPssr.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include <algorithm>
@@ -920,24 +921,30 @@ int KYTY_SYSV_ABI GetDispatchPackets(Context* context, const CommandSpace* space
 		if (++dispatch_serial == 0) ++dispatch_serial;
 		ext.dispatch_id = dispatch_serial;
 		ext.title_reset = params->reset;
-		const auto shape = [](const uint32_t (&words)[8]) {
-			const auto t = Descriptor(words);
-			char b[128];
-			if (t.IsNull()) return std::string("null");
-			std::snprintf(b, sizeof(b), "[%u,%u,%u,%u,%u,%u]", t.Width5() + 1u, t.Height5() + 1u,
-			              unsigned(t.Format()), unsigned(t.TileMode()), unsigned(t.MetaCompress()), t.DstSelXYZW());
-			return std::string(b);
-		};
-		std::fprintf(stderr, R"({"event":"mfsr2_dispatch","source":%u,"generation":%u,"rect":[%u,%u,%u,%u],)"
-		             R"("jitter":[%.9g,%.9g],"mv":[%.9g,%.9g],"offset":[%.9g,%.9g],"pre":%.9g,"range":[%.9g,%.9g],)"
-		             R"("reset":%u,"flags":%u,"space":%u,"issues":%u,"encoding":%u,"sharpness":%.9g,"bits":%u,)"
-		             R"("out":%s,"color":%s,"depth":%s,"motion":%s,"exposure":%s,"particle":%s})" "\n",
-		             ext.dispatch_id, ext.context_generation, request.x, request.y, request.width, request.height,
-		             request.jitter[0], request.jitter[1], request.motion_scale[0], request.motion_scale[1],
-		             ext.motion_offset[0], ext.motion_offset[1], request.pre_exposure, ext.depth_range[0], ext.depth_range[1],
-		             ext.title_reset, ext.title_flags, ext.color_space, ext.issues, ext.encoding, ext.sharpness, ext.particle_bits,
-		             shape(request.output).c_str(), shape(request.input).c_str(), shape(request.depth).c_str(),
-		             shape(request.motion).c_str(), shape(request.exposure).c_str(), shape(ext.particle_mask).c_str());
+		static const bool trace_pssr = [] {
+			const auto* opt = std::getenv("KYTY_PSSR_TRACE");
+			return opt && std::strcmp(opt, "1") == 0;
+		}();
+		if (trace_pssr || ext.dispatch_id == 1) {
+			const auto shape = [](const uint32_t (&words)[8]) {
+				const auto t = Descriptor(words);
+				char b[128];
+				if (t.IsNull()) return std::string("null");
+				std::snprintf(b, sizeof(b), "[%u,%u,%u,%u,%u,%u]", t.Width5() + 1u, t.Height5() + 1u,
+				              unsigned(t.Format()), unsigned(t.TileMode()), unsigned(t.MetaCompress()), t.DstSelXYZW());
+				return std::string(b);
+			};
+			std::fprintf(stderr, R"({"event":"mfsr2_dispatch","source":%u,"generation":%u,"rect":[%u,%u,%u,%u],)"
+			             R"("jitter":[%.9g,%.9g],"mv":[%.9g,%.9g],"offset":[%.9g,%.9g],"pre":%.9g,"range":[%.9g,%.9g],)"
+			             R"("reset":%u,"flags":%u,"space":%u,"issues":%u,"encoding":%u,"sharpness":%.9g,"bits":%u,)"
+			             R"("out":%s,"color":%s,"depth":%s,"motion":%s,"exposure":%s,"particle":%s})" "\n",
+			             ext.dispatch_id, ext.context_generation, request.x, request.y, request.width, request.height,
+			             request.jitter[0], request.jitter[1], request.motion_scale[0], request.motion_scale[1],
+			             ext.motion_offset[0], ext.motion_offset[1], request.pre_exposure, ext.depth_range[0], ext.depth_range[1],
+			             ext.title_reset, ext.title_flags, ext.color_space, ext.issues, ext.encoding, ext.sharpness, ext.particle_bits,
+			             shape(request.output).c_str(), shape(request.input).c_str(), shape(request.depth).c_str(),
+			             shape(request.motion).c_str(), shape(request.exposure).c_str(), shape(ext.particle_mask).c_str());
+		}
 	}
 	WritePacket(*space, request, ext);
 	return OK;
