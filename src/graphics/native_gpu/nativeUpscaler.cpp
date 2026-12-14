@@ -145,6 +145,9 @@ struct Snapshot {
 	bool                       gated   = true; // false: a guide copy only (no CPU-held gate, nothing to release)
 	bool                       compute_ring = false; // the boundary's ring: early release only makes the gfx ring wait
 	bool                       keep_taa = false; // title constant flag requires keeping TAA this frame (e.g. auxiliary masks)
+	bool                       pssr_cb_sil = false;  // KYTY_PSSR_CB_SIL=1: depth-gated checkerboard silhouette repair in Stage 0 pack
+	bool                       pssr_tonemap = false; // KYTY_PSSR_TONEMAP_BRIDGE=1: reversible perceptual exposure compression (IsHDR=0)
+	ShaderTextureResource      pssr_exposure {};
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // this frame's packed extent per resource
 	std::array<uint8_t, 0x730> p {};
@@ -461,8 +464,13 @@ constexpr uint64_t kCodeGlintTaa = 0x20400; // pre-bloom ranked clamp and exposu
 constexpr uint64_t kPssrTables  = 0x21000; // KYTY_NATIVE_PSSR=linear: scale4_a0 tables, a ring of kPssrTableCount
 constexpr uint32_t kPssrTableCount = 32;    // (128 bytes each; the translator runs at most a few frames ahead)
 constexpr uint64_t kCodePssrEdge = 0x22000;
-constexpr uint64_t kControlSize = 0x23000;
-static_assert(kCodePssrEdge + sizeof(k_upscaler_pssr_edge) <= kControlSize);
+constexpr uint64_t kStageTables  = 0x22800; // KYTY_PSSR_STAGE_DIR: 7 diagnostic pack tables (448 B)
+constexpr uint64_t kCodePssrPack = 0x22A00; // pssr_pack.s: opt-in checkerboard silhouette repair + reversible exposure compression
+constexpr uint64_t kCodePssrTmUnpackA0 = 0x23000; // pssr_tm_unpack_a0.s: exact inverse perceptual unpack (alpha 0)
+constexpr uint64_t kControlSize  = 0x23400;
+static_assert(kCodePssrEdge + sizeof(k_upscaler_pssr_edge) <= kStageTables && kStageTables + 8 * 64 <= kCodePssrPack);
+static_assert(kCodePssrPack + sizeof(k_upscaler_pssr_pack) <= kCodePssrTmUnpackA0 &&
+              kCodePssrTmUnpackA0 + sizeof(k_upscaler_pssr_tm_unpack_a0) <= kControlSize);
 // Six typed 8x8 planes, tables, two timestamps and a sparse luma plane.
 constexpr uint64_t kSampleStride = 16384;
 constexpr uint32_t kLumaW = 60, kLumaH = 33;
@@ -482,6 +490,25 @@ bool PssrAutoExposureFallback() {
 	}();
 	return requested && Loader::GtaPssr::Enabled() && !PssrExposure();
 }
+// Depth-gated Stage 0 checkerboard silhouette repair (targets GTA VI seq=8829 960x1080 sun-shadow dropout).
+// Enabled by default on GTA VI PSSR; opt-out with KYTY_PSSR_CB_SIL=0 for A/B comparison.
+bool PssrCbSilWanted() {
+	static const bool requested = [] {
+		const auto* opt = std::getenv("KYTY_PSSR_CB_SIL");
+		return !opt || std::strcmp(opt, "0") != 0;
+	}();
+	return requested && Loader::GtaPssr::Enabled();
+}
+// Reversible exposed perceptual Reinhard+sqrt bridge for KHL1 PSSR->DLSS (IsHDR=0, using GTA VI's 1x1 exposure T#).
+// Enabled by default on KHL1 PSSR->DLSS when explicit KHL2 exposure and AutoExposure override are absent; opt-out with =0.
+bool PssrTonemapBridgeWanted() {
+	static const bool requested = [] {
+		const auto* opt = std::getenv("KYTY_PSSR_TONEMAP_BRIDGE");
+		return (!opt || std::strcmp(opt, "0") != 0) && !std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS");
+	}();
+	return requested && Loader::GtaPssr::Enabled() && !PssrExposure() && !PssrAutoExposureFallback();
+}
+std::array<std::atomic<bool>, kSlots> g_pssr_slot_tm {};
 bool PssrVerify() { return Loader::GtaPssr::Live(); }
 bool PssrSamples() {
 	static const bool requested = [] {
@@ -650,6 +677,77 @@ void SaveCrops(const Snapshot& s) {
 			}
 		}
 		LogJson(R"({"event":"temporal_crop","id":%llu,"saved":%u})", static_cast<unsigned long long>(id), saved);
+	}).detach();
+}
+
+// Opt-in PSSR 4-stage + input diagnostic capture (KYTY_PSSR_STAGE_DIR + KYTY_PSSR_STAGE_IDS).
+// Inert (zero allocation, zero dispatches) when KYTY_PSSR_STAGE_DIR is unset.
+constexpr uint32_t kStageInW = 1024, kStageInH = 320, kStageOutW = 2048, kStageOutH = 640;
+constexpr uint64_t kStageInPx = uint64_t(kStageInW) * kStageInH, kStageOutPx = uint64_t(kStageOutW) * kStageOutH;
+constexpr std::array<Region, 7> kStageRegions {{
+    {0,                                              8 * kStageInPx,  kStageInW,  kStageInH,  8, kStageInW,  71}, // 0: 1080p HDR input
+    {8 * kStageInPx,                                 4 * kStageInPx,  kStageInW,  kStageInH,  4, kStageInW,  22}, // 1: 1080p depth
+    {12 * kStageInPx,                                4 * kStageInPx,  kStageInW,  kStageInH,  4, kStageInW,  29}, // 2: 1080p motion
+    {16 * kStageInPx,                                8 * kStageOutPx, kStageOutW, kStageOutH, 8, kStageOutW, 71}, // 3: 4K pre-writeback hlx[kOutput]
+    {16 * kStageInPx + 8 * kStageOutPx,              8 * kStageOutPx, kStageOutW, kStageOutH, 8, kStageOutW, 71}, // 4: 4K post-writeback r.output
+    {16 * kStageInPx + 16 * kStageOutPx,             8 * kStageOutPx, kStageOutW, kStageOutH, 8, kStageOutW, 71}, // 5: 4K post-tonemap 2_10_10_10 -> FP16
+    {16 * kStageInPx + 24 * kStageOutPx,             4 * kStageOutPx, kStageOutW, kStageOutH, 4, kStageOutW, 56}, // 6: 4K pre-UI display 8_8_8_8
+}};
+constexpr const char* kStageNames[7] = {"0-color", "0-depth", "0-motion", "1-hlx_out", "2-guest_out", "3-tonemap", "4-display"};
+constexpr uint64_t    kStageBufBytes = kStageRegions.back().offset + kStageRegions.back().bytes;
+KfdBuffer             g_stage_buf;
+std::mutex            g_stage_sync_mutex;
+std::atomic<uint64_t> g_stage_pending_blit {0};
+const char* StageCaptureDir() {
+	static const char* dir = std::getenv("KYTY_PSSR_STAGE_DIR");
+	return dir && *dir ? dir : nullptr;
+}
+bool StageCaptureWanted(uint64_t id) {
+	if (!StageCaptureDir()) return false;
+	static const std::vector<uint64_t> ids = [] {
+		std::vector<uint64_t> out;
+		const char* s = std::getenv("KYTY_PSSR_STAGE_IDS");
+		while (s && *s) {
+			char* end = nullptr;
+			const uint64_t v = std::strtoull(s, &end, 10);
+			if (end != s && v != 0) out.push_back(v);
+			s = (end && *end) ? end + 1 : nullptr;
+		}
+		return out;
+	}();
+	for (uint64_t v: ids) if (v == id) return true;
+	return false;
+}
+uint64_t DiagResetId() {
+	static const uint64_t id = [] {
+		const char* s = std::getenv("KYTY_PSSR_DIAG_RESET_ID");
+		return (s && *s) ? std::strtoull(s, nullptr, 10) : 0ull;
+	}();
+	return id;
+}
+void SaveStagePart(uint64_t id, unsigned first, unsigned count) {
+	if (!g_stage_buf.cpu || !StageCaptureDir()) return;
+	const uint64_t base_off = kStageRegions[first].offset;
+	const uint64_t end_off  = kStageRegions[first + count - 1].offset + kStageRegions[first + count - 1].bytes;
+	std::vector<uint8_t> data(end_off - base_off);
+	{
+		std::lock_guard lk(g_stage_sync_mutex);
+		g_stage_buf.Sync(true, true);
+		std::memcpy(data.data(), g_stage_buf.cpu + base_off, data.size());
+		g_stage_buf.Sync(false, true);
+	}
+	std::thread([data = std::move(data), id, first, count, base_off, dir = std::string(StageCaptureDir())] {
+		uint32_t saved = 0;
+		for (unsigned i = first; i < first + count; ++i) {
+			const auto& r = kStageRegions[i];
+			const std::string path = dir + "/" + std::to_string(id) + "-" + kStageNames[i] + ".raw";
+			if (FILE* f = std::fopen(path.c_str(), "wb")) {
+				const bool ok = std::fwrite(data.data() + (r.offset - base_off), 1, r.bytes, f) == r.bytes;
+				if (std::fclose(f) == 0 && ok) saved |= 1u << i;
+			}
+		}
+		LogJson(R"({"event":"pssr_stage_saved","id":%llu,"first":%u,"count":%u,"mask":%u})",
+		        static_cast<unsigned long long>(id), first, count, saved);
 	}).detach();
 }
 std::atomic<bool>     g_early_ok {true};
@@ -1156,7 +1254,7 @@ bool EnsureControl() {
 		return true;
 	}
 	KfdBuffer control;
-	if (!control.Create(kControlSize + ((PssrExposure() || PssrSamples() || PssrVerify()) ? kSlots * kSampleStride : 0), true)) {
+	if (!control.Create(kControlSize + ((PssrExposure() || PssrSamples() || PssrVerify() || PssrTonemapBridgeWanted()) ? kSlots * kSampleStride : 0), true)) {
 		LogJson("{\"event\":\"error\",\"what\":\"control buffer\"}");
 		return false;
 	}
@@ -1167,6 +1265,8 @@ bool EnsureControl() {
 		for (unsigned i = 0; i < 32u * 32u; ++i) rgba[4u * i + 3u] = 0x3c00; // FP16 1.0
 	}
 	std::memcpy(control.cpu + kCodePssrEdge, k_upscaler_pssr_edge, sizeof(k_upscaler_pssr_edge));
+	std::memcpy(control.cpu + kCodePssrPack, k_upscaler_pssr_pack, sizeof(k_upscaler_pssr_pack));
+	std::memcpy(control.cpu + kCodePssrTmUnpackA0, k_upscaler_pssr_tm_unpack_a0, sizeof(k_upscaler_pssr_tm_unpack_a0));
 	std::memcpy(control.cpu + kCodePack, k_upscaler_pack, sizeof(k_upscaler_pack));
 	std::memcpy(control.cpu + kCodeUnpack, k_upscaler_unpack, sizeof(k_upscaler_unpack));
 	std::memcpy(control.cpu + kCodePackRg, k_upscaler_pack_rg16f, sizeof(k_upscaler_pack_rg16f));
@@ -1341,6 +1441,9 @@ bool InitDevice(const Snapshot& s) {
 		if (CropDirectory() && StrictTemporal() && !s.pssr_flags && !g_crops.cpu && !g_crops.Create(kCropBytes, false)) {
 			LogJson(R"({"event":"temporal_crop","error":"allocation"})");
 		}
+		if (StageCaptureDir() && s.pssr_flags && !g_stage_buf.cpu && !g_stage_buf.Create(kStageBufBytes, false)) {
+			LogJson(R"({"event":"pssr_stage_error","what":"allocation"})");
+		}
 		if (at == 0 || !ConnectHlx(at, backend, warm_dlss, s.pssr_flags)) {
 			LogJson("{\"event\":\"error\",\"what\":\"hlx server\",\"bytes\":%llu}", static_cast<unsigned long long>(at));
 			return false;
@@ -1415,6 +1518,27 @@ void WriteCopyTable(uint64_t table_off, const ShaderTextureResource& src, const 
 	for (unsigned i = 0; i < 8; i++) {
 		p[i]     = src.fields[i];
 		p[8 + i] = dst.fields[i];
+	}
+}
+// Table for pssr_pack (128 B = two 64-byte slots): +0 src, +32 dst, +64 depth, +96 exposure.
+void WritePssrPackTable(uint64_t table_off, const ShaderTextureResource& src, const ShaderTextureResource& dst,
+                        const ShaderTextureResource& depth, const ShaderTextureResource& exp_t) {
+	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
+	for (unsigned i = 0; i < 8; i++) {
+		p[i]      = src.fields[i];
+		p[8 + i]  = dst.fields[i];
+		p[16 + i] = depth.fields[i];
+		p[24 + i] = exp_t.fields[i];
+	}
+}
+// Table for pssr_tm_unpack_a0 (96 B = two 64-byte slots): +0 src, +32 dst, +64 exposure.
+void WritePssrTmUnpackTable(uint64_t table_off, const ShaderTextureResource& src, const ShaderTextureResource& dst,
+                            const ShaderTextureResource& exp_t) {
+	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
+	for (unsigned i = 0; i < 8; i++) {
+		p[i]      = src.fields[i];
+		p[8 + i]  = dst.fields[i];
+		p[16 + i] = exp_t.fields[i];
 	}
 }
 // Table for scale4_a0 (two 64-byte entries): source T#, destination T#, a bilinear clamp-to-edge S#, the scale.
@@ -6510,7 +6634,11 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	s->source_id = e.dispatch_id ? e.dispatch_id : seq;
 	s->packet = packet;
 	s->stage = kPssrStage;
-	s->pssr_flags = PssrBridge::HlxFlags(r, PssrAutoExposureFallback());
+	s->pssr_cb_sil = PssrCbSilWanted();
+	s->pssr_tonemap = PssrTonemapBridgeWanted();
+	s->pssr_flags = PssrBridge::HlxFlags(r, PssrAutoExposureFallback(), s->pssr_tonemap);
+	if (s->pssr_tonemap) s->pssr_exposure = PssrBridge::Tex(r.exposure);
+	g_pssr_slot_tm[id % kSlots].store(s->pssr_tonemap, std::memory_order_relaxed);
 	s->res[kColor] = {0, PssrBridge::Tex(r.input), true};
 	s->res[kDepth] = {0, PssrBridge::Tex(r.depth), true};
 	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};
@@ -6521,7 +6649,8 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	}
 	const Temporal::History next {s->source_id, r.context, r.width, r.height, MonoSec()};
 	const bool reset = g_pssr.history.Reset(next, (r.flags & Libs::Graphics::Pssr::kReset) ||
-	                                                 e.context_generation != g_pssr.context_generation);
+	                                                 e.context_generation != g_pssr.context_generation ||
+	                                                 (DiagResetId() != 0 && id == DiagResetId()));
 	SetField<float>(*s, 0x6e8, r.jitter[0]);
 	SetField<float>(*s, 0x6ec, r.jitter[1]);
 	SetField<float>(*s, 0x6f0, r.motion_scale[0]);
@@ -6612,18 +6741,34 @@ bool ReadPssrSamples(uint64_t id, bool hlx) {
 		}
 	}
 	const bool unpack = hlx && flag(kFlags) == 1 && flag(kFailFlags) == 0;
+	const auto* x = planes[3][0];
+	const bool tm_bridge = g_pssr_slot_tm[slot].load(std::memory_order_relaxed);
+	if (tm_bridge && std::isfinite(x[0]) && x[0] > 1e-6f && x[0] < 1e6f) {
+		static std::atomic<float> last_exp {0.0f};
+		const float prev = last_exp.exchange(x[0], std::memory_order_relaxed);
+		if (prev > 1e-6f && (x[0] / prev > 6.0f || prev / x[0] > 6.0f)) g_hlx_reset.store(true);
+	}
 	unsigned equal = 0, values = 0;
 	float peak = 0;
 	for (unsigned i = 0; i < 64; ++i) {
 		for (unsigned k = 0; k < 3; ++k) {
 			peak = std::max(peak, planes[0][i][k]);
-			if (unpack && planes[4][i][k] == planes[5][i][k]) {
-				++equal;
-				if (planes[4][i][k] != 0) ++values;
+			if (unpack) {
+				bool match = false;
+				if (tm_bridge) {
+					const float exp_c = PssrBridge::PerceptualInverse(planes[5][i][k], x[0]);
+					const float tol   = std::max(5e-3f, 0.025f * std::max(exp_c, planes[4][i][k]));
+					match             = std::fabs(planes[4][i][k] - exp_c) <= tol;
+				} else {
+					match = planes[4][i][k] == planes[5][i][k];
+				}
+				if (match) {
+					++equal;
+					if (planes[4][i][k] != 0) ++values;
+				}
 			}
 		}
 	}
-	const auto* x = planes[3][0];
 	std::array<float, kLumaW * kLumaH> luma {};
 	std::memcpy(luma.data(), g_dev.control.cpu + kControlSize + slot * kSampleStride + 8192, sizeof(luma));
 	float scene_peak = 0;
@@ -6786,7 +6931,18 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	if (Loader::GtaPssr::Enabled() && (hlx || linear)) {
 		g_pssr.pending_reader = out->retire_id;
 		g_pssr.expected = PssrBridge::Tex(r.output);
-		if ((PssrSamples() || (hlx && (PssrExposure() || PssrVerify()))) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
+		if ((PssrSamples() || (hlx && (PssrExposure() || PssrVerify() || PssrTonemapBridgeWanted()))) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
+		if (hlx && g_stage_buf.cpu && StageCaptureWanted(out->retire_id)) {
+			const ShaderTextureResource src[5] = {PssrBridge::Tex(r.input), PssrBridge::Tex(r.depth), PssrBridge::Tex(r.motion),
+			                                      g_dev.hlx[kOutput], PssrBridge::Tex(r.output)};
+			for (unsigned i = 0; i < 5; ++i) {
+				const auto& reg = kStageRegions[i];
+				const uint64_t tab = kStageTables + i * 64u;
+				WriteTableAt(tab, src[i], reg, g_stage_buf.va + reg.offset);
+				EmitDispatch(i < 3 ? out->before : out->inspect, i == 2 ? kCodePackRg : kCodePack, tab, reg, reg.w, reg.h, false);
+			}
+			g_stage_pending_blit.store(out->retire_id, std::memory_order_release);
+		}
 		out->dispatch_id = e.dispatch_id;
 		out->output_va = PssrBridge::Tex(r.output).Base40();
 		if (PssrSamples() || e.dispatch_id == 1) {
@@ -7762,6 +7918,15 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 				}
 				continue;
 			}
+			if (pssr && i == kColor && (s->pssr_cb_sil || s->pssr_tonemap) && CopyCode(g_dev.region[i].format) == kCodeCopy4 &&
+			    table < kTablesPerSlot) {
+				table++; // pssr_pack uses two consecutive 64-byte slots (128 B)
+				WritePssrPackTable(t, s->res[kColor].t, g_dev.hlx[kColor], s->res[kDepth].t, s->pssr_exposure);
+				Region pr = g_dev.region[i];
+				pr.pitch  = (s->pssr_cb_sil ? 1u : 0u) | (s->pssr_tonemap ? 2u : 0u);
+				EmitDispatch(out->before, kCodePssrPack, t, pr, s->dims[i][0], s->dims[i][1], compute_ring, 28);
+				continue;
+			}
 			WriteCopyTable(t, s->res[i].t, g_dev.hlx[i]);
 			if (i == kColor && s->stage == 5 && Prof().taa_composite_table && !CompositeKeepsTaa() && !g_composite_kept_taa.load(std::memory_order_relaxed) && DespeckleMode() != 0 &&
 			    CopyCode(g_dev.region[i].format) == kCodeCopy4) { // despeckle4 stores four channels, as copy4 (10x10 LDS tile: 3 blocks = 1536 B)
@@ -7815,7 +7980,8 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		}
 		const uint64_t t          = kTables + (slot * kTablesPerSlot + table) * 64u;
 		const bool     taa_scaled = !pssr && !scaled && Prof().taa && (Prof().taa_raster || Prof().taa_scale.Valid() || CalibratedExposure());
-		table += scaled || taa_scaled ? 2 : 1;
+		const bool     pssr_tm    = pssr && !scaled && s->pssr_tonemap && table + 2 <= kTablesPerSlot;
+		table += (scaled || taa_scaled || pssr_tm) ? 2 : 1;
 		std::vector<uint32_t> d;
 		if (taa_scaled) { // HLX's output x the TAA's exposure (the colour HLX saw is before it), alpha 1
 			WriteCopyTable(t, g_dev.hlx[kOutput], s->res[kOutput].t);
@@ -7827,6 +7993,9 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		} else if (scaled) {
 			WriteScaleTable(t, g_dev.hlx[kOutput], out_r.w, out_r.h, s->res[kOutput].t, s->dims[kOutput][0], s->dims[kOutput][1]);
 			EmitDispatch(d, kCodeScale4A0, t, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring, 64);
+		} else if (pssr_tm) {
+			WritePssrTmUnpackTable(t, g_dev.hlx[kOutput], s->res[kOutput].t, s->pssr_exposure);
+			EmitDispatch(d, kCodePssrTmUnpackA0, t, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring, 16);
 		} else {
 			WriteCopyTable(t, g_dev.hlx[kOutput], s->res[kOutput].t);
 			EmitDispatch(d, kCodeCopy4A0, t, out_r, s->dims[kOutput][0], s->dims[kOutput][1], compute_ring);
@@ -8551,7 +8720,7 @@ static bool PssrEdgeWanted() {
 }
 
 bool PssrSceneBlit(uint64_t ps) {
-	if (ps == 0 || (!PssrEdgeWanted() && !(PssrFrameGen() && FgHudlessWanted()))) return false;
+	if (ps == 0 || (!PssrEdgeWanted() && !(PssrFrameGen() && FgHudlessWanted()) && !StageCaptureDir())) return false;
 	thread_local FastShaderCache tl_cache;
 	const uint32_t gen = g_pssr_hl_gen.load(std::memory_order_acquire);
 	if (const int hit = tl_cache.Lookup(ps, gen); hit >= 0) return hit != 0;
@@ -8593,6 +8762,37 @@ void PssrEdgeAA(uint64_t table, uint64_t display, uint32_t w, uint32_t h, std::v
 	EmitDispatch(ib, kCodePssrEdge, table, args, w, h, false, 28);
 	static std::atomic<bool> first {true};
 	if (first.exchange(false)) std::fprintf(stderr, "[pssr] SDR edge AA enabled before HUD at %ux%u\n", w, h);
+}
+bool PssrStageBlitCapture(uint64_t table, uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib, uint64_t& reader) {
+	reader = 0;
+	if (!StageCaptureDir() || !g_stage_buf.cpu || !g_pssr.ready || w != 3840 || h != 2160 || !display || display >> 40 ||
+	    table < 0x10000 || table > 0x7fffffffffe0ull) return false;
+	uint64_t id = g_stage_pending_blit.load(std::memory_order_acquire);
+	if (!id) return false;
+	ShaderTextureResource tm {};
+	if (TryRead(table, tm.fields, 32) != 32 || !Temporal::SingleView(tm, w, h) ||
+	    tm.Width5() != w - 1 || tm.Height5() != h - 1 || tm.Base40() == display ||
+	    static_cast<unsigned>(tm.Format()) != 50 || static_cast<unsigned>(tm.TileMode()) != 27 ||
+	    tm.DstSelXYZW() != 0xfac) return false;
+	if (!g_stage_pending_blit.compare_exchange_strong(id, 0, std::memory_order_acq_rel)) return false;
+	ShaderTextureResource disp {};
+	disp.fields[0] = static_cast<uint32_t>(display >> 8u);
+	disp.fields[1] = static_cast<uint32_t>(display >> 40u) | (56u << 20u) | (((w - 1u) & 3u) << 30u);
+	disp.fields[2] = ((w - 1u) >> 2u) | ((h - 1u) << 14u);
+	disp.fields[3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (27u << 20u) | (9u << 28u);
+	const ShaderTextureResource src[2] = {tm, disp};
+	for (unsigned k = 0; k < 2; ++k) {
+		const unsigned idx = 5 + k;
+		const auto& reg = kStageRegions[idx];
+		const uint64_t tab = kStageTables + idx * 64u;
+		WriteTableAt(tab, src[k], reg, g_stage_buf.va + reg.offset);
+		EmitDispatch(ib, kCodePack, tab, reg, reg.w, reg.h, false);
+	}
+	reader = id;
+	return true;
+}
+void PssrStageBlitComplete(uint64_t id, bool reached) {
+	if (reached && id) SaveStagePart(id, 5, 2);
 }
 // `display`: the scene blit's colour target, which the caller validated as 8_8_8_8 UNORM, standard component order,
 // tile 27, no DCC, single view. Only a registered video-out buffer of the HUD-less source size qualifies.
@@ -8783,6 +8983,7 @@ void OutputComplete(uint64_t id, bool reached) {
 			LogJson(R"({"event":"pssr_output_eop","id":%llu,"reached":%d,"hlx":%d})", (unsigned long long)id, reached, reader == id);
 		}
 		if (!reached && PssrVerify()) g_pssr_quarantined.store(true);
+		if (reached && g_stage_buf.cpu && StageCaptureWanted(id)) SaveStagePart(id, 0, 5);
 		if (reached && (PssrSamples() || (PssrVerify() && reader == id)) && g_dev.control.size > kControlSize) {
 			const bool rgb = ReadPssrSamples(id, reader == id);
 			auto& proof = g_proof[id % kSlots];
@@ -8966,6 +9167,8 @@ bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
 bool PssrSceneBlit(uint64_t) { return false; }
 void PssrEdgeAA(uint64_t, uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&) {}
+bool PssrStageBlitCapture(uint64_t, uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&, uint64_t&) { return false; }
+void PssrStageBlitComplete(uint64_t, bool) {}
 void PssrHudlessComplete(uint64_t, bool) {}
 bool FgPssrHudlessCopy(uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&, uint64_t&) { return false; }
 bool FgHudlessDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) {

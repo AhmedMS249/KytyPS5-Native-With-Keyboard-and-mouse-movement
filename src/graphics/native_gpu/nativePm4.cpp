@@ -7881,8 +7881,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// PSSR frame generation: the display as the title's scene blit leaves it (its own tone mapping and
 				// dither, no UI yet) into this frame's HUD-less slot, right after the blit and before the UI blend.
-				uint64_t hud_reader = 0;
-				std::vector<uint32_t> pssr_edges, pssr_hudless;
+				uint64_t hud_reader = 0, stage_reader = 0;
+				std::vector<uint32_t> pssr_edges, pssr_hudless, pssr_stage;
 				if (!skipped && labels && !cond.active && !m_compute_ring && body_count >= 1 && bptr[0] == 3 &&
 				    !(dcb[dw] & 1u) && NativeUpscaler::PssrSceneBlit(raster_ps)) {
 					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
@@ -7901,6 +7901,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					} else {
 						const uint64_t table = reg(sh, 0x00eu) | (uint64_t(reg(sh, 0x00fu) & 0xffffu) << 32u);
 						if ((reg(cx, kCbTargetMask) & 7u) == 7u) NativeUpscaler::PssrEdgeAA(table, base, w, h, pssr_edges);
+						if (!NativeUpscaler::PssrStageBlitCapture(table, base, w, h, pssr_stage, stage_reader)) pssr_stage.clear();
 						if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless, hud_reader)) pssr_hudless.clear();
 					}
 				}
@@ -7911,9 +7912,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				if (!pssr_edges.empty() || !pssr_hudless.empty()) {
-					emit_barrier_raw(true); // scene blit -> AA -> HUD-less copy -> title UI
-					for (const auto* pass: {&pssr_edges, &pssr_hudless}) {
+				if (!pssr_edges.empty() || !pssr_stage.empty() || !pssr_hudless.empty()) {
+					emit_barrier_raw(true); // scene blit -> AA -> stage capture -> HUD-less copy -> title UI
+					for (const auto* pass: {&pssr_edges, &pssr_stage, &pssr_hudless}) {
 						if (pass->empty()) continue;
 						body.insert(body.end(), pass->begin(), pass->end());
 						emit_barrier_raw(true);
@@ -7921,6 +7922,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 						const auto* v = sh.Find(off);
 						EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+					}
+					if (stage_reader) {
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrStageBlit;
+						p.addr = stage_reader;
+						tracker_point(std::move(p));
+						flush_points();
 					}
 					if (hud_reader) {
 						TrackerPoint p;

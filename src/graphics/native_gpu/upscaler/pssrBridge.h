@@ -222,12 +222,31 @@ inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const 
 	return true;
 }
 
-inline uint32_t HlxFlags(const Pssr::Request& r, bool auto_exposure_fallback = false) {
+inline uint32_t HlxFlags(const Pssr::Request& r, bool auto_exposure_fallback = false, bool perceptual_bridge = false) {
 	// Explicit KHL2 exposure is mutually exclusive with automatic exposure.
-	// Preserve the supplied pre-exposure separately and request auto exposure
-	// only when the title requested it or an explicit KHL1 fallback asks for it.
+	// When the reversible perceptual exposure bridge compresses exposed HDR into [0, 1)
+	// before KHL1 DLSS, run DLSS in SDR mode (IsHDR=0, AutoExposure=0) and invert back on unpack.
+	if (perceptual_bridge) return Temporal::kDynamic | Temporal::kInverted;
 	return Temporal::kDynamic | Temporal::kHdr | Temporal::kInverted |
 	       (((r.flags & Pssr::kAutoExposure) || auto_exposure_fallback) ? Temporal::kAutoExposure : 0u);
+}
+
+// Exact CPU mirror of pssr_pack.s / pssr_tm_unpack_a0.s reversible perceptual exposure curve.
+inline float SafeExposure(float exp) {
+	return (std::isfinite(exp) && exp > 1e-6f && exp < 1e6f) ? exp : 1.0f;
+}
+inline float PerceptualForward(float c, float exp) {
+	const float e = SafeExposure(exp);
+	const float u = (std::isfinite(c) && c > 0.0f) ? (c * e) : 0.0f;
+	const float f = std::min(0.999f, u / (1.0f + u));
+	return std::sqrt(f);
+}
+inline float PerceptualInverse(float y, float exp) {
+	const float e  = SafeExposure(exp);
+	const float yc = std::isfinite(y) ? std::min(std::max(y, 0.0f), 0.9985f) : 0.0f;
+	const float y2 = yc * yc;
+	const float u  = y2 / (1.0f - y2);
+	return std::min(std::max(u / e, 0.0f), 65504.0f);
 }
 
 // The probe's log policy: the first kFirst packets, then one in kEvery, and any packet whose kind changed.

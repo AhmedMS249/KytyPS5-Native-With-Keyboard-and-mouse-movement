@@ -427,6 +427,30 @@ void TestModeAndLogGate() {
 	Check(Kind(p.r, &p.e, AssessGpu(p)) != Kind(q.r, &q.e, AssessGpu(q)), "a new render size does");
 }
 
+void TestPerceptualBridge() {
+	const Packet p = Gta1080();
+	namespace T    = NativeUpscaler::Temporal;
+	Check(HlxFlags(p.r, false, false) == (T::kDynamic | T::kHdr | T::kInverted), "default HDR flags unchanged");
+	Check(HlxFlags(p.r, true, false) == (T::kDynamic | T::kHdr | T::kInverted | T::kAutoExposure), "auto-exposure flag preserved");
+	Check(HlxFlags(p.r, true, true) == (T::kDynamic | T::kInverted), "perceptual bridge clears HDR and AutoExposure");
+	Check(SafeExposure(0.0f) == 1.0f && SafeExposure(-2.0f) == 1.0f && SafeExposure(NAN) == 1.0f && SafeExposure(1e7f) == 1.0f,
+	      "invalid exposure falls back to 1.0");
+	Check(std::fabs(SafeExposure(0.009145f) - 0.009145f) < 1e-7f && std::fabs(SafeExposure(173.0f) - 173.0f) < 1e-5f,
+	      "valid noon and evening exposures preserved");
+	// Round-trip accuracy across evening (exp=173), sunset (exp=3.2), and noon (exp=0.009145).
+	const float cases[][2] = {{0.0009f, 173.0f}, {0.02f, 173.0f}, {0.1f, 3.2f}, {17.4f, 0.009145f}, {88.1f, 0.009145f}};
+	for (const auto& kv: cases) {
+		const float y = PerceptualForward(kv[0], kv[1]);
+		const float r = PerceptualInverse(y, kv[1]);
+		Check(y >= 0.0f && y < 1.0f, "forward output strictly in [0, 1)");
+		Check(std::fabs(r - kv[0]) / std::max(kv[0], 1e-5f) < 1e-3f, "perceptual round-trip within 0.1%");
+	}
+	Check(PerceptualForward(-5.0f, 1.0f) == 0.0f && PerceptualForward(NAN, 1.0f) == 0.0f, "forward clamps negative and NaN to 0");
+	Check(PerceptualInverse(-1.0f, 1.0f) == 0.0f && PerceptualInverse(NAN, 1.0f) == 0.0f, "inverse clamps negative and NaN to 0");
+	const float hi = PerceptualInverse(1.5f, 0.001f);
+	Check(std::isfinite(hi) && hi <= 65504.0f && hi > 0.0f, "inverse clamps overshoot safely within finite FP16");
+}
+
 } // namespace
 
 int main() {
@@ -437,6 +461,7 @@ int main() {
 	TestTemporalReport();
 	TestHlxContract();
 	TestModeAndLogGate();
+	TestPerceptualBridge();
 	std::printf("NativeGpuPssrBridgeTests: %d checks passed\n", g_checks);
 	return 0;
 }
