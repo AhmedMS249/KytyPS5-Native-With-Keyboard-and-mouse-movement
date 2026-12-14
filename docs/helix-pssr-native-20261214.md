@@ -179,3 +179,51 @@ Staged privately under `build/native/common/AppDir-pssr-manual` (clean `bf81e0d2
 - **PSSR -> DLSS Vulkan**: `python3 build/native/watch-manual.py manual-pssr-dlss-vk 600`
 - **PSSR -> FSR 4.1.2 (KHL2 explicit exposure)**: `python3 build/native/watch-manual.py manual-pssr-fsr4 600`
 - **Stop cleanly anytime**: `touch build/native/stop` (or `Ctrl+C` / normal game exit; watchdog preserves `MemAvailable >= 1850 MiB`, `GTT <= 11300 MiB`, `PSI full avg10 <= 1.0`, and stops only its own child).
+
+## Handoff continuation (afternoon, 2026-12-14)
+
+### Interrupted diff, cleaned and reproduced
+
+Neon's uncommitted diff contained four copies of code that already existed at `e11438d6` in `nativePm4.cpp/.h`, `nativeShadow.cpp`, `nativeUpscaler.h` and `pssrBridge.h`, and inside `nativeUpscaler.cpp`. It could not compile. A byte-identical backup is in `~/kyty/handoffs/neon-opus-20261214-130645/neon.patch`. Those five files were restored to HEAD. The duplicated blocks in `nativeUpscaler.cpp` were collapsed to one copy, leaving only the pre-exposure work. The `.s` sources regenerate `upscalerShaders.h` exactly. The cleaned tree rebuilds to `88e00f856fd0aefd94bdc03d2ee84d8070f5a19492722cbbc9f19e6067c9c145`. That is byte-identical to `build/native/preexp-ab/kyty_emulator`, which ran Neon's three A/B runs, so the cleaned source is exactly the tested source. All five test suites passed.
+
+### Pre-exposure A/B: rejected, kept off the branch
+
+| Run | Mode | Frames, inverse consistency | Result |
+| --- | --- | --- | --- |
+| `pssr-dlss-preexp1-20261214-120055` | baseline (compensation inactive) | 1670/1670 | reference |
+| `pssr-dlss-preexp1-20261214-120301` | 1: pack × exposure, unpack ÷ exposure, `pre_exposure` 1 | 1791/1791 within 0.5% | **DLSS returned mostly-zero output on 178/178 bright frames (exposure < 0.05)**. The noon 4K capture (`flip_2046`) is black with white specks, luma 0.0069 against 0.587 |
+| `pssr-dlss-preexp2-20261214-120454` | 2: same scaling plus `DLSS.Pre.Exposure` = exposure | 1735/1735 | correct, but within frame-to-frame noise of baseline on every matched crop (wires, billboard, awning, full frame) at all four trainer captures; +0.03 ms |
+
+The inverse-consistency check only proves that the unpack divided whatever DLSS returned; it says nothing about image validity. Mode 1 is wrong. Mode 2 is a mathematical no-op, because NGX divides the pre-exposure back out. Neither was landed. The cleaned code is preserved on the local branch `wip/pssr-preexpose-ab-20261214` (`33ed8e0a`) for reproducibility.
+
+### NGX exposure-texture binding: blocked by licence
+
+The local NGX headers referenced by earlier helper trees are gone: the `deps/nvngx_dlss_sdk` symlinks under `~/kyty/build/helix-fg-overhead-20261212/` dangle. The NVIDIA RTX SDKs licence (v. March 14, 2024, read from the copy in `~/Downloads/freefg-1.1.3.1/licenses/OptiScaler-third-party/NVIDIA-DLSS-SDK.txt`) states in the RTX Supplement §1: *"the DLSS SDK, NGX SDK and RTX Dynamic Vibrance SDK are licensed for you to develop applications only for their use in systems with NVIDIA GPUs."* The BC-250 has an AMD GPU. Acquiring the SDK to build an exposure-binding helper for this system is therefore outside the licence grant, independent of `beta/SOURCE.md`, which permits independently licensed local headers. Nothing was downloaded, fabricated or committed. KHL1 DLSS and FSR4 KHL2 remain unchanged.
+
+### PSSR frame generation (`8b5f492d`, opt-in)
+
+`KYTY_PSSR_FRAMEGEN=1` together with `KYTY_FRAMEGEN=fsr3` (fixed 2× only) enables the existing FSR 3.1 presenter on the native mfsr2 route. Without it, the loader guard and `TryPssrHlx` still require FG off.
+
+- **Guides.** These are the same-frame PSSR depth and motion through their own descriptors, emitted at the PSSR boundary after the existing CB/DB metadata flushes. They are emitted only when that packet's projection matched (`live_camera`). `mv_scale`, jitter, near/far/FOV and frame time come from the PSSR request, never from the TAA route. Depth flags are reverse/finite. A boundary that falls back to spatial releases its reserved set, so it is never interpolated.
+- **HUD-less image.** The pass captures (`native7-*/passes`) show the PSSR route's post chain: tonemapper `61d90cfa…` → 4K 2_10_10_10 scene → `8331313a188faafa` blits it, with blue-noise dither, into the 8_8_8_8 display → `c7603b87…` blends the UI layer (`0xfbe2ae0000`) onto the display. The TAA route's HUD-less hook (`ff9ad696…`) never runs here. The new hook copies the display right after the `8331313a` draw. It checks the layout first: 8_8_8_8 UNORM, standard swap, tile 27, no DCC, one target, and a registered video-out buffer. The copy is therefore exactly the displayed image without UI, dither included.
+
+| Run (`build/native/runs/`) | Config | End | Evidence |
+| --- | --- | --- | --- |
+| `pssr-fg-dlss-20261214-132626`, `-133231` | 1080 guides/work | PSI 1.02 / 1.05 at 35–37 s, loading | known cold-load transient, no packets |
+| `pssr-fg-dlss-20261214-132715` | same | 80 s | **bug found**: `TryPssrHlx` still refused FG (`reason:"settings"` on 1595/1595 packets, spatial only); fixed |
+| `pssr-fg-dlss-20261214-133312` | 1080 guides, 1080 work, 4K dumps | avail 1838 at 51.0 s | 267/267 HLX; guide sets 1920×1080 from PSSR; HUD-less pairing 4/4; 2 static dumps with `hudless:1`; generated frame distinct from both real neighbours (MAD 1.55 vs 1.29 real-to-real); FG GPU 1.38 ms |
+| `pssr-fg-dlss-720-20261214-133458` | 720 guides (factor 2), 1080 work, pan dump | avail 1768 at 56.4 s, 1 s after dump | 409/409 HLX; pan dump: PSSR vectors 2.2 px/frame (4K); generated frame shifted +0.86 px from the real frame along the same axis (between the two real frames, correct direction); HUD-less slot vs same-frame real: MAD 0.52/255, 97.7% within 3 levels |
+| `pssr-fg-dlss-w720-20261214-133710` | 720 guides, 720 work, critical-path trace | avail 1833 at 79.8 s | 1115/1115 HLX (GPU med 3.275 ms); **906/906 generated frames presented directly before their parent real frame**, strict G/R alternation; **60.04 presents/s = 30.10 real + 29.94 generated**; interval p50 16.67, p95 17.13, p99 17.70, max 30.4 ms; HUD-less pairing 600/600; flip pairing 599/600 (first flip); FG GPU 0.84 ms |
+| `pssr-fg-off-dlss-20261214-134007` | FG off, new code | 65 s cap | `verify_pssr.py --require-use --require-backend dlss` rc 0: 823/823 DLSS/RGB/camera/consumer EOP, GPU med 3.363 ms, trainer 6827/6827, min avail 2121 |
+
+**Status: FG works and generated frames are genuine, but it is not cleared for sustained play.** Against the FG-off control at the same replay point (~2250 MiB available, `113124`), FG costs about 250–330 MiB of MemAvailable, leaving the steady state at 1885–2020 MiB, only 35–170 MiB above the 1850 MiB floor. The PSSR guide and HUD-less buffer is only 70–97 MB of that. Most of it is the presenter's interpolation images and FSR3 context. Not yet verified: HUD ghosting (no game HUD was on screen in the replay scene; pairing is exact by construction and by count), and VRR (all runs were 60 Hz Fifo; the existing FG path pauses VRR pacing). With 720p working size, generated frames are softer than real ones. FG stays off by default.
+
+### Late memory growth in the 239.74 s manual run
+
+`manual-pssr-dlss-20261214-113827` (FG off) held 2240–2275 MiB available and GTT 10825 from 60 s to 210 s. Between 210 s and 230 s, GTT rose +364 MiB to 11193 and stayed there, as available fell to 1834 MiB. Frame rate fell to ~30 fps in the same window while the player was moving. This is the guest's own 12.7 GiB pool becoming GPU-resident during streaming, not growth in emulator or helper allocations, and nothing in the log points to a leak. It means FG-off play already approaches the floor in long sessions on this 12800 MiB budget, and FG's extra ~300 MiB cannot fit there without first reducing presenter memory or other resident memory.
+
+### Builds and manual profile
+
+- `8b5f492d` clean (`dirty=False`) build `build/native/final-pssr-fg/kyty_emulator`: `fbe7f2db03e725fb61dfcb91a093fdf752e319a793a650c194d6bc601bff2a94`; all suites passed (`NativeGpuPssrBridgeTests` 161/161). The automated FG runs used the same source built from the uncommitted tree, `a51253b307e08ed61bd98d72efdb36ef3d0e290a2da64e1578bb5b70476af0ce` (`build/native/pssr-fg2`, staged in `common/AppDir-pssr-fg`).
+- Automated FG arms use `build/native/watch-pssr-fg.py` with arms `pssr-fg-dlss`, `pssr-fg-dlss-720`, `pssr-fg-dlss-w720` and `pssr-fg-off-dlss`. The cutoffs are identical to `watch-pssr.py`; only the FG assertion is relaxed, and only for these arms.
+- Manual FG arm (live DualSense, full trainer, no replay or trace, 720 guides/work, strict HUD-less, clean `fbe7f2db`): `python3 build/native/watch-manual-fg.py manual-pssr-fg-dlss 600`. Expect the watchdog to stop it near 1850 MiB once streaming grows. Use it for short visual checks of HUD ghosting and pacing, not endurance. Non-FG manual arms are unchanged.
