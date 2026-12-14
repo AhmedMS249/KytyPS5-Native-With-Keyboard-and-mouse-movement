@@ -7881,9 +7881,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// PSSR frame generation: the display as the title's scene blit leaves it (its own tone mapping and
 				// dither, no UI yet) into this frame's HUD-less slot, right after the blit and before the UI blend.
-				std::vector<uint32_t> pssr_hudless;
+				std::vector<uint32_t> pssr_edges, pssr_hudless;
 				if (!skipped && labels && !cond.active && !m_compute_ring && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgPssrHudlessShaderMatch(raster_ps)) {
+				    !(dcb[dw] & 1u) && NativeUpscaler::PssrSceneBlit(raster_ps)) {
 					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
 					const uint32_t w = ((a2 >> 14u) & 0x3fffu) + 1u, h = (a2 & 0x3fffu) + 1u, tile = (a3 >> 14u) & 31u;
 					// One target, 8_8_8_8 UNORM, standard order, no DCC, the render-target tile, a single view.
@@ -7897,8 +7897,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						if (rejected.fetch_add(1) < 3)
 							std::fprintf(stderr, "[pssr framegen] scene blit layout: info=0x%x a3=0x%x mask=0x%x view=0x%x size=%ux%u\n", info,
 							             a3, reg(cx, kCbTargetMask), reg(cx, kCbColor0View), w, h);
-					} else if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless)) {
-						pssr_hudless.clear();
+					} else {
+						const uint64_t table = reg(sh, 0x00eu) | (uint64_t(reg(sh, 0x00fu) & 0xffffu) << 32u);
+						if ((reg(cx, kCbTargetMask) & 7u) == 7u) NativeUpscaler::PssrEdgeAA(table, base, w, h, pssr_edges);
+						if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless)) pssr_hudless.clear();
 					}
 				}
 #endif
@@ -7908,10 +7910,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				if (!pssr_hudless.empty()) {
-					emit_barrier_raw(true); // the blit's colour writes visible to the copy's image reads
-					body.insert(body.end(), pssr_hudless.begin(), pssr_hudless.end());
-					emit_barrier_raw(true); // the copy done before the UI blend writes the display
+				if (!pssr_edges.empty() || !pssr_hudless.empty()) {
+					emit_barrier_raw(true); // scene blit -> AA -> HUD-less copy -> title UI
+					for (const auto* pass: {&pssr_edges, &pssr_hudless}) {
+						if (pass->empty()) continue;
+						body.insert(body.end(), pass->begin(), pass->end());
+						emit_barrier_raw(true);
+					}
 					for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 						const auto* v = sh.Find(off);
 						EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);

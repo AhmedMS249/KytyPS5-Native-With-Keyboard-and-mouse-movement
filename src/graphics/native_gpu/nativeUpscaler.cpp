@@ -459,7 +459,9 @@ constexpr uint64_t kCodeDespeckle4G = 0x20000; // second-brightest neighbour cla
 constexpr uint64_t kCodeGlintTaa = 0x20400; // pre-bloom ranked clamp and exposure copy
 constexpr uint64_t kPssrTables  = 0x21000; // KYTY_NATIVE_PSSR=linear: scale4_a0 tables, a ring of kPssrTableCount
 constexpr uint32_t kPssrTableCount = 32;    // (128 bytes each; the translator runs at most a few frames ahead)
-constexpr uint64_t kControlSize = 0x22000;
+constexpr uint64_t kCodePssrEdge = 0x22000;
+constexpr uint64_t kControlSize = 0x23000;
+static_assert(kCodePssrEdge + sizeof(k_upscaler_pssr_edge) <= kControlSize);
 // Six typed 8x8 planes, tables, two timestamps and a sparse luma plane.
 constexpr uint64_t kSampleStride = 16384;
 constexpr uint32_t kLumaW = 60, kLumaH = 33;
@@ -498,7 +500,7 @@ bool PssrFrameGen() {
 // GTA VI 01.002.001, PSSR route: the 3-vertex 4K scene blit (tonemapped 2_10_10_10 scene -> 8_8_8_8 display, blue-noise
 // dither). Its UI is blended onto the same display afterwards by a separate draw.
 constexpr uint64_t kPssrSceneBlitHash = 0x8331313a188faafaull;
-static_assert(kCodeGlintTaa + sizeof(k_upscaler_despeckle4gs) <= kPssrTables && kPssrTables + kPssrTableCount * 128u <= kControlSize);
+static_assert(kCodeGlintTaa + sizeof(k_upscaler_despeckle4gs) <= kPssrTables && kPssrTables + kPssrTableCount * 128u <= kCodePssrEdge);
 // Early TAA and final composite IDs advance independently. Never let a queued
 // composite overwrite an early dispatch's descriptors before the GPU reads them.
 // Per early slot: FG (128), HLX depth/motion (128), history mask (64).
@@ -1158,6 +1160,7 @@ bool EnsureControl() {
 		auto* rgba = reinterpret_cast<uint16_t*>(control.cpu + kTransparentUi);
 		for (unsigned i = 0; i < 32u * 32u; ++i) rgba[4u * i + 3u] = 0x3c00; // FP16 1.0
 	}
+	std::memcpy(control.cpu + kCodePssrEdge, k_upscaler_pssr_edge, sizeof(k_upscaler_pssr_edge));
 	std::memcpy(control.cpu + kCodePack, k_upscaler_pack, sizeof(k_upscaler_pack));
 	std::memcpy(control.cpu + kCodeUnpack, k_upscaler_unpack, sizeof(k_upscaler_unpack));
 	std::memcpy(control.cpu + kCodePackRg, k_upscaler_pack_rg16f, sizeof(k_upscaler_pack_rg16f));
@@ -1366,7 +1369,7 @@ void SetSh(std::vector<uint32_t>& ib, uint32_t off, std::initializer_list<uint32
 void EmitDispatch(std::vector<uint32_t>& ib, uint64_t code_off, uint64_t table_off, const Region& r, uint32_t w, uint32_t h,
                   bool compute_ring, uint32_t vgprs = 8, uint32_t lds_blocks = 0) {
 	const uint64_t code  = g_dev.control.va + code_off;
-	const uint64_t table = g_dev.control.va + table_off;
+	const uint64_t table = code_off == kCodePssrEdge ? table_off : g_dev.control.va + table_off;
 	const uint32_t rsrc1 = ((vgprs / 4u) - 1u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u); // VGPRs (wave64), denorms, DX10_CLAMP, MEM_ORDERED
 	const uint32_t rsrc2 = (5u << 1u) | (1u << 7u) | (1u << 8u) | ((lds_blocks & 0x1ffu) << 15u); // 5 user SGPRs, TGID_X/Y, LDS (128-dw blocks)
 	SetSh(ib, 0x20Cu, {static_cast<uint32_t>(code >> 8u), static_cast<uint32_t>(code >> 40u)});
@@ -8331,8 +8334,16 @@ std::mutex               g_pssr_hl_mutex;
 std::map<uint64_t, bool> g_pssr_hl_shaders;
 std::atomic<uint32_t>    g_pssr_hl_gen {1};
 } // namespace
-bool FgPssrHudlessShaderMatch(uint64_t ps) {
-	if (ps == 0 || !PssrFrameGen() || !FgHudlessWanted()) return false;
+static bool PssrEdgeWanted() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_PSSR_EDGE_AA");
+		return v && !std::strcmp(v, "1");
+	}();
+	return enabled && Loader::GtaPssr::Enabled() && !g_title_hdr.load(std::memory_order_relaxed);
+}
+
+bool PssrSceneBlit(uint64_t ps) {
+	if (ps == 0 || (!PssrEdgeWanted() && !(PssrFrameGen() && FgHudlessWanted()))) return false;
 	thread_local FastShaderCache tl_cache;
 	const uint32_t gen = g_pssr_hl_gen.load(std::memory_order_acquire);
 	if (const int hit = tl_cache.Lookup(ps, gen); hit >= 0) return hit != 0;
@@ -8354,6 +8365,27 @@ bool FgPssrHudlessShaderMatch(uint64_t ps) {
 	tl_cache.Store(ps, matched);
 	return matched;
 }
+// 8331313a reads the 10-bit scene through the first T# at pixel UD2. Reuse
+// that very table in the same IB, with the original metadata and lifetime.
+// The shader encodes the validated SDR display layout, including its 40-bit VA.
+void PssrEdgeAA(uint64_t table, uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib) {
+	if (!PssrEdgeWanted() || !g_pssr.ready || w != 3840 || h != 2160 || !display || display >> 40 ||
+	    table < 0x10000 || table > 0x7fffffffffe0ull) return;
+	bool registered = false;
+	for (unsigned i = 0, n = g_disp_count.load(std::memory_order_acquire); i < n; ++i) {
+		if (g_disp_addr[i].load() == display && g_disp_size[i].load() >= 33423360) registered = true;
+	}
+	ShaderTextureResource t {};
+	if (!registered || TryRead(table, t.fields, 32) != 32 || !Temporal::SingleView(t, w, h) ||
+	    t.Width5() != w - 1 || t.Height5() != h - 1 || t.Base40() == display ||
+	    static_cast<unsigned>(t.Format()) != 50 || static_cast<unsigned>(t.TileMode()) != 27 ||
+	    t.DstSelXYZW() != 0xfac) return;
+	Region args {};
+	args.pitch = static_cast<uint32_t>(display >> 8);
+	EmitDispatch(ib, kCodePssrEdge, table, args, w, h, false, 28);
+	static std::atomic<bool> first {true};
+	if (first.exchange(false)) std::fprintf(stderr, "[pssr] SDR edge AA enabled before HUD at %ux%u\n", w, h);
+}
 // `display`: the scene blit's colour target, which the caller validated as 8_8_8_8 UNORM, standard component order,
 // tile 27, no DCC, single view. Only a registered video-out buffer of the HUD-less source size qualifies.
 bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib) {
@@ -8361,7 +8393,8 @@ bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uin
 	for (unsigned i = 0, n = g_disp_count.load(std::memory_order_acquire); i < n && !registered; i++) {
 		registered = g_disp_addr[i].load(std::memory_order_acquire) == display;
 	}
-	if (!PssrFrameGen() || display == 0 || !registered || w != g_fg.hl_src_w || h != g_fg.hl_src_h) {
+	if (!PssrFrameGen() || !FgHudlessWanted()) return false;
+	if (display == 0 || !registered || w != g_fg.hl_src_w || h != g_fg.hl_src_h) {
 		static std::atomic<unsigned> told {0};
 		if (told.fetch_add(1) < 3) {
 			LogJson(R"({"event":"pssr_hudless_reject","display":"0x%llx","registered":%d,"size":[%u,%u],"source":[%u,%u]})",
@@ -8693,7 +8726,8 @@ bool FgHudlessWanted() {
 bool FgHudlessShaderMatch(uint64_t) { return false; }
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
-bool FgPssrHudlessShaderMatch(uint64_t) { return false; }
+bool PssrSceneBlit(uint64_t) { return false; }
+void PssrEdgeAA(uint64_t, uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&) {}
 bool FgPssrHudlessCopy(uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) {
 	return false;
