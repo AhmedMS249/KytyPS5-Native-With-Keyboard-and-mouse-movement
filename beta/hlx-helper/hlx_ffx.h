@@ -11,9 +11,9 @@ inline uint32_t HlxDispatchFlags(uint32_t flags) {
 
 inline void HlxTraceDispatch(uint64_t id, const ffxDispatchDescUpscale& d, uint32_t flags, unsigned status) {
 	std::printf("HLX_FFX id=%llu status=%u create=%#x dispatch=%#x color=%d depth=%d motion=%d output=%d "
-	            "reactive=%d exposure=%d jitter=%g,%g mv=%g,%g pre=%g reset=%d ms=%g near=%g far=%g\n",
+	            "reactive=%d exposure=%d jitter=%g,%g mv=%g,%g pre=%g reset=%d ms=%g near=%g far=%g fov=%g\n",
 	            static_cast<unsigned long long>(id), status, flags, d.flags, !!d.color.resource, !!d.depth.resource,
 	            !!d.motionVectors.resource, !!d.output.resource, !!d.reactive.resource, !!d.exposure.resource,
 	            d.jitterOffset.x, d.jitterOffset.y, d.motionVectorScale.x, d.motionVectorScale.y, d.preExposure,
-	            d.reset, d.frameTimeDelta, d.cameraNear, d.cameraFar);
+	            d.reset, d.frameTimeDelta, d.cameraNear, d.cameraFar, d.cameraFovAngleVertical);
 }

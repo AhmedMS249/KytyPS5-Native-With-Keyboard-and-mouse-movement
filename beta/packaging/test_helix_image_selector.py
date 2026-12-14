@@ -61,6 +61,63 @@ class HelixImageSelectorTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.select({PSSR: bad}), {})
 
+    def select_gta(self, options):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = shutil.copy(Path(__file__).with_name("selector-relocated.sh"), root)
+            (root / "emulator").mkdir()
+            gta_bin = root / "emulator/kyty_emulator_gta_vi"
+            gta_bin.write_text("#!/bin/sh\nexit 0\n")
+            gta_bin.chmod(0o700)
+            (root / "tools/upscaler-scan").mkdir(parents=True)
+            profile = root / "PPSA38500-01.002.001-f32c890c6adf.tested.json"
+            profile.write_text('{"capabilities":{"upscaler":{"state":"available"},"frame_generation":{"state":"available"}},"runtime":{"adapter":"taa_static_v1"}}')
+            (root / "tools/upscaler-scan/kyty-upscaler-scan").write_text(f'import sys\nprint("{profile}")\n')
+            (root / "prepare-runtime.py").write_text(
+                f'import sys\n'
+                f'if "--title" in sys.argv: print("PPSA38500")\n'
+                f'elif "--zswap-policy" in sys.argv: print("auto")\n'
+                f'elif "--gta-profile" in sys.argv: print("{profile}")\n'
+                f'elif "--archive-codec" in sys.argv: print("zar")\n'
+            )
+            hlx = root / "upscalers"
+            (hlx / "proton/bin").mkdir(parents=True)
+            wine = hlx / "proton/bin/wine"
+            wine.write_text("#!/bin/sh\nexit 0\n")
+            wine.chmod(0o700)
+            (hlx / "helper").mkdir(parents=True)
+            (hlx / "helper/hlx_server.exe.so").touch()
+            (hlx / "dlls/hlx").mkdir(parents=True)
+            (hlx / "dlls/hlx/amd_fidelityfx_upscaler_dx12.dll").touch()
+            (hlx / "dlls/hlx/amd_fidelityfx_upscaler_vk.dll").touch()
+            (hlx / "dlls/hlx-dlss").mkdir(parents=True)
+            (hlx / "dlls/hlx-dlss/helixsr.dll").touch()
+            env = dict(PATH=os.environ["PATH"], HOME=tmp, KYTYPS5_DATA_ROOT=tmp,
+                       KYTY_EMULATOR_SELECTOR_DRY_RUN="1", KYTYPS5_ZSWAP_SHRINKER="auto",
+                       KYTY_NATIVE_UPSCALER_BUILD="1", KYTY_UPSCALER="hlx_dlss_e",
+                       KYTY_UPSCALE_PRESET="performance", **options)
+            result = subprocess.run(["bash", script, "--game", "/fake/gta"], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines()) if k.startswith("KYTY_")}
+
+    def test_gta_temporal_defaults_and_overrides(self):
+        base = self.select_gta({})
+        self.assertEqual(base.get("KYTY_GTA_TAA_MASK"), "1")
+        self.assertEqual(base.get("KYTY_HLX_DESPECKLE"), "1")
+        self.assertNotIn(TEMPORAL, base)
+
+        strict = self.select_gta({TEMPORAL: "1"})
+        self.assertEqual(strict.get(TEMPORAL), "1")
+        self.assertEqual(strict.get("KYTY_GTA_TAA_MASK"), "1")
+        self.assertEqual(strict.get("KYTY_HLX_DESPECKLE"), "0")
+
+        override = self.select_gta({TEMPORAL: "1", "KYTY_GTA_TAA_MASK": "0", "KYTY_HLX_DESPECKLE": "1"})
+        self.assertEqual(override.get("KYTY_GTA_TAA_MASK"), "0")
+        self.assertEqual(override.get("KYTY_HLX_DESPECKLE"), "1")
+
+        glint = self.select_gta({TEMPORAL: "1", "KYTY_HLX_DESPECKLE": "2"})
+        self.assertEqual(glint.get("KYTY_HLX_DESPECKLE"), "2")
+
     def test_safe_launch_and_other_backends_drop_them(self):
         on = {INPLACE: "1", PROBE: "1", TEMPORAL: "1", TRANSFER: "srgb", PSSR: "linear"}
         for route in [dict(KYTYPS5_SAFE_LAUNCH="1"), dict(KYTYPS5_RUNTIME_BACKEND="mastag")]:

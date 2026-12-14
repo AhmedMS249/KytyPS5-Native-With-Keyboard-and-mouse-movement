@@ -532,6 +532,14 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			qm.header.type            = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE;
 			qm.gpuMemoryUsageUpscaler = &mu;
 			if (ffx_query(&ctx, &qm.header) == 0) printf("HLX_SERVER memory total=%.1f MiB\n", mu.totalUsageInBytes / 1048576.0);
+			ffxQueryDescUpscaleGetResourceRequirements qr {};
+			qr.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS;
+			const uint32_t qst = ffx_query(&ctx, &qr.header);
+			if (qst == 0)
+				printf("HLX_SERVER resources required=0x%llx optional=0x%llx (vk)\n",
+				       (unsigned long long)qr.required_resources, (unsigned long long)qr.optional_resources);
+			else
+				printf("HLX_SERVER resources query status=%u (vk)\n", (unsigned)qst);
 		}
 		fflush(stdout);
 		return 0;

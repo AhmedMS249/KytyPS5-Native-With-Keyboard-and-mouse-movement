@@ -487,6 +487,19 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 			ctx = nullptr;
 			return st;
 		}
+		if (query) {
+			ffxQueryGetProviderVersion pv {};
+			pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+			if (query(&ctx, &pv.header) == 0 && pv.versionName) printf("HLX_SERVER provider %s (d3d12)\n", pv.versionName);
+			ffxQueryDescUpscaleGetResourceRequirements qr {};
+			qr.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS;
+			const uint32_t qst = query(&ctx, &qr.header);
+			if (qst == 0)
+				printf("HLX_SERVER resources required=0x%llx optional=0x%llx (d3d12)\n",
+				       (unsigned long long)qr.required_resources, (unsigned long long)qr.optional_resources);
+			else
+				printf("HLX_SERVER resources query status=%u (d3d12)\n", (unsigned)qst);
+		}
 		return 0;
 	};
 	auto drop_fsr4 = [&]() {

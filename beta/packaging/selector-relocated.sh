@@ -25,7 +25,7 @@ scream_title="${KYTY_BC250_TITLE_ID:-}"
 user_spin_pacer="${KYTY_NATIVE_GPU_SPIN_PACER:-}"
 user_pops_sleep="${KYTY_NATIVE_GPU_POPS_SLEEP:-}"
 user_hlx_despeckle="${KYTY_HLX_DESPECKLE:-}"
-# GTA VI: the history-control image as HLX's mask stays on unless explicitly 0 (an A/B of an unproven input).
+# GTA VI: [2, 336] is empirically verified as the per-frame R8 reactive/particle mask; keep enabled unless explicitly 0.
 user_gta_taa_mask="${KYTY_GTA_TAA_MASK:-}"
 user_amm_apr_order="${KYTY_AMM_APR_ORDER:-}"
 # Retain explicit candidate settings across the legacy environment strip.
@@ -466,13 +466,20 @@ PYJITTER
         fi
         export KYTY_NATIVE_GPU_REGISTER_ONCE=1 KYTY_NATIVE_GPU_PACK_RESTORE=1 KYTY_NATIVE_GPU_TYPED_BASE_ELISION=1
         export KYTY_PM4_FLAT_REUSE=0 KYTY_QUIET_PLAY=1
-        # Only the explicit A/B override binds the unidentified history image in temporal mode.
-        if [[ "$user_gta_taa_mask" == 0 || ( "${candidate_overrides[KYTY_GTA_TEMPORAL]:-}" == 1 && "$user_gta_taa_mask" != 1 ) ]]; then
+        # GTA VI [2, 336] is empirically verified as the per-frame R8 reactive/particle mask (0 on opaque geometry,
+        # non-zero on unvectored moving leaves/particles). Keep it enabled unless the user explicitly sets 0.
+        if [[ "$user_gta_taa_mask" == 0 ]]; then
             export KYTY_GTA_TAA_MASK=0
         else
             export KYTY_GTA_TAA_MASK=1
         fi
-        export KYTY_HLX_EARLY_GUIDES=1 KYTY_HLX_DESPECKLE="${user_hlx_despeckle:-1}" KYTY_UPSCALER_COMPOSITE_KEEP_TAA=0
+        # In strict temporal mode (KYTY_GTA_TEMPORAL=1), default despeckle off (0) to preserve 1 px wires, foliage,
+        # and highlights; explicit KYTY_HLX_DESPECKLE always wins, and the default route stays at 1.
+        default_hlx_despeckle=1
+        if [[ "${candidate_overrides[KYTY_GTA_TEMPORAL]:-}" == 1 ]]; then
+            default_hlx_despeckle=0
+        fi
+        export KYTY_HLX_EARLY_GUIDES=1 KYTY_HLX_DESPECKLE="${user_hlx_despeckle:-$default_hlx_despeckle}" KYTY_UPSCALER_COMPOSITE_KEEP_TAA=0
         export KYTY_APR_FADVISE="$apr_fadvise" KYTY_ZAR_FADVISE=random KYTY_DUALSENSE_BT_HAPTICS=0
         # Keep the corrections available if native frame generation is enabled in the PS menu later.
         export KYTY_FRAMEGEN_EDGE="$fg_edge" KYTY_FRAMEGEN_LOCAL="$fg_local"
