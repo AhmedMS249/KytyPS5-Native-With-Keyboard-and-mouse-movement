@@ -248,8 +248,8 @@ void TestHelixDescriptors() {
 	// kernel references to the receiver, including during truncation.
 	int sockets[2];
 	Check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0, "Helix socket pair");
-	for (int count: {6, 3, 7}) {
-		int sent[7];
+	for (int expected: {6, 7}) for (int count: {6, 3, 7, 8}) {
+		int sent[8];
 		std::fill_n(sent, count, sockets[0]);
 		alignas(cmsghdr) char control[CMSG_SPACE(sizeof(sent))] {};
 		char byte = 0;
@@ -265,17 +265,17 @@ void TestHelixDescriptors() {
 		c->cmsg_len = CMSG_LEN(count * sizeof(int));
 		std::memcpy(CMSG_DATA(c), sent, count * sizeof(int));
 		Check(sendmsg(sockets[0], &message, 0) == 1, "send Helix test descriptors");
-		int received[6] {-1, -1, -1, -1, -1, -1};
+		int received[7] {-1, -1, -1, -1, -1, -1, -1};
 		message.msg_controllen = CMSG_SPACE(sizeof(received));
 		Check(recvmsg(sockets[1], &message, MSG_CMSG_CLOEXEC) == 1, "receive Helix test descriptors");
-		Check(NativeUpscaler::TakeHlxDescriptors(message, received) == (count == 6), "exactly six Helix images");
+		Check(NativeUpscaler::TakeHlxDescriptors(message, received, expected) == (count == expected), "exact negotiated Helix image count");
 		int closed = 0;
 		for (int fd: received) {
 			if (fd < 0) continue;
 			Check(close(fd) == 0, "received handle owned even for invalid layout");
 			++closed;
 		}
-		Check(closed == std::min(count, 6), "all received handles accounted for");
+		Check(closed == std::min(count, 7), "all received handles accounted for");
 	}
 	close(sockets[0]);
 	close(sockets[1]);

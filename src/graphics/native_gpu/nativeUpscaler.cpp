@@ -9,6 +9,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/hlxDescriptors.h"
+#include "graphics/native_gpu/upscaler/hlxLayout.h"
 #include "graphics/native_gpu/upscaler/hlxSkipNote.h"
 #include "graphics/native_gpu/upscaler/liveResizeGuard.h"
 #include "graphics/native_gpu/upscaler/pssrBridge.h"
@@ -460,6 +461,13 @@ constexpr uint64_t kPssrTables  = 0x21000; // KYTY_NATIVE_PSSR=linear: scale4_a0
 constexpr uint32_t kPssrTableCount = 32;    // (128 bytes each; the translator runs at most a few frames ahead)
 constexpr uint64_t kControlSize = 0x22000;
 constexpr uint64_t kSampleStride = 8192; // per slot, six 8x8 float4 planes plus tables
+bool PssrExposure() {
+	static const bool requested = [] {
+		const auto* opt = std::getenv("KYTY_PSSR_EXPOSURE");
+		return opt && std::strcmp(opt, "khl2") == 0;
+	}();
+	return requested && Loader::GtaPssr::Enabled();
+}
 bool PssrSamples() {
 	static const bool requested = [] {
 		const auto* opt = std::getenv("KYTY_PSSR_TRACE");
@@ -487,7 +495,7 @@ struct Device {
 	std::atomic<int>       state {0}; // 0 none, 1 allocating, 2 ready, -1 failed, -2 cleanup failed
 	bool                   ok = false;
 	KfdBuffer              control, staging;
-	std::array<Region, kResCount> region {}; // by Res; kExposure unused
+	std::array<Region, kResCount> region {}; // by Res; kExposure only in KHL2
 	std::array<ShaderTextureResource, kResCount> hlx {}; // HLX mode: the server's shared textures, by Res
 	std::array<uint64_t, kResCount> cleared_dims {};     // synthetic mask (w<<32|h) already zeroed on GPU
 	uint64_t               staging_need = 0;
@@ -528,9 +536,9 @@ bool Plain2D(const ShaderTextureResource& t) {
 }
 
 // ---- HLX server (helper/hlx_server.cpp): wire format shared with it ------------------------------
-constexpr uint32_t kLayoutMagic = 0x314c484bu, kFrameMagic = 0x3146484bu, kPrepMagic = 0x3150484bu,
+constexpr uint32_t kFrameMagic = 0x3146484bu, kPrepMagic = 0x3150484bu,
                    kGoMagic = 0x3147484bu, kDoneMagic = 0x3144484bu;
-constexpr unsigned kHlxOrder[6] = {kColor, kDepth, kMotion, kReactive, kComposition, kOutput};
+constexpr unsigned kHlxOrder[] = {kColor, kDepth, kMotion, kReactive, kComposition, kOutput, kExposure};
 // KYTY_HLX_EARLY_RELEASE: WireLayout.pad bit 0 asks the helper for a note right after it submits a frame's job, before
 // it waits for it (same first 16 bytes as WireDone).
 constexpr uint32_t kSubmittedMagic = 0x3153484bu; // "KHS1"
@@ -549,21 +557,8 @@ struct WireGo {
 	uint32_t cancel;
 	uint64_t id;
 };
-struct WireRegion {
-	uint64_t offset;
-	uint32_t w, h, pitch, format, bpp, pad;
-};
-struct WireLayout {
-	uint32_t   magic, count;
-	uint64_t   total;
-	WireRegion r[6];
-	uint32_t   flags, pad;
-};
-struct WireLayoutReply {
-	uint32_t magic;
-	int32_t  status;
-	uint64_t size[6]; // followed by six fds (SCM_RIGHTS), in kHlxOrder
-};
+using WireLayout = HlxWire::Layout;
+using WireLayoutReply = HlxWire::Reply;
 struct WireFrame {
 	uint32_t magic, reset;
 	uint64_t id;
@@ -1027,8 +1022,9 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 		return false;
 	}
 	WireLayout l {};
-	l.magic = kLayoutMagic;
-	l.count = 6;
+	const bool exposure = pssr_flags && g_dev.region[kExposure].bytes;
+	l.magic = exposure ? HlxWire::kSeven : HlxWire::kSix;
+	l.count = exposure ? 7 : 6;
 	l.total = total;
 	// HDR, depth inverted, infinite far, dynamic resolution. No auto exposure: the title's FSR3 reads its default exposure
 	// (FidelityFX's 1x1 R32G32 "DefaultExposure", 0 = exposure 1; its accumulate binding, handle 18, held 0 through two minutes
@@ -1050,40 +1046,44 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 	g_layout_flags.store(l.flags, std::memory_order_release);
 	// An older helper ignores these and sends no note.
 	l.pad = pssr_flags ? 0u : (EarlyReleaseWanted() || EarlyStartOn() ? kLayoutWantSubmitted : 0u) | (EarlyStartOn() ? kLayoutEarlyStart : 0u);
-	for (unsigned k = 0; k < 6; k++) {
+	for (unsigned k = 0; k < l.count; k++) {
 		const auto& r = g_dev.region[kHlxOrder[k]];
-		l.r[k]        = {r.offset, r.w, r.h, r.pitch, r.format, r.bpp, 0};
+		(k == 6 ? l.exposure : l.r[k]) = {r.offset, r.w, r.h, r.pitch, r.format, r.bpp, 0};
+	}
+	if (!l.Valid(l.Bytes()) || (exposure && (backend != UpscalerKind::Hlx || warm_dlss))) {
+		close(s);
+		return false;
 	}
 	LogJson("{\"event\":\"hlx_startup\",\"phase\":\"send_layout\"}");
-	if (send(s, &l, sizeof(l), MSG_NOSIGNAL) != sizeof(l)) {
+	if (send(s, &l, l.Bytes(), MSG_NOSIGNAL) != static_cast<ssize_t>(l.Bytes())) {
 		close(s);
 		return false;
 	}
 	WireLayoutReply rep {};
-	alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int) * 6)] {};
+	alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int) * 7)] {};
 	iovec           io {&rep, sizeof(rep)};
 	msghdr          m {};
 	m.msg_iov        = &io;
 	m.msg_iovlen     = 1;
 	m.msg_control    = ctl;
 	m.msg_controllen = sizeof(ctl);
-	int  fds[6]      = {-1, -1, -1, -1, -1, -1};
+	int  fds[7]      = {-1, -1, -1, -1, -1, -1, -1};
 	bool got         = false;
 	ssize_t received;
 	do {
 		received = recvmsg(s, &m, MSG_CMSG_CLOEXEC);
 	} while (received < 0 && errno == EINTR);
-	got = received >= 0 && TakeHlxDescriptors(m, fds) && received == sizeof(rep) &&
-	      rep.magic == kLayoutMagic && rep.status == 0;
+	got = received >= 0 && TakeHlxDescriptors(m, fds, l.count) && received == static_cast<ssize_t>(l.ReplyBytes()) &&
+	      rep.magic == l.magic && rep.status == 0;
 	LogJson("{\"event\":\"hlx_startup\",\"phase\":\"layout_reply\",\"ok\":%d}", got ? 1 : 0);
 	if (got && warm_dlss) {
 		got = WarmHlxDlss(s, l);
 	}
-	for (unsigned k = 0; k < 6 && got; k++) {
+	for (unsigned k = 0; k < l.count && got; k++) {
 		const unsigned i = kHlxOrder[k];
 		const auto&    r = g_dev.region[i];
 		LogJson("{\"event\":\"hlx_startup\",\"phase\":\"import_texture\",\"index\":%u}", k);
-		got = ImportTexture(fds[k], 0x640000000000ull + k * 0x10000000ull, rep.size[k], r.format, r.w, r.h, &g_dev.hlx[i]);
+		got = (!exposure || (rep.size[k] > 0 && rep.size[k] <= 0x10000000ull)) && ImportTexture(fds[k], 0x640000000000ull + k * 0x10000000ull, rep.size[k], r.format, r.w, r.h, &g_dev.hlx[i]);
 	}
 	if (g_hlx_out_fd >= 0) {
 		close(g_hlx_out_fd);
@@ -1122,7 +1122,7 @@ bool EnsureControl() {
 		return true;
 	}
 	KfdBuffer control;
-	if (!control.Create(kControlSize + (PssrSamples() ? kSlots * kSampleStride : 0), true)) {
+	if (!control.Create(kControlSize + ((PssrExposure() || PssrSamples()) ? kSlots * kSampleStride : 0), true)) {
 		LogJson("{\"event\":\"error\",\"what\":\"control buffer\"}");
 		return false;
 	}
@@ -1282,6 +1282,12 @@ bool InitDevice(const Snapshot& s) {
 		r.offset = at;
 		r.bytes  = static_cast<uint64_t>(r.pitch) * r.h * r.bpp;
 		at       = (at + r.bytes + 0xffffu) & ~0xffffull;
+	}
+	if (s.stage == kPssrStage && s.res[kExposure].present) {
+		// Always append the R32F scalar region after the existing six.
+		g_dev.region[kExposure] = {at, 256, 1, 1, 4, 64, 22};
+		at += 65536;
+		at_full += 65536;
 	}
 	if (fit) {
 		LogJson("{\"event\":\"upscaler_fit\",\"bytes\":%llu,\"bytes_without\":%llu,\"saved_mib\":%.1f,\"color\":[%u,%u],\"output\":[%u,%u],"
@@ -3160,9 +3166,21 @@ void Worker() {
 			continue;
 		}
 		if (s->stage == kPssrStage && Loader::GtaPssr::Enabled()) {
-			LogJson(R"({"event":"pssr_pack_eop","id":%llu,"source":%llu,"formats":[%u,%u,%u],"exposure_bound":false})",
+			LogJson(R"({"event":"pssr_pack_eop","id":%llu,"source":%llu,"formats":[%u,%u,%u],"exposure_bound":%d})",
 			        (unsigned long long)s->id, (unsigned long long)s->source_id, g_dev.region[kColor].format,
-			        g_dev.region[kDepth].format, g_dev.region[kMotion].format);
+			        g_dev.region[kDepth].format, g_dev.region[kMotion].format, s->res[kExposure].present);
+			if (s->res[kExposure].present) {
+				// The scalar mapping was measured on replicated RGBA. Validate the actual
+				// same-frame source after the pack EOP before letting FSR consume X.
+				float x[4];
+				std::memcpy(x, g_dev.control.cpu + kControlSize + (w.id % kSlots) * kSampleStride + 3072, sizeof(x));
+				if (!std::isfinite(x[0]) || x[0] <= 0 || x[1] != x[0] || x[2] != x[0] || x[3] != x[0]) {
+					LogJson(R"({"event":"fallback","invocation":%llu,"why":"exposure_value"})", (unsigned long long)w.id);
+					g_hlx_reset.store(true);
+					Release(*s, false);
+					continue;
+				}
+			}
 		}
 		if (w.id <= 2) {
 			// For tools/verify_contract.py --log: decoded from the descriptors the named jobs were verified with.
@@ -3377,7 +3395,7 @@ void Worker() {
 				        s->predicted, s->reused, s->res[kReactive].present, s->filtered, prepared, released_early, ok, d.gpu_ms_hlx,
 				        d.gpu_ms_total, d.gpu_ts_end > d.gpu_ts_begin, rt);
 			}
-			if (StallWanted() && s->id > 8) { // a frame 8 boundaries back has long resumed: its whole stall
+			if (StallWanted() && s->id > 8 && !(s->stage == kPssrStage && PssrSamples())) { // a frame 8 boundaries back has long resumed: its whole stall
 				static double   sum_stall = 0, max_stall = 0;
 				static double   sum_before = 0, max_before = 0, sum_job = 0, sum_after = 0, max_after = 0;
 				static unsigned stalls = 0, splits = 0;
@@ -6260,6 +6278,10 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	s->res[kDepth] = {0, PssrBridge::Tex(r.depth), true};
 	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};
 	s->res[kOutput] = {0, PssrBridge::Tex(r.output), true};
+	if (PssrExposure()) {
+		if (g_dev.control.size <= kControlSize || static_cast<UpscalerKind>(g_upscaler.load()) != UpscalerKind::Hlx) return "exposure_layout";
+		s->res[kExposure] = {0, PssrBridge::Tex(r.exposure), true};
+	}
 	const Temporal::History next {s->source_id, r.context, r.width, r.height, MonoSec()};
 	const bool reset = g_pssr.history.Reset(next, (r.flags & Libs::Graphics::Pssr::kReset) ||
 	                                                 e.context_generation != g_pssr.context_generation);
@@ -6284,7 +6306,8 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	if (!DeviceReady(*s)) return "starting";
 	if (g_hlx.load() < 0 || g_layout_flags.load() != s->pssr_flags || g_dev.region[kColor].w != r.width || g_dev.region[kColor].h != r.height ||
 	    g_dev.region[kOutput].w != e.context_width || g_dev.region[kOutput].h != e.context_height ||
-	    g_dev.region[kReactive].w != 1 || g_dev.region[kComposition].w != 1) {
+	    g_dev.region[kReactive].w != 1 || g_dev.region[kComposition].w != 1 ||
+	    s->res[kExposure].present != bool(g_dev.region[kExposure].bytes)) {
 		RequestHlxRetirement();
 		g_hlx_reset.store(true);
 		return "layout";
@@ -6305,10 +6328,11 @@ void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx)
 		WriteTableAt(table, image, plane, g_dev.control.va + base + i * 1024);
 		EmitDispatch(i < 4 ? out->before : out->inspect, kCodePack, table, plane, n, n, false);
 	};
+	sample(3, PssrBridge::Tex(r.exposure), 1);
+	if (!PssrSamples()) return;
 	sample(0, PssrBridge::Tex(r.input), 8);
 	sample(1, PssrBridge::Tex(r.depth), 8);
 	sample(2, PssrBridge::Tex(r.motion), 8);
-	sample(3, PssrBridge::Tex(r.exposure), 1);
 	sample(4, PssrBridge::Tex(r.output), 8);
 	if (hlx) sample(5, g_dev.hlx[kOutput], 8);
 }
@@ -6320,6 +6344,15 @@ void ReadPssrSamples(uint64_t id, bool hlx) {
 	const auto flag = [&](uint64_t off) {
 		return *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + off + slot * 4);
 	};
+	if (hlx && StallWanted()) {
+		auto* a = reinterpret_cast<volatile uint64_t*>(g_dev.control.cpu + kControlSize + slot * kSampleStride + 7168);
+		auto* b = reinterpret_cast<volatile uint64_t*>(g_dev.control.cpu + kStamps + slot * 16);
+		const uint64_t t0 = a[0], t1 = b[0], t2 = b[1], t3 = a[1];
+		if (t0 && t0 < t1 && t1 < t2 && t2 < t3) {
+			LogJson(R"({"event":"pssr_cost","id":%llu,"pack_ms":%.5f,"gate_ms":%.5f,"unpack_ms":%.5f})",
+			        (unsigned long long)id, (t1 - t0) / 1e5, (t2 - t1) / 1e5, (t3 - t2) / 1e5);
+		}
+	}
 	const bool unpack = hlx && flag(kFlags) == 1 && flag(kFailFlags) == 0;
 	unsigned equal = 0, values = 0;
 	float peak = 0;
@@ -6433,9 +6466,12 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		                           static_cast<unsigned long long>(seq), reason);
 	}
 	if (Loader::GtaPssr::Enabled() && (hlx || linear)) {
-		if (PssrSamples() && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
+		if ((PssrSamples() || (hlx && PssrExposure())) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
 		out->dispatch_id = e.dispatch_id;
 		out->output_va = PssrBridge::Tex(r.output).Base40();
+		LogJson(R"({"event":"pssr_views","source":%u,"color":"0x%llx","depth":"0x%llx","motion":"0x%llx","exposure":"0x%llx"})",
+		        e.dispatch_id, (unsigned long long)PssrBridge::Tex(r.input).Base40(), (unsigned long long)PssrBridge::Tex(r.depth).Base40(),
+		        (unsigned long long)PssrBridge::Tex(r.motion).Base40(), (unsigned long long)PssrBridge::Tex(r.exposure).Base40());
 		LogJson(R"({"event":"pssr_boundary","source":%u,"id":%llu,"hlx":%d,"output":"0x%llx"})",
 		        e.dispatch_id, (unsigned long long)out->retire_id, hlx, (unsigned long long)out->output_va);
 	}
@@ -6469,6 +6505,10 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 
 uint64_t StallStampAddr(uint64_t id, unsigned which) {
 	if (!StallWanted() || g_dev.control.cpu == nullptr) return 0;
+	if (which >= 2) {
+		if (!PssrSamples() || g_dev.control.size <= kControlSize || which > 3) return 0;
+		return g_dev.control.va + kControlSize + (id % kSlots) * kSampleStride + 7168 + (which - 2) * 8;
+	}
 	return g_dev.control.va + kStamps + (id % kSlots) * 16u + which * 8u;
 }
 
@@ -7299,7 +7339,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		const auto& r = g_dev.region[i];
 		const auto& t = s->res[i].t;
 		if (pssr) {
-			const auto format = i == kDepth ? 22u : i == kMotion ? 29u : 71u;
+			const auto format = (i == kDepth || i == kExposure) ? 22u : i == kMotion ? 29u : 71u;
 			return s->res[i].present && r.bytes && r.format == format && s->dims[i][0] <= r.w && s->dims[i][1] <= r.h;
 		}
 		return s->res[i].present && Plain2D(t) && r.bytes != 0 && (ignore_extent || (s->dims[i][0] <= r.w && s->dims[i][1] <= r.h)) &&
@@ -7403,6 +7443,12 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 			}
 			const uint64_t code = !pssr && i == kDepth && Prof().taa_depth_linear ? kCodeCopy1Rz : CopyCode(g_dev.region[i].format);
 			EmitDispatch(out->before, code, t, g_dev.region[i], s->dims[i][0], s->dims[i][1], compute_ring);
+		}
+		if (pssr && s->res[kExposure].present) {
+			if (!fits(kExposure) || table + 2 > kTablesPerSlot) return false;
+			const uint64_t t = kTables + (slot * kTablesPerSlot + table++) * 64u;
+			WriteCopyTable(t, s->res[kExposure].t, g_dev.hlx[kExposure]);
+			EmitDispatch(out->before, kCodeCopy1, t, g_dev.region[kExposure], 1, 1, false);
 		}
 		if (s->stage == 5) {
 			// The same pre-filter scene T# as copy4, plus already packed

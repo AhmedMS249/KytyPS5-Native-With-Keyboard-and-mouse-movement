@@ -5992,6 +5992,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
 		emit_barrier_raw(true);
+		const uint64_t trace = upscaler.dispatch_id && upscaler.gate ? NativeUpscaler::StallStampAddr(upscaler.id, 2) : 0;
+		if (trace) EmitTimestampRelease(body, trace, m_compute_ring);
 		body.insert(body.end(), upscaler.before.begin(), upscaler.before.end());
 		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 		body.push_back((4u << 8u) | 7u);
@@ -6021,6 +6023,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
 		}
+		if (trace) EmitTimestampRelease(body, trace + 8, m_compute_ring);
 		if (!upscaler.inspect.empty()) {
 			body.insert(body.end(), upscaler.inspect.begin(), upscaler.inspect.end());
 			body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));

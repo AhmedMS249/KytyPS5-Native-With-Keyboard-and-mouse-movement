@@ -424,19 +424,19 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 
 	ID3D12Resource* tex[kRegions] {};
 	uint32_t        tex_w[kRegions] {};
-	int             fds[kRegions] {-1, -1, -1, -1, -1, -1};
-	LayoutReply     rep {kLayoutMagic, 0, {}};
+	int             fds[kRegions] {-1, -1, -1, -1, -1, -1, -1};
+	LayoutReply     rep {lay.magic, 0, {}};
 	WineVkInterop   vk;
 	if (!vk.Init()) return 7;
-	for (uint32_t i = 0; i < kRegions; i++) {
-		tex_w[i] = lay.r[i].w;
+	for (uint32_t i = 0; i < lay.count; i++) {
+		tex_w[i] = lay.At(i).w;
 		D3D12_RESOURCE_DESC d {};
 		d.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		d.Width            = lay.r[i].w;
-		d.Height           = lay.r[i].h;
+		d.Width            = lay.At(i).w;
+		d.Height           = lay.At(i).h;
 		d.DepthOrArraySize = 1;
 		d.MipLevels        = 1;
-		d.Format           = Gfx10ToDxgi(lay.r[i].format);
+		d.Format           = Gfx10ToDxgi(lay.At(i).format);
 		d.SampleDesc.Count = 1;
 		d.Flags            = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 		if (d.Format == DXGI_FORMAT_UNKNOWN) return 8;
@@ -444,10 +444,10 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		        "shared texture");
 		HANDLE h = nullptr;
 		CheckHr(dev->CreateSharedHandle(tex[i], nullptr, GENERIC_ALL, nullptr, &h), "shared texture handle");
-		fds[i] = vk.ImportAndExport(h, Gfx10ToVkF(lay.r[i].format), lay.r[i].w, lay.r[i].h, &rep.size[i]);
+		fds[i] = vk.ImportAndExport(h, Gfx10ToVkF(lay.At(i).format), lay.At(i).w, lay.At(i).h, &rep.size[i]);
 		if (fds[i] < 0) rep.status = -1;
 	}
-	if (!HlxSendLayoutReply(conn, rep, fds)) return 7;
+	if (!HlxSendLayoutReply(conn, lay, rep, fds)) return 7;
 
 #ifndef HLX_FSR_ONLY
 	HlxDlss    dlss;
@@ -520,7 +520,9 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
 		}
 		unsigned st = 0;
-		if (f.backend == 1) {
+		if (lay.magic == HlxWire::kSeven && f.backend != 0) {
+			st = 3u; // No seven-region NGX contract.
+		} else if (f.backend == 1) {
 			drop_fsr4();
 #ifndef HLX_FSR_ONLY
 			st = dlss_path && dlss.Load(dlss_path, preloaded_dlss, dlss_appdata ? dlss_appdata : "C:\\", dev)
@@ -550,6 +552,7 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 				d.color                      = ffxApiGetResourceDX12(tex[kColor]);
 				d.depth                      = ffxApiGetResourceDX12(tex[kDepth]);
 				d.motionVectors              = ffxApiGetResourceDX12(tex[kMotion]);
+				if (lay.magic == HlxWire::kSeven) d.exposure = ffxApiGetResourceDX12(tex[kExposure]);
 				if (tex_w[kReactive] > 1) d.reactive = ffxApiGetResourceDX12(tex[kReactive]);
 				if (tex_w[kComposition] > 1) d.transparencyAndComposition = ffxApiGetResourceDX12(tex[kComposition]);
 				d.output                     = ffxApiGetResourceDX12(tex[kOutput], FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -569,7 +572,7 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 				d.enableSharpening        = got == (ssize_t)sizeof(f) && f.sharpen != 0 && f.sharpness >= 0 && f.sharpness <= 1;
 				d.sharpness               = d.enableSharpening ? f.sharpness : 0.0f;
 				st                        = dispatch(&ctx, &d.header);
-				if (frame_idx < 3 || frame_idx % 300 == 0) HlxTraceDispatch(f.id, d, lay.flags, st);
+				if (lay.magic == HlxWire::kSeven || frame_idx < 3 || frame_idx % 300 == 0) HlxTraceDispatch(f.id, d, lay.flags, st);
 			}
 		}
 		if (sample_ts) {

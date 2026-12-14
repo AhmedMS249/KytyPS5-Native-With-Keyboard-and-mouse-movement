@@ -342,10 +342,10 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 #ifndef HLX_FSR_ONLY
 	NVSDK_NGX_Resource_VK ngx_res[kRegions] {};
 #endif
-	int                   fds[kRegions] {-1, -1, -1, -1, -1, -1};
-	LayoutReply           rep {kLayoutMagic, 0, {}};
-	for (uint32_t i = 0; i < kRegions; i++) {
-		const VkFormat vf = Gfx10ToVk(lay.r[i].format);
+	int                   fds[kRegions] {-1, -1, -1, -1, -1, -1, -1};
+	LayoutReply           rep {lay.magic, 0, {}};
+	for (uint32_t i = 0; i < lay.count; i++) {
+		const VkFormat vf = Gfx10ToVk(lay.At(i).format);
 		if (vf == VK_FORMAT_UNDEFINED) return 8;
 		VkExternalMemoryImageCreateInfo emi {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
 		emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -353,7 +353,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		ic.pNext         = &emi;
 		ic.imageType     = VK_IMAGE_TYPE_2D;
 		ic.format        = vf;
-		ic.extent        = {lay.r[i].w, lay.r[i].h, 1};
+		ic.extent        = {lay.At(i).w, lay.At(i).h, 1};
 		ic.mipLevels     = 1;
 		ic.arrayLayers   = 1;
 		ic.samples       = VK_SAMPLE_COUNT_1_BIT;
@@ -415,8 +415,8 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		ngx_res[i].Resource.ImageViewInfo.Image            = imgs[i];
 		ngx_res[i].Resource.ImageViewInfo.SubresourceRange = ivci.subresourceRange;
 		ngx_res[i].Resource.ImageViewInfo.Format           = vf;
-		ngx_res[i].Resource.ImageViewInfo.Width            = lay.r[i].w;
-		ngx_res[i].Resource.ImageViewInfo.Height           = lay.r[i].h;
+		ngx_res[i].Resource.ImageViewInfo.Width            = lay.At(i).w;
+		ngx_res[i].Resource.ImageViewInfo.Height           = lay.At(i).h;
 #endif
 
 		VkMemoryGetFdInfoKHR gfi {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
@@ -424,7 +424,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 		VkResult fr    = host_get_fd(native_device, &gfi, &fds[i]);
 		rep.size[i]    = req.size;
-		printf("HLX_SERVER export %ux%u format=%d memory_type=%u size=%llu status=%d fd=%d\n", lay.r[i].w, lay.r[i].h,
+		printf("HLX_SERVER export %ux%u format=%d memory_type=%u size=%llu status=%d fd=%d\n", lay.At(i).w, lay.At(i).h,
 		       (int)vf, mem_type, (unsigned long long)req.size, (int)fr, fds[i]);
 		if (fr != VK_SUCCESS || fds[i] < 0) rep.status = -1;
 	}
@@ -434,7 +434,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		CheckVk(vkBeginCommandBuffer(cmd_buf[0], &bi), "init begin");
 		VkImageMemoryBarrier barriers[kRegions] {};
-		for (uint32_t i = 0; i < kRegions; i++) {
+		for (uint32_t i = 0; i < lay.count; i++) {
 			barriers[i].sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 			barriers[i].oldLayout                   = VK_IMAGE_LAYOUT_UNDEFINED;
 			barriers[i].newLayout                   = VK_IMAGE_LAYOUT_GENERAL;
@@ -446,7 +446,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			barriers[i].subresourceRange.layerCount = 1;
 		}
 		vkCmdPipelineBarrier(cmd_buf[0], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
-		                     0, nullptr, 0, nullptr, kRegions, barriers);
+		                     0, nullptr, 0, nullptr, lay.count, barriers);
 		CheckVk(vkEndCommandBuffer(cmd_buf[0]), "init end");
 		VkSubmitInfo si {VK_STRUCTURE_TYPE_SUBMIT_INFO};
 		si.commandBufferCount = 1;
@@ -469,7 +469,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		printf("HLX_SERVER early start: %s\n", native_start ? "the job waits for the title's fence on the GPU"
 		                                                     : "host semaphore import unavailable, the fence is waited for on the CPU");
 	}
-	if (!HlxSendLayoutReply(conn, rep, fds)) return 7;
+	if (!HlxSendLayoutReply(conn, lay, rep, fds)) return 7;
 
 	CreateFn   ffx_create   = nullptr;
 	DispatchFn ffx_dispatch = nullptr;
@@ -567,7 +567,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	};
 
 	FfxApiResourceDescription rdesc[kRegions] {};
-	for (uint32_t i = 0; i < kRegions; i++) {
+	for (uint32_t i = 0; i < lay.count; i++) {
 		rdesc[i] = ffxApiGetImageResourceDescriptionVK(imgs[i], img_cis[i], 0);
 	}
 
@@ -621,7 +621,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		}
 
 		VkImageMemoryBarrier pre[kRegions] {};
-		for (uint32_t i = 0; i < kRegions; i++) {
+		for (uint32_t i = 0; i < lay.count; i++) {
 			pre[i].sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 			pre[i].srcAccessMask               = VK_ACCESS_MEMORY_WRITE_BIT;
 			pre[i].dstAccessMask               = (i == kOutput) ? (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_SHADER_READ_BIT;
@@ -635,10 +635,12 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			pre[i].subresourceRange.layerCount = 1;
 		}
 		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-		                     0, nullptr, 0, nullptr, kRegions, pre);
+		                     0, nullptr, 0, nullptr, lay.count, pre);
 
 		unsigned st = 0;
-		if (f.backend == 1) {
+		if (lay.magic == HlxWire::kSeven && f.backend != 0) {
+			st = 3u; // No seven-region NGX contract.
+		} else if (f.backend == 1) {
 			drop_fsr4();
 #ifndef HLX_FSR_ONLY
 			st = (dlss_path && dlss_vk.Load(dlss_path, preloaded_dlss, dlss_appdata ? dlss_appdata : "C:\\", instance, physical,
@@ -663,6 +665,8 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 				d.color         = ffxApiGetResourceVK(reinterpret_cast<void*>(imgs[kColor]), rdesc[kColor], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 				d.depth         = ffxApiGetResourceVK(reinterpret_cast<void*>(imgs[kDepth]), rdesc[kDepth], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 				d.motionVectors = ffxApiGetResourceVK(reinterpret_cast<void*>(imgs[kMotion]), rdesc[kMotion], FFX_API_RESOURCE_STATE_COMPUTE_READ);
+				if (lay.magic == HlxWire::kSeven)
+					d.exposure = ffxApiGetResourceVK(reinterpret_cast<void*>(imgs[kExposure]), rdesc[kExposure], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 				if (lay.r[kReactive].w > 1)
 					d.reactive = ffxApiGetResourceVK(reinterpret_cast<void*>(imgs[kReactive]), rdesc[kReactive], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 				if (lay.r[kComposition].w > 1)
@@ -694,12 +698,12 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 					       d.cameraNear, d.cameraFar, d.cameraFovAngleVertical, d.viewSpaceToMetersFactor, d.enableSharpening ? 1u : 0u,
 					       d.sharpness);
 				st = ffx_dispatch(&ctx, &d.header);
-				if (frame_idx < 3 || frame_idx % 300 == 0) HlxTraceDispatch(f.id, d, lay.flags, st);
+				if (lay.magic == HlxWire::kSeven || frame_idx < 3 || frame_idx % 300 == 0) HlxTraceDispatch(f.id, d, lay.flags, st);
 			}
 		}
 
 		VkImageMemoryBarrier post[kRegions] {};
-		for (uint32_t i = 0; i < kRegions; i++) {
+		for (uint32_t i = 0; i < lay.count; i++) {
 			post[i].sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 			post[i].srcAccessMask               = (i == kOutput) ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT;
 			post[i].dstAccessMask               = (i == kOutput) ? VK_ACCESS_MEMORY_READ_BIT : VK_ACCESS_MEMORY_WRITE_BIT;
@@ -713,7 +717,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			post[i].subresourceRange.layerCount = 1;
 		}
 		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-		                     0, nullptr, 0, nullptr, kRegions, post);
+		                     0, nullptr, 0, nullptr, lay.count, post);
 
 		if (sample_ts) {
 			vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 2);
@@ -1030,15 +1034,15 @@ int main(int argc, char** argv) {
 	Layout  lay {};
 	ssize_t got_lay;
 	do {
-		got_lay = recv(conn, &lay, sizeof(lay), MSG_WAITALL);
+		got_lay = recv(conn, &lay, sizeof(lay), MSG_TRUNC);
 	} while (got_lay < 0 && errno == EINTR);
-	if (got_lay != (ssize_t)sizeof(lay) || lay.magic != kLayoutMagic || lay.count != kRegions) {
+	if (got_lay < 0 || !lay.Valid(static_cast<size_t>(got_lay))) {
 		printf("HLX_SERVER FAIL layout\n");
 		return 4;
 	}
-	for (uint32_t i = 0; i < kRegions; i++)
-		printf("HLX_SERVER region %u offset=%llu %ux%u pitch=%u format=%u bpp=%u\n", i, (unsigned long long)lay.r[i].offset,
-		       lay.r[i].w, lay.r[i].h, lay.r[i].pitch, lay.r[i].format, lay.r[i].bpp);
+	for (uint32_t i = 0; i < lay.count; i++)
+		printf("HLX_SERVER region %u offset=%llu %ux%u pitch=%u format=%u bpp=%u\n", i, (unsigned long long)lay.At(i).offset,
+		       lay.At(i).w, lay.At(i).h, lay.At(i).pitch, lay.At(i).format, lay.At(i).bpp);
 
 	if (dlss_auto) {
 		const WireRegion& c = lay.r[kColor];

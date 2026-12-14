@@ -8,7 +8,7 @@ namespace NativeUpscaler {
 // recvmsg installs SCM_RIGHTS descriptors even on a short, invalid or truncated
 // reply. Take ownership before inspecting the payload. Reject any partial set.
 template <size_t N>
-bool TakeHlxDescriptors(msghdr& message, int (&fds)[N]) {
+bool TakeHlxDescriptors(msghdr& message, int (&fds)[N], size_t expected = N) {
 	size_t count = 0;
 	for (auto* c = CMSG_FIRSTHDR(&message); c; c = CMSG_NXTHDR(&message, c)) {
 		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) continue;
@@ -21,6 +21,6 @@ bool TakeHlxDescriptors(msghdr& message, int (&fds)[N]) {
 			++count;
 		}
 	}
-	return count == N && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+	return expected <= N && count == expected && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
 }
 } // namespace NativeUpscaler

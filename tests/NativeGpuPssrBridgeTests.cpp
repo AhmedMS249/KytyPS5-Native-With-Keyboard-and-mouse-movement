@@ -3,6 +3,7 @@
 // log policy. The generic fixture exercises the legacy output restriction.
 // TestCapturedViews covers the observed GTA mfsr2 shapes independently.
 #include "loader/gtaPssr.h"
+#include "graphics/native_gpu/upscaler/hlxLayout.h"
 #include "graphics/native_gpu/upscaler/pssrBridge.h"
 
 #include <cstdio>
@@ -59,6 +60,39 @@ Packet Gta1080() {
 	return p;
 }
 Verdict AssessGpu(const Packet& p, bool ext = true) { return Assess(true, p.r, ext ? &p.e : nullptr, false, false, true); }
+
+void TestExposureLayout() {
+	HlxWire::Layout l {};
+	l.magic = HlxWire::kSix;
+	l.count = 6;
+	Check(l.Bytes() == 216 && l.ReplyBytes() == 56 && l.Valid(216), "KHL1 sizes");
+	Check(!l.Valid(248), "KHL1 with trailing region");
+	l.magic = HlxWire::kSeven;
+	l.count = 7;
+	l.flags = 0x49;
+	l.r[0] = {0, 1920, 1080, 1920, 71, 8, 0};
+	l.r[1] = {16646144, 1920, 1080, 1920, 22, 4, 0};
+	l.r[2] = {24969216, 1920, 1080, 1920, 29, 4, 0};
+	l.r[3] = {33292288, 1, 1, 256, 1, 1, 0};
+	l.r[4] = {33357824, 1, 1, 256, 1, 1, 0};
+	l.r[5] = {33423360, 3840, 2160, 3840, 71, 8, 0};
+	l.exposure = {(33423360 + 3840 * 2160 * 8 + 65535) & ~65535, 1, 1, 64, 22, 4, 0};
+	l.total = l.exposure.offset + 65536;
+	Check(l.Bytes() == 248 && l.ReplyBytes() == 64 && l.Valid(248), "KHL2 exact");
+	Check(!l.Valid(216) && !l.Valid(249), "truncated and oversized");
+	auto bad = l;
+	bad.count = 6;
+	Check(!bad.Valid(248), "missing seventh descriptor");
+	bad = l;
+	bad.flags |= 32;
+	Check(!bad.Valid(248), "no auto exposure with title value");
+	bad = l;
+	bad.exposure.format = 77;
+	Check(!bad.Valid(248), "wire requires R32F");
+	bad = l;
+	bad.exposure.offset = bad.r[5].offset;
+	Check(!bad.Valid(248), "exposure alias");
+}
 
 void TestCapturedViews() {
 	namespace Base = Loader::GtaPssr;
@@ -376,6 +410,7 @@ void TestModeAndLogGate() {
 } // namespace
 
 int main() {
+	TestExposureLayout();
 	TestCapturedViews();
 	TestReference();
 	TestLinearRefusals();
