@@ -740,6 +740,7 @@ struct TrackerPoint {
 		FlipMark,  // WaitUntilSafeForRendering's padding, whose wait Kyty's CP does from the CPU tail: note which EOP
 		           // flips have released by the time the GPU gets here, for the padding copy whose token is `ctx`
 		           // (SetWaitFlipMarks)
+		PssrHudless, // same-frame scene copy before HUD
 		PssrConsumer, // title post-processing sampled the PSSR output
 		UpscalerOutput, // last GPU read of the imported image, after the gated unpack
 		UpscalerBoundary, // experimental native upscaler: the inserted pack has run (NativeUpscaler::GpuComplete, `addr` = id)

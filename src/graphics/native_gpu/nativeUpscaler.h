@@ -239,7 +239,8 @@ bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile
 // (before the UI is blended on) into this frame's HUD-less slot. The caller validates the colour target's layout.
 bool PssrSceneBlit(uint64_t ps);
 void PssrEdgeAA(uint64_t table, uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib);
-bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib);
+bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib, uint64_t& reader);
+void PssrHudlessComplete(uint64_t id, bool reached);
 // Duplicate the DMA-BUF for a set held by FgTake. The caller owns the returned fd.
 int FgBufferFd(const FgFrame& frame, uint64_t* size);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until

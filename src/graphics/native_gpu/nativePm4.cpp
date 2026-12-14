@@ -7881,6 +7881,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// PSSR frame generation: the display as the title's scene blit leaves it (its own tone mapping and
 				// dither, no UI yet) into this frame's HUD-less slot, right after the blit and before the UI blend.
+				uint64_t hud_reader = 0;
 				std::vector<uint32_t> pssr_edges, pssr_hudless;
 				if (!skipped && labels && !cond.active && !m_compute_ring && body_count >= 1 && bptr[0] == 3 &&
 				    !(dcb[dw] & 1u) && NativeUpscaler::PssrSceneBlit(raster_ps)) {
@@ -7900,7 +7901,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					} else {
 						const uint64_t table = reg(sh, 0x00eu) | (uint64_t(reg(sh, 0x00fu) & 0xffffu) << 32u);
 						if ((reg(cx, kCbTargetMask) & 7u) == 7u) NativeUpscaler::PssrEdgeAA(table, base, w, h, pssr_edges);
-						if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless)) pssr_hudless.clear();
+						if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless, hud_reader)) pssr_hudless.clear();
 					}
 				}
 #endif
@@ -7920,6 +7921,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					for (const uint32_t off: NativeUpscaler::kTouchedSh) {
 						const auto* v = sh.Find(off);
 						EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+					}
+					if (hud_reader) {
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrHudless;
+						p.addr = hud_reader;
+						tracker_point(std::move(p));
+						flush_points();
 					}
 				}
 				if (composite_ud != 0) {

@@ -1882,6 +1882,7 @@ struct FgState {
 	uint32_t                                    hl_w = 0, hl_h = 0;         // stored HUD-less capacity (working size when downsampled)
 	uint32_t                                    hl_src_w = 0, hl_src_h = 0; // expected source display size
 	std::array<std::atomic<uint64_t>, kFgSets>  hl_id {};
+	std::array<uint64_t, kFgSets> hud_writer {}; // g_fg.mutex. Independent of guide completion.
 	std::array<uint32_t, kFgSets>               hl_fw {}, hl_fh {};
 	std::atomic<unsigned>                       hl_next {0};
 	std::atomic<uint64_t>                       hl_last {0}; // the boundary of the last composite saved
@@ -2038,7 +2039,7 @@ void FgRetireFinish() {
 		std::lock_guard f(g_fg.mutex);
 		for (unsigned k = 0; k < kFgSets; k++) {
 			const int s = g_fg.set[k].load(std::memory_order_acquire);
-			if (s == 1 || s == 3) return; // a copy still queued on the GPU, or held by the presenter: retry on a later flip
+			if (s == 1 || s == 3 || g_fg.hud_writer[k]) return; // a copy still queued on the GPU, or held by the presenter: retry on a later flip
 		}
 		if (!g_fg.state.compare_exchange_strong(st, 4, std::memory_order_acq_rel)) return;
 		FgDropEarlySetLocked();
@@ -2167,7 +2168,7 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	std::lock_guard reserve(g_fg.mutex);
 	for (int i = 0; i < kFgSets && k < 0; i++) {
 		int expect = 0;
-		if (g_fg.set[i].compare_exchange_strong(expect, 1)) k = i;
+		if (!g_fg.hud_writer[i] && g_fg.set[i].compare_exchange_strong(expect, 1)) k = i;
 	}
 	if (k < 0) { // all busy: the oldest complete set the presenter has not taken, never the newest one (its flip
 		         // may not have come yet: taking it would leave that flip without guides)
@@ -2176,7 +2177,7 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		int      complete = 0;
 		{
 			for (int i = 0; i < kFgSets; i++) {
-				if (g_fg.set[i].load() == 2) {
+				if (g_fg.set[i].load() == 2 && !g_fg.hud_writer[i]) {
 					complete++;
 					if (g_fg.frame[i].seq < oldest) {
 						oldest = g_fg.frame[i].seq;
@@ -2878,8 +2879,8 @@ bool EarlyRelease(const Snapshot& s) {
 	return true;
 }
 
-// Stops the helper: closes its socket (it exits), unmaps and frees the imported textures, waits for its process
-// to go, and leaves the device to be set up again (a new helper) when HLX is wanted next. Worker thread or unpublished startup rollback.
+// Close admission and drain GPU readers before calling. Confirm peer exit before
+// releasing imports. Only the worker or an unpublished startup can run this.
 void TeardownHlx(bool failed_start = false) {
 	if (g_hlx_out_fd >= 0) {
 		close(g_hlx_out_fd);
@@ -2914,7 +2915,13 @@ void TeardownHlx(bool failed_start = false) {
 			if (r == g_hlx_pid || r < 0) break;
 			if (MonoSec() - t0 > 5.0) {
 				kill(g_hlx_pid, SIGKILL);
-				waitpid(g_hlx_pid, &status, 0);
+				// Never block a retirement on a stuck process. Retain all
+				// imports if its exit cannot be confirmed.
+				for (int retry = 0; retry < 25; ++retry) {
+					if (waitpid(g_hlx_pid, &status, WNOHANG) == g_hlx_pid) break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					if (retry == 24) clean = false;
+				}
 				break;
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -2935,7 +2942,7 @@ void TeardownHlx(bool failed_start = false) {
 			std::fprintf(stderr, "[Helix] Helper exit unconfirmed. Restart required.\n");
 		}
 	}
-	for (bool alive = peer < 0; alive && MonoSec() - t0 < 5.0;) { // older kernels or failed startup
+	for (bool alive = peer < 0; alive && clean;) { // older kernels or failed startup
 		alive = false;
 		if (DIR* d = opendir("/proc")) {
 			while (dirent* e = readdir(d)) {
@@ -2947,7 +2954,7 @@ void TeardownHlx(bool failed_start = false) {
 				}
 			}
 			closedir(d);
-		}
+		} else clean = false;
 		if (alive) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			if (MonoSec() - t0 >= 5.0) clean = false;
@@ -2985,9 +2992,9 @@ void TeardownHlx(bool failed_start = false) {
 	HlxTierStop();
 	g_dev.ok = false;
 	g_server_state.store(failed_start || !clean ? -1 : 0);
-	g_hlx_retire.store(false);
 	// -1 can be retried, -2 quarantines an import until process exit.
 	g_dev.state.store(!clean ? -2 : failed_start ? -1 : 0, std::memory_order_release);
+	g_hlx_retire.store(false, std::memory_order_release);
 	LogJson("{\"event\":\"hlx_stopped\",\"ms\":%.0f,\"available_mib_before\":%ld,\"available_mib_after\":%ld}", (MonoSec() - t0) * 1e3,
 	        before, MemAvailableMiB());
 }
@@ -5414,6 +5421,7 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 	ib.push_back(1u | (1u << 2u) | (1u << 6u));
 	g_fg.hl_fw[k] = w;
 	g_fg.hl_fh[k] = h;
+	if (PssrVerify() && owner.owns_lock()) g_fg.hud_writer[k] = id;
 	g_fg.hl_id[k].store(id, std::memory_order_release);
 	g_fg.hl_last.store(id, std::memory_order_relaxed);
 	static std::atomic<unsigned> logged {0};
@@ -6314,6 +6322,44 @@ bool SaveVerified(Choice c) {
 	unlink(tmp.c_str());
 	return false;
 }
+bool RequestLocked(Choice next) {
+	if (!NativeReady(g_native_tx.committed.height) || g_native_tx.phase != PssrLive::Phase::Idle) return false;
+	if (next.fg && (!PssrFrameGen() || !FgStrictHudless() || !LiveFrameGenOptIn())) {
+		g_live_note = "Fixed 2x needs native PSSR guides and strict HUD-less pairing.";
+		return false;
+	}
+	if (!next.dlss) {
+		const char* home = std::getenv("KYTY_HLX_HOME");
+		if (!home || access((std::string(home) + "/helper-khl2/hlx_server.exe.so").c_str(), R_OK)) {
+			g_live_note = "FSR 4 requires the separate KHL2 exposure helper.";
+			return false;
+		}
+	}
+	return g_native_tx.Request(next);
+}
+// Only a complete, verified three-field choice is eligible. Always boot on
+// the launcher's safe profile and revalidate the saved choice as a request.
+void RestoreVerified() {
+	const char* path = std::getenv("KYTY_MENU_SETTINGS");
+	if (!path || !*path) return;
+	FILE* f = std::fopen(path, "rb");
+	if (!f) return;
+	char buf[1024];
+	const size_t n = std::fread(buf, 1, sizeof(buf), f);
+	std::fclose(f);
+	if (n == sizeof(buf)) return;
+	const auto j = nlohmann::json::parse(buf, buf + n, nullptr, false);
+	if (!j.is_object()) return;
+	const auto key = [&](const char* k) { return Profiles::JStr(Profiles::JGet(&j, k)); };
+	const auto up = key("upscaler"), fg = key("framegen"), preset = key("upscale_preset");
+	if (preset.empty()) return;
+	const uint32_t h = preset == "performance" ? 1080 : preset == "balanced" ? 1296 : preset == "quality" ? 1440 : 0;
+	if (!h || (up != "hlx_fsr4" && up != "hlx_dlss_e") || (fg != "off" && fg != "fsr3")) {
+		g_live_note = "Unsupported saved setting. Using the verified launch profile.";
+		return;
+	}
+	RequestLocked({h, up == "hlx_dlss_e", fg == "fsr3"});
+}
 // g_mutex serializes packet admission with both EOP callbacks. The worker
 // alone owns helper shutdown. Do not wait for Guest, Wine or GPU here.
 bool NativeTick(uint32_t height, uint64_t id) {
@@ -6324,7 +6370,10 @@ bool NativeTick(uint32_t height, uint64_t id) {
 	const int st = g_dev.state.load(std::memory_order_acquire);
 	const int fg = g_fg.state.load();
 	const bool on = FrameGen() != FrameGenMode::Off;
-	if (tx.phase == Phase::Boot) tx.target = {height, g_upscaler.load() == int(UpscalerKind::HlxDlss), on};
+	if (tx.phase == Phase::Boot) {
+		tx.target = {height, g_upscaler.load() == int(UpscalerKind::HlxDlss), on};
+		if (!tx.deadline) tx.deadline = MonoSec() + 40;
+	}
 	const auto engine = GtaLiveRender::Engine(g.engine.load());
 	const int reply = g.replies.load() == g_native_replies ? 0 : engine == GtaLiveRender::Engine::TimedOut ? -2 :
 	                  engine == GtaLiveRender::Engine::Rejected ? -1 : engine == GtaLiveRender::Engine::Idle ? 1 : 0;
@@ -6350,7 +6399,7 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		break;
 	}
 	case Action::Retire:
-		if (st == 2) RequestHlxRetirement();
+		if (st == 2 || st == 1) RequestHlxRetirement();
 		return false;
 	case Action::Resize:
 		g_native_replies = g.replies.load();
@@ -6371,8 +6420,9 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		const Preset preset = height == 1080 ? Preset::Performance : height == 1296 ? Preset::Balanced : Preset::Quality;
 		g_preset.store(int(preset));
 		g_level.store(PresetLevelFor(preset, 2160));
-		g_live_note = tx.rollback ? tx.reason : "Verified GPU output and title post-processing.";
-		if (!tx.rollback && before != Phase::Boot && !SaveVerified(target)) g_live_note = "Applied. Could not save menu settings.";
+		g_live_note = tx.rollback ? "Change failed. Restored last verified settings." : "Verified GPU output and title post-processing.";
+		if (before == Phase::Boot) RestoreVerified();
+		else if (!tx.rollback && !SaveVerified(target)) g_live_note = "Applied. Could not save menu settings.";
 		break;
 	}
 	case Action::Rollback: return false;
@@ -6403,22 +6453,12 @@ PssrLive::View PssrLive::Status() {
 bool PssrLive::Request(Choice next) {
 	if (!Loader::GtaPssr::Live()) return false;
 	std::lock_guard lock(g_pssr_live_mutex);
-	if (!NativeReady(g_native_tx.committed.height) || g_native_tx.phase != Phase::Idle) return false;
-	if (next.fg && (!PssrFrameGen() || !FgStrictHudless() || !LiveFrameGenOptIn())) {
-		g_live_note = "Fixed 2x needs native PSSR guides and strict HUD-less pairing.";
-		return false;
-	}
-	if (!next.dlss) {
-		const char* home = std::getenv("KYTY_HLX_HOME");
-		if (!home || access((std::string(home) + "/helper-khl2/hlx_server.exe.so").c_str(), R_OK)) {
-			g_live_note = "FSR 4 requires the separate KHL2 exposure helper.";
-			return false;
-		}
-	}
-	return g_native_tx.Request(next);
+	return RequestLocked(next);
 }
 void PssrLive::Presented(uint64_t id, bool generated) {
 	if (!Loader::GtaPssr::Live()) return;
+	if (PssrSamples()) LogJson(R"({"event":"pssr_present","parent":%llu,"gen":%d,"time_ms":%.4f})",
+	                            (unsigned long long)id, generated, MonoSec() * 1e3);
 	static std::atomic<uint64_t> parent {};
 	const uint64_t pending = parent.exchange(generated ? id : 0);
 	if (!generated && pending && pending == id) g_fg_pairs.fetch_add(1);
@@ -6683,6 +6723,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	std::lock_guard lock(g_pssr.m);
 	const uint64_t  seq = ++g_pssr.seen;
 	g_pssr.pending_reader = 0;
+	if (PssrVerify()) g_fg_translated.store(0, std::memory_order_release);
 	if (mode != PssrBridge::Mode::Off && parsed) {
 		if (r.width != g_pssr.w || r.height != g_pssr.h) {
 			g_pssr.w = r.width;
@@ -6711,7 +6752,6 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 				reason = "busy";
 			} else {
 				const uint64_t id = ++g_sequence;
-				if (PssrVerify()) g_fg_translated.store(0, std::memory_order_release);
 				if (PssrVerify() && !NativeTick(r.height, id)) reason = "live_transition";
 				else reason = PssrBridge::HlxContract(r, e, v) ? TryPssrHlx(seq, packet, id, r, e, out) : "contract";
 				hlx = reason == nullptr;
@@ -8556,7 +8596,13 @@ void PssrEdgeAA(uint64_t table, uint64_t display, uint32_t w, uint32_t h, std::v
 }
 // `display`: the scene blit's colour target, which the caller validated as 8_8_8_8 UNORM, standard component order,
 // tile 27, no DCC, single view. Only a registered video-out buffer of the HUD-less source size qualifies.
-bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib) {
+bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib, uint64_t& reader) {
+	reader = 0;
+	std::unique_lock lock(g_mutex, std::defer_lock);
+	if (PssrVerify()) {
+		lock.lock();
+		if (!FgStrictHudless()) return false;
+	}
 	bool registered = false;
 	for (unsigned i = 0, n = g_disp_count.load(std::memory_order_acquire); i < n && !registered; i++) {
 		registered = g_disp_addr[i].load(std::memory_order_acquire) == display;
@@ -8575,7 +8621,20 @@ bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uin
 	t.fields[1] = static_cast<uint32_t>(display >> 40u) | (56u << 20u) | (((w - 1u) & 3u) << 30u); // 8_8_8_8 UNORM
 	t.fields[2] = ((w - 1u) >> 2u) | ((h - 1u) << 14u);
 	t.fields[3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (27u << 20u) | (9u << 28u); // XYZW, tile 27, 2D
-	return EmitHudless(t, g_fg_translated.load(std::memory_order_acquire), ib, false, true);
+	const auto id = g_fg_translated.load(std::memory_order_acquire);
+	if (!EmitHudless(t, id, ib, false, true)) return false;
+	if (PssrVerify()) reader = id;
+	return true;
+}
+
+void PssrHudlessComplete(uint64_t id, bool reached) {
+	if (PssrSamples()) LogJson(R"({"event":"pssr_hud_eop","id":%llu,"reached":%d})", (unsigned long long)id, reached);
+	std::lock_guard lock(g_fg.mutex);
+	for (auto& pending: g_fg.hud_writer) {
+		if (pending != id) continue;
+		if (reached) pending = 0;
+		else g_pssr_quarantined.store(true);
+	}
 }
 // The image decides: the guides of the frame that drew the flipped buffer, the newest one no later than the flip
 // itself (its GPU-order tag). Titles that flip the previous frame's buffer (the flip follows the next frame's TAA)
@@ -8629,7 +8688,7 @@ bool FgTake(uint64_t after, FgFrame* out, uint64_t want) {
 	if (g_fg.state.load(std::memory_order_acquire)!=2 || !FgWanted()) return false;
 	int best = -1;
 	for (int i = 0; i < kFgSets; i++) {
-		if (g_fg.set[i].load() != 2 || g_fg.frame[i].seq <= after) continue;
+		if (g_fg.set[i].load() != 2 || g_fg.hud_writer[i] || g_fg.frame[i].seq <= after) continue;
 		if (want != 0 ? g_fg.frame[i].seq == want : (best < 0 || g_fg.frame[i].seq > g_fg.frame[best].seq)) {
 			best = i;
 		}
@@ -8637,7 +8696,7 @@ bool FgTake(uint64_t after, FgFrame* out, uint64_t want) {
 	const uint64_t keep = want != 0 ? want : best >= 0 ? g_fg.frame[best].seq : after + 1;
 	for (int i = 0; i < kFgSets; i++) { // older complete frames will never be shown
 		int expect = 2;
-		if (i != best && g_fg.frame[i].seq < keep) {
+		if (i != best && !g_fg.hud_writer[i] && g_fg.frame[i].seq < keep) {
 			g_fg.set[i].compare_exchange_strong(expect, 0);
 		}
 	}
@@ -8907,7 +8966,8 @@ bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
 bool PssrSceneBlit(uint64_t) { return false; }
 void PssrEdgeAA(uint64_t, uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&) {}
-bool FgPssrHudlessCopy(uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
+void PssrHudlessComplete(uint64_t, bool) {}
+bool FgPssrHudlessCopy(uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&, uint64_t&) { return false; }
 bool FgHudlessDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) {
 	return false;
 }
