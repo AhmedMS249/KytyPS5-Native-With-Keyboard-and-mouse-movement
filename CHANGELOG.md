@@ -2,6 +2,13 @@
 
 All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
+## [0.1.9] - 2026-12-14 (preview)
+
+- GTA VI (`PPSA38500 01.002.001`): HelixSR now takes the game's own PSSR (mfsr2) inputs by default: linear HDR colour, depth, motion vectors, jitter and exposure from the title's PS5 Pro upscaler call, on the guarded base-PS5 path. This needs HLX DLSS, Performance (1080p → 4K), the default output and the 12800 MiB budget. Any other combination, or the launcher option **GTA VI HelixSR inputs = taa**, keeps the v0.1.8 route through the TAA pass inputs. HLX FSR 4 stays on the TAA inputs.
+- On the PSSR inputs, checkerboard silhouette repair (removes the vertical pole-edge zipper) and the HDR tone-map bridge for DLSS are on by default. Native FSR 3 frame generation runs on this route as fixed 2x with 720p guides.
+- Matched captures (same save, replay and frames): against v0.1.8 Helix at night, 26–30% more fine detail (billboard and foliage) at about 1.5 fps lower; against the TAA inputs at noon, sharper geometry and texture and no pole-edge zipper. Known: a thin bright fringe can appear along dark wires over bright signs at night, and this route shows GTA's 4K film grain after upscaling.
+- Includes the 53 commits since v0.1.8 (PSSR route, edge fixes, PSSR menu transactions and several opt-in presentation, pacing and stability ports that stay off unless set).
+
 ## [0.1.8] - 2026-12-13 (preview)
 
 - Full cumulative v0.1.7 update, including Test B native FSR 3.1 GPU and CPU overhead optimisations, adaptive Helix backend, correct 4K sizing, memory and compatibility fixes, and rebuilt launcher.

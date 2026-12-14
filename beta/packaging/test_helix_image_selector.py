@@ -95,7 +95,8 @@ class HelixImageSelectorTest(unittest.TestCase):
             env = dict(PATH=os.environ["PATH"], HOME=tmp, KYTYPS5_DATA_ROOT=tmp,
                        KYTY_EMULATOR_SELECTOR_DRY_RUN="1", KYTYPS5_ZSWAP_SHRINKER="auto",
                        KYTY_NATIVE_UPSCALER_BUILD="1", KYTY_UPSCALER="hlx_dlss_e",
-                       KYTY_UPSCALE_PRESET="performance", **options)
+                       KYTY_UPSCALE_PRESET="performance")
+            env.update(options)
             result = subprocess.run(["bash", script, "--game", "/fake/gta"], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines()) if k.startswith("KYTY_")}
@@ -117,6 +118,36 @@ class HelixImageSelectorTest(unittest.TestCase):
 
         glint = self.select_gta({TEMPORAL: "1", "KYTY_HLX_DESPECKLE": "2"})
         self.assertEqual(glint.get("KYTY_HLX_DESPECKLE"), "2")
+
+    def test_gta_pssr_inputs_default(self):
+        # v0.1.9: the PSSR inputs are the GTA VI default where the loader's install gate can accept them. The 12800 MiB
+        # budget is only exported on a BC-250 with enough GTT, so the expected route follows the host.
+        base = self.select_gta({})
+        if base.get("KYTY_DIRECT_MEMORY_MB") == "12800":
+            self.assertEqual(base.get(PSSR), "hlx-hdr")
+            self.assertEqual(base.get("KYTY_GTA_PSSR_BASE"), "hlx-hdr")
+            self.assertEqual(base.get("KYTY_HLX_MEMORY_GUARD"), "1")
+            self.assertEqual(base.get("KYTY_HLX_EARLY_GUIDES"), "0")
+            self.assertEqual(base.get("KYTY_FRAMEGEN"), "off")
+            self.assertNotIn("KYTY_GTA_LIVE_RENDER", base)
+            self.assertNotIn("KYTY_FRAMEGEN_LIVE", base)
+            self.assertNotIn("KYTY_PSSR_FRAMEGEN", base)
+            fg = self.select_gta({"KYTY_FRAMEGEN": "fsr3"})
+            self.assertEqual(fg.get(PSSR), "hlx-hdr")
+            self.assertEqual(fg.get("KYTY_FRAMEGEN"), "fsr3")
+            self.assertEqual(fg.get("KYTY_PSSR_FRAMEGEN"), "1")
+            self.assertEqual(fg.get("KYTY_FRAMEGEN_WORKING_HEIGHT"), "720")
+            self.assertEqual(fg.get("KYTY_FRAMEGEN_GUIDE_HEIGHT"), "720")
+        else:
+            self.assertNotIn("KYTY_GTA_PSSR_BASE", base)
+        # The v0.1.8 TAA inputs: chosen explicitly, or whenever the PSSR gate could not accept the launch.
+        for opts in ({PSSR: "taa"}, {"KYTY_UPSCALER": "hlx_fsr4"}, {"KYTY_UPSCALE_PRESET": "quality"},
+                     {TEMPORAL: "1"}, {"KYTY_UPSCALE_OUTPUT": "1440"}, {"KYTYPS5_SAFE_LAUNCH": "1"}):
+            with self.subTest(opts=opts):
+                got = self.select_gta(opts)
+                self.assertNotIn("KYTY_GTA_PSSR_BASE", got)
+                self.assertNotIn("KYTY_PSSR_FRAMEGEN", got)
+                self.assertNotEqual(got.get(PSSR), "hlx-hdr")
 
     def test_safe_launch_and_other_backends_drop_them(self):
         on = {INPLACE: "1", PROBE: "1", TEMPORAL: "1", TRANSFER: "srgb", PSSR: "linear"}

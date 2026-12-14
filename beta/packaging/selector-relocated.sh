@@ -520,6 +520,36 @@ PYJITTER
                 export KYTY_FRAMEGEN_TIMING="$fg_timing"
             fi
         fi
+        # v0.1.9: GTA VI HelixSR inputs. Default (launcher "GTA VI HelixSR inputs" = auto): the title's own PSSR (mfsr2)
+        # inputs on the guarded base-mode PSSR path, where the emulator turns on the checkerboard silhouette repair and
+        # the HDR tone-map bridge. "taa" keeps the v0.1.8 route: HelixSR through the TAA pass inputs. The PSSR route
+        # needs what the loader's install gate checks (src/loader/gtaPssrInstall.h): HLX DLSS, Performance (1080p ->
+        # 4K), no output override, the 12800 MiB budget, and native FG off or FSR 3 (fixed 2x on the PSSR route).
+        # Anything else keeps the TAA route for this launch. HLX FSR 4 stays on the TAA route: its PSSR exposure input
+        # needs a helper build this package does not ship.
+        gta_inputs="${candidate_overrides[KYTY_NATIVE_PSSR]:-auto}"
+        if [[ "$gta_inputs" == auto || "$gta_inputs" == hlx-hdr ]]; then
+            if [[ "$up_kind" == hlx_dlss_e && "$up_preset" == performance && -z "$up_output" &&
+                  "${KYTY_DIRECT_MEMORY_MB:-}" == 12800 && "$fg_mode" == off && ( "$up_fg" == off || "$up_fg" == fsr3 ) &&
+                  "${candidate_overrides[KYTY_GTA_TEMPORAL]:-0}" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
+                # The install gate refuses live render; live resize stays a TAA-route feature.
+                gta_live=0
+                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY
+                export KYTY_NATIVE_PSSR=hlx-hdr KYTY_GTA_PSSR_BASE=hlx-hdr KYTY_HLX_MEMORY_GUARD=1
+                export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
+                if [[ "$up_fg" == fsr3 ]]; then
+                    # The tested PSSR FG configuration: 720p working and guide planes, HUD-less pairs only.
+                    unset KYTY_FRAMEGEN_TIMING
+                    export KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_WORKING_HEIGHT=720 KYTY_FRAMEGEN_GUIDE_HEIGHT=720
+                    export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1
+                    echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K) with FSR 3 frame generation. "GTA VI HelixSR inputs = taa" selects the TAA inputs.' >&2
+                else
+                    echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K). "GTA VI HelixSR inputs = taa" selects the TAA inputs.' >&2
+                fi
+            else
+                echo '[Kyty launcher] PPSA38500: HelixSR on the TAA inputs for this launch (the PSSR inputs need HLX DLSS, Performance, the default output, the 12800 MiB budget and native FG off or FSR 3).' >&2
+            fi
+        fi
     fi
 fi
 if [[ "$astro_manual" == "0" && "$up_build" == "1" && "$mode" == upstream && "$content_title" == PPSA03671 &&
@@ -697,7 +727,7 @@ if [[ -n "$hlx_unavailable" ]]; then
     export KYTY_UPSCALER=game
     unset KYTY_RENDER_PRESET_PATCH
     if [[ -n "$gta_profile" ]]; then
-        unset KYTY_FRAMEGEN_WORKING_HEIGHT
+        unset KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_NATIVE_PSSR KYTY_GTA_PSSR_BASE KYTY_PSSR_FRAMEGEN
         export KYTY_FRAMEGEN=off
     fi
 fi

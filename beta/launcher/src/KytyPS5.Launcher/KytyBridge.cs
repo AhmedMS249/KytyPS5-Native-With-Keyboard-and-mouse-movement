@@ -77,6 +77,10 @@ internal static class KytyBridge
             ["dynamic","dlaa","ultra_quality","quality","balanced","performance","ultra_performance"]),
         // Kyty's own frame generation (FSR 3.1 interpolation in the presenter, from the game's depth and motion vectors).
         new("framegen", "Native frame generation", "Upscaling", "auto", ["auto","off","fsr3"]),
+        // GTA VI only (v0.1.9): "auto" = HelixSR on the game's own PSSR inputs (HLX DLSS, Performance; the selector keeps
+        // the TAA inputs when those are not met), "taa" = the v0.1.8 route through the TAA pass inputs. "auto" is never
+        // passed on, so other titles see nothing.
+        new("KYTY_NATIVE_PSSR", "GTA VI HelixSR inputs (auto = PSSR, taa = v0.1.8 TAA)", "Upscaling", "auto", ["auto","taa"]),
 
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),
         new("KYTY_BC250_CPU_NICE", "Host CPU nice", "CPU / Controller", "0", ["0","5","10"]),
