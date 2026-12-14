@@ -533,7 +533,7 @@ PYJITTER
                   "${KYTY_DIRECT_MEMORY_MB:-}" == 12800 && "$fg_mode" == off && ( "$up_fg" == off || "$up_fg" == fsr3 ) &&
                   "${candidate_overrides[KYTY_GTA_TEMPORAL]:-0}" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
                 # The install gate refuses live render; live resize stays a TAA-route feature.
-                gta_live=0
+                gta_live=0 gta_pssr=1
                 unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY
                 export KYTY_NATIVE_PSSR=hlx-hdr KYTY_GTA_PSSR_BASE=hlx-hdr KYTY_HLX_MEMORY_GUARD=1
                 export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
@@ -937,7 +937,10 @@ case "${selected##*/}" in
         # Helix hand-off (0.1.1): the rest of the frame waits for the helper's job in the kernel instead of on the CPU,
         # and the helper's job starts on the GPU as soon as the game's work before it ends. Both fall back to the old
         # hand-off by themselves (older helper, compute-ring boundary, a fence already signalled). KYTYPS5_HLX_EARLY=0: off.
-        if [[ "${KYTYPS5_HLX_EARLY:-1}" != 0 ]]; then
+        # The GTA VI PSSR route was validated with the original hand-off: keep the early start and release off there.
+        if [[ "${gta_pssr:-0}" == 1 ]]; then
+            export KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_START=0
+        elif [[ "${KYTYPS5_HLX_EARLY:-1}" != 0 ]]; then
             export KYTY_HLX_EARLY_RELEASE=1 KYTY_HLX_EARLY_START=1
         else
             unset KYTY_HLX_EARLY_RELEASE KYTY_HLX_EARLY_START

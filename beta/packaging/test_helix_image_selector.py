@@ -128,6 +128,9 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(base.get("KYTY_GTA_PSSR_BASE"), "hlx-hdr")
             self.assertEqual(base.get("KYTY_HLX_MEMORY_GUARD"), "1")
             self.assertEqual(base.get("KYTY_HLX_EARLY_GUIDES"), "0")
+            # Validated with the original Helix hand-off: the later early start/release default must not override it.
+            self.assertEqual(base.get("KYTY_HLX_EARLY_START"), "0")
+            self.assertEqual(base.get("KYTY_HLX_EARLY_RELEASE"), "0")
             self.assertEqual(base.get("KYTY_FRAMEGEN"), "off")
             self.assertNotIn("KYTY_GTA_LIVE_RENDER", base)
             self.assertNotIn("KYTY_FRAMEGEN_LIVE", base)
@@ -138,6 +141,7 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(fg.get("KYTY_PSSR_FRAMEGEN"), "1")
             self.assertEqual(fg.get("KYTY_FRAMEGEN_WORKING_HEIGHT"), "720")
             self.assertEqual(fg.get("KYTY_FRAMEGEN_GUIDE_HEIGHT"), "720")
+            self.assertEqual(fg.get("KYTY_HLX_EARLY_START"), "0")
         else:
             self.assertNotIn("KYTY_GTA_PSSR_BASE", base)
         # The v0.1.8 TAA inputs: chosen explicitly, or whenever the PSSR gate could not accept the launch.
@@ -148,6 +152,7 @@ class HelixImageSelectorTest(unittest.TestCase):
                 self.assertNotIn("KYTY_GTA_PSSR_BASE", got)
                 self.assertNotIn("KYTY_PSSR_FRAMEGEN", got)
                 self.assertNotEqual(got.get(PSSR), "hlx-hdr")
+                self.assertEqual(got.get("KYTY_HLX_EARLY_START"), "1")
 
     def test_safe_launch_and_other_backends_drop_them(self):
         on = {INPLACE: "1", PROBE: "1", TEMPORAL: "1", TRANSFER: "srgb", PSSR: "linear"}
