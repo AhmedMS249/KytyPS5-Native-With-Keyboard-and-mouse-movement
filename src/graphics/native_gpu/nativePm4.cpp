@@ -8075,7 +8075,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				if (upscaler_hit && NativeUpscaler::TaaBoundaryBeforeDispatch()) emit_upscaler_boundary(upscaler);
 				uint64_t consumer = 0;
 				if (labels && !m_compute_ring && !cond.active && !upscaler_hit && body_count == 4 && !(dcb[dw] & 1u) &&
-				    ((bptr[0] == 240 && bptr[1] == 135) || (bptr[0] == 60 && bptr[1] == 34)) &&
+				    ((bptr[0] == 240 && bptr[1] == 135) || (bptr[0] == 60 && bptr[1] == 34) ||
+				     (Loader::GtaPssr::Live() && ((bptr[0] == 288 && bptr[1] == 162) || (bptr[0] == 320 && bptr[1] == 180)))) &&
 				    bptr[2] == 1 && (bptr[3] & 1u) && Loader::GtaPssr::Enabled()) {
 					const auto cs = (uint64_t(reg(sh, 0x20cu)) << 8u) | (uint64_t(reg(sh, 0x20du) & 255u) << 40u);
 					const auto table = uint64_t(reg(sh, 0x242u)) | (uint64_t(reg(sh, 0x243u) & 0xffffu) << 32u);

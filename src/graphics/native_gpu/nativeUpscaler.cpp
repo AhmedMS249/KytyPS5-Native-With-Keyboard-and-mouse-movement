@@ -6355,7 +6355,7 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 		}
 		if (PssrSamples() || e.dispatch_id == 1) {
 			LogJson(R"({"event":"pssr_projection","source":%u,"matched":%d,"jitter":[%.8g,%.8g],"range":[%.8g,%.8g],"fov":%.8g})",
-			        e.dispatch_id, s->live_camera, -960 * p[8], 540 * p[9], camera.near_plane, camera.far_plane, camera.fov_y);
+			        e.dispatch_id, s->live_camera, -0.5f * r.width * p[8], 0.5f * r.height * p[9], camera.near_plane, camera.far_plane, camera.fov_y);
 		}
 	}
 	SetField<float>(*s, 0x71c, near_plane);
@@ -6464,7 +6464,7 @@ std::string PssrDescribe(const uint32_t (&words)[8]) {
 
 uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x) {
 	if (table < 0x10000 || !Loader::GtaPssr::Enabled()) return 0;
-	if (groups_x == 240) {
+	if (groups_x == 240 || groups_x == 288 || groups_x == 320) {
 		// Captured scene CS reads a pointer at user data pair 2 + 0xd0.
 		// The projection at dword 16 belongs to this frame's scene.
 		if (CodeHash64(shader) != 0x9de67a7435960e6aull) return 0;

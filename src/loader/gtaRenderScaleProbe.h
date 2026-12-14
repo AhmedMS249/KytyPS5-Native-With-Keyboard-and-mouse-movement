@@ -217,6 +217,7 @@ inline bool ResetCallbacksRegisteredAt(uint64_t base) {
 #include "common/virtualMemory.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "loader/gtaLiveRender.h"
+#include "loader/gtaPssr.h"
 #include "loader/elf.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
@@ -284,7 +285,7 @@ inline void SetProbeScale(Data* data, uint32_t bits, uint64_t flip) {
 inline void Install(Program* p) {
     const char* enable = std::getenv("KYTY_GTA_LIVE_SCALE_PROBE");
     const char* live = std::getenv("KYTY_GTA_LIVE_RENDER");
-    const bool product = live && !std::strcmp(live,"1");
+    const bool product = GtaPssr::Live() || (live && !std::strcmp(live,"1"));
     if ((!product && (!enable || std::strcmp(enable,"1"))) || !p || !p->elf || p->elf->IsShared()) return;
     g_verbose = enable && !std::strcmp(enable,"1");
     std::string title, version;
@@ -306,6 +307,33 @@ inline void Install(Program* p) {
         }
         return false;
     };
+    auto valid_sites = [&] {
+        auto writable=[&](uint64_t off,size_t n) {
+            for (Elf64_Half i=0;i<eh->e_phnum;++i)
+                if(ph[i].p_type==PT_LOAD && (ph[i].p_flags&(PF_R|PF_W))==(PF_R|PF_W) &&
+                   off>=ph[i].p_vaddr && off-ph[i].p_vaddr<=ph[i].p_memsz && n<=ph[i].p_memsz-(off-ph[i].p_vaddr)) return true;
+            return false;
+        };
+        bool ok=
+            writable(kResetFlag,2) && writable(kResetList,8+32*0x40) && writable(kRendererReady,1) &&
+            writable(kPoolPages,8) && writable(0xd6fabb0,8) && writable(kFinalOutputSize,8);
+        for(const auto& s:kResetSites)
+            ok=ok && in_segment(s.rva,s.length,PF_X) && !std::memcmp(reinterpret_cast<const void*>(p->base_vaddr+s.rva),s.bytes.data(),s.length);
+        for(const auto& s:kPoolSites)
+            ok=ok && in_segment(s.rva,s.length,PF_X) && !std::memcmp(reinterpret_cast<const void*>(p->base_vaddr+s.rva),s.bytes.data(),s.length);
+        return ok;
+    };
+    if (GtaPssr::Live()) {
+        // Only share the checked renderer reset executor. Never hook a TAA setter or getter here.
+        if (!valid_sites()) return;
+        static Data native;
+        native.scale_bits = GtaPssr::scale_bits;
+        g_base = p->base_vaddr;
+        g_reset.enabled = g_reset.product = g_idle_fast = true;
+        g_data.store(&native, std::memory_order_release);
+        std::fprintf(stderr, "[pssr-base] mode 5 resize executor ready\n");
+        return;
+    }
     if (!in_segment(rva,length,PF_X)) return;
     auto* entry=reinterpret_cast<uint8_t*>(p->base_vaddr+rva);
     std::array<uint8_t,length> old{};
@@ -462,20 +490,8 @@ inline void Install(Program* p) {
         for(const auto& q:kLivePresets) if(q.bits==bits && PresetBitsExact(q)) start=&q;
         const char* control=std::getenv("KYTY_GTA_LIVE_SCALE_CONTROL");
         const char* live_control=std::getenv("KYTY_GTA_LIVE_CONTROL");
-        auto writable=[&](uint64_t off,size_t n) {
-            for (Elf64_Half i=0;i<eh->e_phnum;++i)
-                if(ph[i].p_type==PT_LOAD && (ph[i].p_flags&(PF_R|PF_W))==(PF_R|PF_W) &&
-                   off>=ph[i].p_vaddr && off-ph[i].p_vaddr<=ph[i].p_memsz && n<=ph[i].p_memsz-(off-ph[i].p_vaddr)) return true;
-            return false;
-        };
         bool ok=start && LiveResetAllowed(product, fg, std::getenv("KYTY_FRAMEGEN_LIVE"), up) &&
-            (product || (control && *control=='/' && !std::strcmp(up,"game"))) &&
-            writable(kResetFlag,2) && writable(kResetList,8+32*0x40) && writable(kRendererReady,1) &&
-            writable(kPoolPages,8) && writable(0xd6fabb0,8) && writable(kFinalOutputSize,8);
-        for(const auto& s:kResetSites)
-            ok=ok && in_segment(s.rva,s.length,PF_X) && !std::memcmp(reinterpret_cast<const void*>(p->base_vaddr+s.rva),s.bytes.data(),s.length);
-        for(const auto& s:kPoolSites)
-            ok=ok && in_segment(s.rva,s.length,PF_X) && !std::memcmp(reinterpret_cast<const void*>(p->base_vaddr+s.rva),s.bytes.data(),s.length);
+            (product || (control && *control=='/' && !std::strcmp(up,"game"))) && valid_sites();
         if(ok) {
             g_reset.enabled=true;
             g_reset.product=product;
@@ -613,7 +629,7 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
     uint64_t pages=0;std::memcpy(&pages,Guest8(kPoolPages),8);
     const auto max_h=MaxHeightForPool(pages);
     RejectReason why=!p||!PresetBitsExact(*p)?RejectReason::NotPreset:
-        h>max_h?RejectReason::PoolCapacity:
+        h>max_h || (GtaPssr::Live() && (pages!=0x2d80 || !GtaPssr::SupportedSize(p->w,h)))?RejectReason::PoolCapacity:
         !ready?RejectReason::NotReady:
         r.product && ReadFinalOutputSize()!=((3840u<<16u)|2160u)?RejectReason::OutputChanged:
         __atomic_load_n(Guest8(kResetFlag),__ATOMIC_ACQUIRE)!=0||__atomic_load_n(Guest8(kResetBusy),__ATOMIC_ACQUIRE)!=0?RejectReason::ResetPending:
@@ -633,6 +649,7 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
     r.updater_calls=__atomic_load_n(&data->lifecycle[0].calls,__ATOMIC_RELAXED);
     r.constructor_calls=__atomic_load_n(&data->lifecycle[2].calls,__ATOMIC_RELAXED);
     LogResetState("before",data,flip);
+    if (GtaPssr::Live()) __atomic_store_n(&GtaPssr::scale_bits,p->bits,__ATOMIC_RELEASE);
     SetProbeScale(data,p->bits,flip);
     r.requested_at=flip; r.requested_ms=MonoMs();
     g_reset_outstanding.store(true,std::memory_order_release);

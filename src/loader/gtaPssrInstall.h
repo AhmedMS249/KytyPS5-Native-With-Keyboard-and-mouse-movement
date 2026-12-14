@@ -70,7 +70,7 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 		     block.end == static_cast<int64_t>(addr + bytes) && block.type == 11;
 	}
 	if (stage == Stage::Shared || stage == Stage::Context || stage == Stage::Dispatch)
-		ok = ok && state.Ready();
+		ok = ok && state.Ready(Live());
 	size_t demoted_bytes = 0;
 	{
 		static std::mutex                         scratch_mutex;
@@ -132,6 +132,10 @@ inline bool Install(Program* p) {
 	                     eq("KYTY_NATIVE_GPU_GEM", "1") && !eq("KYTY_NATIVE_GPU", "0") &&
 	                     !std::getenv("KYTY_NATIVE_GPU_NULL");
 	// Frame generation stays off unless the separate PSSR FG opt-in also asks for fixed FSR 3 2x on the native route.
+	const bool live = native && eq("KYTY_PSSR_LIVE", "1") && !std::getenv("KYTY_HLX_SOCKET") &&
+	                  !std::getenv("KYTY_PSSR_AUTO_EXPOSURE") && !std::getenv("KYTY_UPSCALE_OUTPUT") &&
+	                  !std::getenv("KYTY_GTA_LIVE_SCALE_TEST") && !std::getenv("KYTY_GTA_LIVE_SCALE_PROBE");
+	if (eq("KYTY_PSSR_LIVE", "1") && !live) return false;
 	const bool  framegen = eq("KYTY_FRAMEGEN", "off") ||
 	                      (native && eq("KYTY_FRAMEGEN", "fsr3") && eq("KYTY_PSSR_FRAMEGEN", "1"));
 	std::string title, version;
@@ -155,7 +159,7 @@ inline bool Install(Program* p) {
 	if (!ph || ph->p_type != PT_LOAD || ph->p_vaddr || !(ph->p_flags & PF_X) ||
 	    ph->p_filesz != 0x8f692dc)
 		return false;
-	for (auto off: {kSize, 0x62e6c22u, 0x62e6a16u, 0x3e0fb69u, 0x8530d97u, 0x64b13a0u}) {
+	for (auto off: {kSize, 0x62e6c07u, 0x62e6c18u, 0x62e6c22u, 0x62e6a16u, 0x3e0fb69u, 0x8530d97u, 0x64b13a0u}) {
 		uint8_t original[18];
 		p->elf->LoadSegment(reinterpret_cast<uint64_t>(original), ph->p_offset + off,
 		                    sizeof(original));
@@ -166,9 +170,11 @@ inline bool Install(Program* p) {
 		text[off + 6] = 0;
 		if (!Common::VirtualMemory::FlushInstructionCache(base + off, 7)) return false;
 	}
-	std::memcpy(text + kSize, kPin.data(), kPin.size());
-	if (!Common::VirtualMemory::FlushInstructionCache(base + kSize, kPin.size())) return false;
-	static const Session session {base, CheckStage};
+	const auto size_load = ScaleLoad();
+	const auto bytes = live ? size_load.size() : kPin.size();
+	std::memcpy(text + kSize, live ? size_load.data() : kPin.data(), bytes);
+	if (!Common::VirtualMemory::FlushInstructionCache(base + kSize, bytes)) return false;
+	static const Session session {base, live, CheckStage};
 	active.store(&session, std::memory_order_release);
 	std::fprintf(stderr, "[pssr-base] exact SELF %s, %zu reconstruction sites, %s\n",
 	             GtaLiveRender::kSelfSha256, kChecks.size(),

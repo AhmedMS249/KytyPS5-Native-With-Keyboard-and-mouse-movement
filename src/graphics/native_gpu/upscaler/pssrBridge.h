@@ -17,6 +17,7 @@
 #include "graphics/native_gpu/upscaler/temporalInputs.h"
 // Header-only and pure (no GPU, no guest memory), unit-tested in tests/NativeGpuPssrBridgeTests.cpp.
 #include "graphics/guest_gpu/pssr.h"
+#include "loader/gtaPssr.h"
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
@@ -111,14 +112,14 @@ inline bool RgbInOrder(const Texture& t) { return t.DstSelX() == 4 && t.DstSelY(
 inline bool GtaMfsr2(const Pssr::Request& r, const Pssr::Extension& e) {
 	if (e.source != uint32_t(Pssr::Source::Mfsr2) || !e.dispatch_id || !e.context_generation ||
 	    e.context_width != 3840 || e.context_height != 2160 || e.title_flags != Pssr::kReverseDepth ||
-	    e.color_space || e.encoding || r.x || r.y || r.width != 1920 || r.height != 1080) return false;
+	    e.color_space || e.encoding || r.x || r.y || !Loader::GtaPssr::SupportedSize(r.width, r.height)) return false;
 	const auto c = Tex(r.input), d = Tex(r.depth), m = Tex(r.motion), o = Tex(r.output), x = Tex(r.exposure);
 	const Texture* views[] = {&c, &d, &m, &o, &x};
 	constexpr uint32_t formats[] = {71, 22, 29, 71, 77};
 	for (unsigned i = 0; i < 5; ++i) {
 		const auto& t = *views[i];
-		const uint32_t w = i == 4 ? 1 : i == 3 ? 3840 : 1920;
-		const uint32_t h = i == 4 ? 1 : i == 3 ? 2160 : 1080;
+		const uint32_t w = i == 4 ? 1 : i == 3 ? 3840 : r.width;
+		const uint32_t h = i == 4 ? 1 : i == 3 ? 2160 : r.height;
 		if (!Temporal::SingleView(t, w, h) || t.Width5() + 1 != w || t.Height5() + 1 != h ||
 		    uint32_t(t.Format()) != formats[i]) return false;
 		for (unsigned j = 0; j < i; ++j) if (t.Base40() == views[j]->Base40()) return false;
