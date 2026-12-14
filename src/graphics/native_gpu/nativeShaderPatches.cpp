@@ -35,6 +35,14 @@ namespace {
 struct ShaderArena {
 	uint64_t base = 0, size = 0, used = 0;
 };
+// MastaG 661357a4: explicit PS5 adjusted sample/gather forms, not a blanket opcode mask.
+// This experiment remains opt-in: ordinary sampling is not a proven equivalent.
+bool IsSampleAdjustOpcode(uint32_t op) {
+    static constexpr uint8_t adjusted[] = {
+        0xa0, 0xa1, 0xa5, 0xa6, 0xa8, 0xa9, 0xad, 0xae, 0xb0, 0xb1, 0xb5, 0xb6, 0xb8, 0xb9, 0xbd, 0xbe,
+        0xc0, 0xc1, 0xc5, 0xc6, 0xc8, 0xc9, 0xcd, 0xce, 0xd0, 0xd1, 0xd5, 0xd6, 0xd8, 0xd9, 0xdd, 0xde};
+    return std::find(std::begin(adjusted), std::end(adjusted), op) != std::end(adjusted);
+}
 ShaderArena& Arena() {
 	static ShaderArena arena;
 	return arena;
@@ -188,7 +196,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
             const uint32_t w=original[dw];
             if((w>>26)!=0x3cu) continue;
             const uint32_t op=((w>>18)&0x7fu)|((w&1u)<<7u);
-            if(op==0xa0u || op==0xa5u) sample_sites.push_back(dw);
+            if(IsSampleAdjustOpcode(op)) sample_sites.push_back(dw);
         }
     }
 	// A POPS_PACKER write precedes s_sleep 0 and a read of the exiting wave ID. Limit matches to
