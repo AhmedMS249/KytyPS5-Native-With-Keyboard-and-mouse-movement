@@ -7869,12 +7869,45 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 				}
 #endif
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+				// PSSR frame generation: the display as the title's scene blit leaves it (its own tone mapping and
+				// dither, no UI yet) into this frame's HUD-less slot, right after the blit and before the UI blend.
+				std::vector<uint32_t> pssr_hudless;
+				if (!skipped && labels && !cond.active && !m_compute_ring && body_count >= 1 && bptr[0] == 3 &&
+				    NativeUpscaler::FgPssrHudlessShaderMatch(raster_ps)) {
+					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
+					const uint32_t w = ((a2 >> 14u) & 0x3fffu) + 1u, h = (a2 & 0x3fffu) + 1u, tile = (a3 >> 14u) & 31u;
+					// One target, 8_8_8_8 UNORM, standard order, no DCC, the render-target tile, a single view.
+					const bool layout_ok = (reg(cx, kCbTargetMask) & ~0xfu) == 0 && ((info >> 2u) & 31u) == 10u &&
+					                       ((info >> 8u) & 7u) == 0u && ((info >> 11u) & 3u) == 0u && (info & kCbDccEnable) == 0 &&
+					                       tile == 27u && reg(cx, kCbColor0View) == 0;
+					const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
+					                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
+					if (!layout_ok) {
+						static std::atomic<unsigned> rejected {0};
+						if (rejected.fetch_add(1) < 3)
+							std::fprintf(stderr, "[pssr framegen] scene blit layout: info=0x%x a3=0x%x mask=0x%x view=0x%x size=%ux%u\n", info,
+							             a3, reg(cx, kCbTargetMask), reg(cx, kCbColor0View), w, h);
+					} else if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless)) {
+						pssr_hudless.clear();
+					}
+				}
+#endif
 				if (skipped) {
 					stats.draws_skipped++;
 				} else {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+				if (!pssr_hudless.empty()) {
+					emit_barrier_raw(true); // the blit's colour writes visible to the copy's image reads
+					body.insert(body.end(), pssr_hudless.begin(), pssr_hudless.end());
+					emit_barrier_raw(true); // the copy done before the UI blend writes the display
+					for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+						const auto* v = sh.Find(off);
+						EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+					}
+				}
 				if (composite_ud != 0) {
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
 					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);

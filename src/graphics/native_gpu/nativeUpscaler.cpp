@@ -485,6 +485,19 @@ bool PssrSamples() {
 	}();
 	return requested && Loader::GtaPssr::Enabled();
 }
+// KYTY_PSSR_FRAMEGEN=1 (with KYTY_FRAMEGEN=fsr3, checked again by the PSSR loader): fixed FSR 3 2x frame generation from
+// the title's own mfsr2 inputs. Guides are the same-frame PSSR depth and motion (never TAA's), only for frames whose
+// projection matched the packet; the HUD-less image is the display right after the title's scene blit, before its UI.
+bool PssrFrameGen() {
+	static const bool requested = [] {
+		const auto* opt = std::getenv("KYTY_PSSR_FRAMEGEN");
+		return opt && std::strcmp(opt, "1") == 0;
+	}();
+	return requested && Loader::GtaPssr::Enabled();
+}
+// GTA VI 01.002.001, PSSR route: the 3-vertex 4K scene blit (tonemapped 2_10_10_10 scene -> 8_8_8_8 display, blue-noise
+// dither). Its UI is blended onto the same display afterwards by a separate draw.
+constexpr uint64_t kPssrSceneBlitHash = 0x8331313a188faafaull;
 static_assert(kCodeGlintTaa + sizeof(k_upscaler_despeckle4gs) <= kPssrTables && kPssrTables + kPssrTableCount * 128u <= kControlSize);
 // Early TAA and final composite IDs advance independently. Never let a queued
 // composite overwrite an early dispatch's descriptors before the GPU reads them.
@@ -6287,7 +6300,10 @@ PssrState g_pssr;
 // caller responsible for writing the current colour via the fallback.
 const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::Graphics::Pssr::Request& r,
                        const Libs::Graphics::Pssr::Extension& e, Boundary* out) {
-	if (GetMode() != Mode::Hlx || g_framegen.load() != static_cast<int>(FrameGenMode::Off) || g_output_h.load() != 0) return "settings";
+	// Frame generation only as the explicit PSSR FG opt-in, fixed 2x (dynamic FG was never validated on this route).
+	const int fg_mode = g_framegen.load();
+	const bool fg_ok  = fg_mode == static_cast<int>(FrameGenMode::Off) || (PssrFrameGen() && fg_mode == static_cast<int>(FrameGenMode::Fsr3));
+	if (GetMode() != Mode::Hlx || !fg_ok || g_output_h.load() != 0) return "settings";
 	if (!g_hlx_healthy.load() || g_hlx_retire.load() || g_dev.state.load() < 0) return "unavailable";
 	if (g_dev.state.load() == 0) {
 		const auto mem = ReadMemState(true);
@@ -7380,7 +7396,9 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 	// The title's own FSR3 (Mode::Off) inserts nothing unless frame generation wants this frame's guides.
 	// (a statically discovered TAA still calibrating: guide and luminance planes only; the title's TAA stays)
 	const bool calibrating = !pssr && Calibrating();
-	const bool fg      = !pssr && FgGuidesWanted() && RuntimeVerified() && FgReady(*s) && g_dev.control.cpu != nullptr;
+	// (PSSR: PssrPacket verified the packet instead of RuntimeVerified; guides only with this frame's matched camera)
+	const bool fg      = (pssr ? PssrFrameGen() && s->live_camera : RuntimeVerified()) && FgGuidesWanted() && FgReady(*s) &&
+	                g_dev.control.cpu != nullptr;
 	// (and, for a resolve with two outputs, until the displayed one is known)
 	// PSSR has no title TAA shader for RuntimeVerified/Decide. PssrPacket
 	// has checked the v2 contract and the exact device layout under this lock.
@@ -7463,6 +7481,14 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		if (s->fg_set < 0) {
 			return false;
 		}
+		if (pssr) {
+			// No title reconstruction to keep: PssrPacket discards this boundary (its guide copies too) and writes
+			// the spatial fallback. The reserved set never completes, so no flip can pair with it.
+			int expect = 1;
+			g_fg.set[s->fg_set].compare_exchange_strong(expect, 0);
+			s->fg_set = -1;
+			return false;
+		}
 		out->gate     = 0;
 		out->gate_ref = 0;
 		out->after.clear();
@@ -7542,7 +7568,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 			EmitDispatch(out->before, code, t, g_dev.region[i], s->dims[i][0], s->dims[i][1], compute_ring);
 		}
 		if (pssr && s->res[kExposure].present) {
-			if (!fits(kExposure) || table + 2 > kTablesPerSlot) return false;
+			if (!fits(kExposure) || table + 2 > kTablesPerSlot) return guides_only(); // (PSSR: releases a reserved FG set)
 			const uint64_t t = kTables + (slot * kTablesPerSlot + table++) * 64u;
 			WriteCopyTable(t, s->res[kExposure].t, g_dev.hlx[kExposure]);
 			EmitDispatch(out->before, kCodeCopy1, t, g_dev.region[kExposure], 1, 1, false);
@@ -7961,6 +7987,8 @@ bool FgHasHudless() {
 	return Prof().taa_hl_hash != 0;
 }
 uint32_t FgDepthFlags() {
+	// PSSR guides come only from packets with the reverse-depth flag and a matched finite projection (live_camera).
+	if (PssrFrameGen()) return 1u;
 	const TitleProfile& P = Prof();
 	if (P.taa && P.taa_depth_linear) return 3u; // converted to reversed Z, infinite far (copy1_rz.s, fg_guides.s)
 	if (uint32_t f = 0; CalibratedHlxFlags(&f)) {
@@ -8293,6 +8321,61 @@ bool FgNoteDisplayWrite(uint64_t target) {
 	r->n++;
 	return true;
 }
+// ---- PSSR frame generation's HUD-less image: the display right after the title's scene blit ----
+// GTA VI's PSSR route tone maps PSSR's output into a 4K 2_10_10_10 scene, blits it (with blue-noise dither) into the
+// 8_8_8_8 display (kPssrSceneBlitHash) and only then blends its separate UI layer onto that display. A copy of the
+// display between the two is the displayed image without UI, bit for bit (same dither), so FidelityFX finds the UI
+// exactly where the real frame differs.
+namespace {
+std::mutex               g_pssr_hl_mutex;
+std::map<uint64_t, bool> g_pssr_hl_shaders;
+std::atomic<uint32_t>    g_pssr_hl_gen {1};
+} // namespace
+bool FgPssrHudlessShaderMatch(uint64_t ps) {
+	if (ps == 0 || !PssrFrameGen() || !FgHudlessWanted()) return false;
+	thread_local FastShaderCache tl_cache;
+	const uint32_t gen = g_pssr_hl_gen.load(std::memory_order_acquire);
+	if (const int hit = tl_cache.Lookup(ps, gen); hit >= 0) return hit != 0;
+	bool matched = false;
+	{
+		std::lock_guard lock(g_pssr_hl_mutex);
+		auto            it = g_pssr_hl_shaders.find(ps);
+		if (it == g_pssr_hl_shaders.end()) {
+			const auto hash = CodeHash64(ps);
+			if (hash == 0) return false;
+			if (g_pssr_hl_shaders.size() > 4096) {
+				g_pssr_hl_shaders.clear();
+				g_pssr_hl_gen.fetch_add(1, std::memory_order_release);
+			}
+			it = g_pssr_hl_shaders.emplace(ps, hash == kPssrSceneBlitHash).first;
+		}
+		matched = it->second;
+	}
+	tl_cache.Store(ps, matched);
+	return matched;
+}
+// `display`: the scene blit's colour target, which the caller validated as 8_8_8_8 UNORM, standard component order,
+// tile 27, no DCC, single view. Only a registered video-out buffer of the HUD-less source size qualifies.
+bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib) {
+	bool registered = false;
+	for (unsigned i = 0, n = g_disp_count.load(std::memory_order_acquire); i < n && !registered; i++) {
+		registered = g_disp_addr[i].load(std::memory_order_acquire) == display;
+	}
+	if (!PssrFrameGen() || display == 0 || !registered || w != g_fg.hl_src_w || h != g_fg.hl_src_h) {
+		static std::atomic<unsigned> told {0};
+		if (told.fetch_add(1) < 3) {
+			LogJson(R"({"event":"pssr_hudless_reject","display":"0x%llx","registered":%d,"size":[%u,%u],"source":[%u,%u]})",
+			        (unsigned long long)display, registered ? 1 : 0, w, h, g_fg.hl_src_w, g_fg.hl_src_h);
+		}
+		return false;
+	}
+	ShaderTextureResource t {};
+	t.fields[0] = static_cast<uint32_t>(display >> 8u);
+	t.fields[1] = static_cast<uint32_t>(display >> 40u) | (56u << 20u) | (((w - 1u) & 3u) << 30u); // 8_8_8_8 UNORM
+	t.fields[2] = ((w - 1u) >> 2u) | ((h - 1u) << 14u);
+	t.fields[3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (27u << 20u) | (9u << 28u); // XYZW, tile 27, 2D
+	return EmitHudless(t, g_fg_translated.load(std::memory_order_acquire), ib, false, true);
+}
 // The image decides: the guides of the frame that drew the flipped buffer, the newest one no later than the flip
 // itself (its GPU-order tag). Titles that flip the previous frame's buffer (the flip follows the next frame's TAA)
 // get their own frame's guides, not the next one's; the tag alone is the fallback.
@@ -8610,6 +8693,8 @@ bool FgHudlessWanted() {
 bool FgHudlessShaderMatch(uint64_t) { return false; }
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
+bool FgPssrHudlessShaderMatch(uint64_t) { return false; }
+bool FgPssrHudlessCopy(uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) {
 	return false;
 }

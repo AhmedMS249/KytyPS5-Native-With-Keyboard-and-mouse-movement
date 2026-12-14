@@ -131,13 +131,16 @@ inline bool Install(Program* p) {
 	                     (fsr4 || dlss) && eq("KYTY_NATIVE_GPU_PRIMARY", "1") &&
 	                     eq("KYTY_NATIVE_GPU_GEM", "1") && !eq("KYTY_NATIVE_GPU", "0") &&
 	                     !std::getenv("KYTY_NATIVE_GPU_NULL");
+	// Frame generation stays off unless the separate PSSR FG opt-in also asks for fixed FSR 3 2x on the native route.
+	const bool  framegen = eq("KYTY_FRAMEGEN", "off") ||
+	                      (native && eq("KYTY_FRAMEGEN", "fsr3") && eq("KYTY_PSSR_FRAMEGEN", "1"));
 	std::string title, version;
 	if ((!capture && !native) || Enabled() || !p || !p->elf || p->elf->IsShared() ||
 	    p->file_name.filename() != "eboot.bin" || p->mapped_size < 0xe7c54e8 ||
 	    SystemContentIsTrinityMode() || !SystemContentParamSfoGetString("TITLE_ID", &title) ||
 	    title != "PPSA38500" || !SystemContentParamSfoGetString("APP_VER", &version) ||
 	    version != "01.002.001" || !eq("KYTY_UPSCALE_PRESET", "performance") ||
-	    !eq("KYTY_FRAMEGEN", "off") || std::getenv("KYTY_UPSCALE_OUTPUT") ||
+	    !framegen || std::getenv("KYTY_UPSCALE_OUTPUT") ||
 	    eq("KYTY_GTA_LIVE_RENDER", "1") ||
 	    Libs::LibKernel::Memory::KernelGetDirectMemorySize() != kBudget || !ExactSelf(*p))
 		return false;

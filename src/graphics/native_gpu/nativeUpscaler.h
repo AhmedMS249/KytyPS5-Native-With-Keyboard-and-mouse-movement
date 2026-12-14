@@ -235,6 +235,10 @@ bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vecto
 // copied on GPU, then the original draw runs with its UI restored. Translator supplies producer/consumer barriers.
 bool FgHudlessReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
 bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile, std::vector<uint32_t>& ib);
+// PSSR frame generation (KYTY_PSSR_FRAMEGEN): the title's scene blit into the display, and a copy of that display
+// (before the UI is blended on) into this frame's HUD-less slot. The caller validates the colour target's layout.
+bool FgPssrHudlessShaderMatch(uint64_t ps);
+bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib);
 // Duplicate the DMA-BUF for a set held by FgTake. The caller owns the returned fd.
 int FgBufferFd(const FgFrame& frame, uint64_t* size);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until
