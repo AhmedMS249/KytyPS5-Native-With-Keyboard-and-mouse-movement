@@ -113,9 +113,9 @@
 
     FfxInt32x2 GetOpticalFlowSize()
     {
-        FfxInt32x2 iOpticalFlowSize = FfxInt32x2((1.0 / cbFI.opticalFlowScale) / FfxFloat32x2(cbFI.opticalFlowBlockSize.xx));
-
-        return iOpticalFlowSize;
+        // Match GetOpticalFlowTextureSize. A 540-line colour source has 68 vector rows, including the partial block.
+        FfxInt32x2 pixels = FfxInt32x2(round(1.0 / cbFI.opticalFlowScale));
+        return (pixels + cbFI.opticalFlowBlockSize - 1) / cbFI.opticalFlowBlockSize;
     }
 
     FfxInt32x2 GetOpticalFlowSize2()

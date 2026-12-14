@@ -153,15 +153,15 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
     profile.write_text(json.dumps({'game': game}))
     gta = dict(extra, KYTY_BC250_TITLE_ID='PPSA38500', KYTY_UPSCALER='hlx_fsr4', KYTY_UPSCALE_PRESET='performance')
     route(gta, 'GTA VI Performance', 'kyty_emulator_gta_vi',
-          ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_FRAMEGEN=fsr3', 'KYTY_FRAMEGEN_WORKING_HEIGHT=1080',
+          ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_FRAMEGEN=fsr3', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1',
            'PPSA38500-render-performance', 'KYTY_SAVEDATA_TRANSACTIONS=1', 'KYTY_HLX_EARLY_RELEASE=1',
            'KYTY_HLX_EARLY_START=1'])
     route(dict(gta, KYTY_UPSCALE_OUTPUT='1440'), 'GTA VI Performance 1440p HLX output (1280x720 -> 2560x1440)', 'kyty_emulator_gta_vi',
-          ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_UPSCALE_OUTPUT=1440', 'KYTY_FRAMEGEN_WORKING_HEIGHT=720', 'PPSA38500-render-performance-1440p'])
+          ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_UPSCALE_OUTPUT=1440', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1', 'PPSA38500-render-performance-1440p'])
     route(dict(gta, KYTY_UPSCALE_PRESET='ultra_performance'), 'GTA VI 4K ultra_performance (1280x720 -> 3840x2160)', 'kyty_emulator_gta_vi',
-          ['KYTY_UPSCALE_PRESET=ultra_performance', 'KYTY_FRAMEGEN_WORKING_HEIGHT=720', 'PPSA38500-render-ultra_performance-2160p'])
-    route(dict(gta, KYTY_UPSCALE_PRESET='ultra_quality'), 'GTA VI 4K ultra_quality (2944x1656 -> 3840x2160)', 'kyty_emulator_gta_vi',
-          ['KYTY_UPSCALE_PRESET=ultra_quality', 'KYTY_FRAMEGEN_WORKING_HEIGHT=1440', 'PPSA38500-render-ultra_quality-2160p'])
+          ['KYTY_UPSCALE_PRESET=ultra_performance', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1', 'PPSA38500-render-ultra_performance-2160p'])
+    route(dict(gta, KYTY_UPSCALE_PRESET='ultra_quality'), 'GTA VI 4K ultra_quality capped to Quality', 'kyty_emulator_gta_vi',
+          ['KYTY_UPSCALE_PRESET=quality', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1', 'PPSA38500-render-quality-2160p'])
     for preset in ('balanced', 'quality'):
         route(dict(gta, KYTY_UPSCALE_PRESET=preset, KYTY_FRAMEGEN='off'), f'GTA VI {preset} without FG',
               'kyty_emulator_gta_vi', ['KYTY_FRAMEGEN=off', f'PPSA38500-render-{preset}'],

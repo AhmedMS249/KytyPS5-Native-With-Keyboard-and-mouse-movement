@@ -877,7 +877,7 @@ internal sealed partial class ConsoleWindow
     private static string Describe(string id) => id switch
     {
         "upscaler" => "Automatic: HLX / FSR 4 replaces the game's upscaler once Kyty has verified its inputs (games whose interface was identified); other games keep theirs. Or force the game's reconstruction or an HLX path. Choose it here: switching upscalers during play can crash the system on the BC-250 when memory is tight.",
-        "framegen" => "FSR 3.1 adds a generated frame between real frames using the game's depth and motion. Automatic enables it below 50 real FPS. It pauses when shared memory is low. Switch in game: PS button > Upscaling.",
+        "framegen" => "FSR 3.1 adds a frame between real frames. On supported GTA VI sessions, use PS button > Upscaling to choose full output or a lower FG resolution. 2160p offers 2160p or 1440p, 1440p offers 1440p or 1080p, and 1080p offers 1080p only. Low memory can block or pause FG.",
         "upscale_preset" => "Sets internal render resolution relative to your chosen Output resolution (e.g. 4K Performance = 1920×1080 → 3840×2160; 1440p Performance = 1280×720 → 2560×1440). Supported sessions can change render resolution in the PS menu; otherwise changes apply on the next launch.",
         "upscale_output" => "Target output resolution that the upscaler reconstructs to. Render presets scale automatically from this resolution (or Display / window resolution when set to Use display resolution).",
         "archive_reader" => "The parallel reader coalesces compressed blocks. Both readers accept Zstd and KYL4 on the consolidated backend.",

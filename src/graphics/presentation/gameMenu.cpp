@@ -258,8 +258,12 @@ void StepUpscaling(int item, int step) {
             const unsigned i = next.height == 1080 ? 0 : next.height == 1296 ? 1 : 2;
             next.height = heights[(i + (step < 0 ? 2 : 1)) % 3];
         } else if (item == UpItemUpscaler) next.dlss = !next.dlss;
-        else if (item == UpItemFrameGen) next.fg = !next.fg;
-        else return;
+        else if (item == UpItemFrameGen) {
+            // Off -> full output (2160) -> 1440 -> Off. The render size and upscaler stay as they are.
+            const uint32_t lines = FgQuality::Step(PssrLive::kOutputHeight, next.fg ? next.fg_lines : 0u, step);
+            next.fg       = lines != 0;
+            next.fg_lines = lines;
+        } else return;
         (void)PssrLive::Request(next);
         g_revision.fetch_add(1, std::memory_order_acq_rel);
         return;
@@ -291,15 +295,15 @@ void StepUpscaling(int item, int step) {
         }
         return;
     }
+    if (item == UpItemFrameGen && !FrameGenOutputSupported()) return;
     if (item == UpItemFrameGen && LiveFrameGenSession()) {
-        // Session-only Off <-> FSR 3 (2x), never persisted. Refused while a render / upscaler change is in flight.
+        // Session-only Off -> FSR 3 at full output -> FSR 3 at the reduced output-relative height -> Off, never persisted.
+        // Refused while a render / upscaler change is in flight; a refusal's reason shows in LiveFrameGenStatus.
         if (LiveFrameGenAvailable()) {
-            const auto next = FrameGen() == FrameGenMode::Off ? FrameGenMode::Fsr3 : FrameGenMode::Off;
-            if (RequestLiveFrameGen(next)) {
-                g_pending_framegen = -1;
-                g_revision.fetch_add(1, std::memory_order_acq_rel);
-            }
+            const uint32_t current = FgLiveQualityLines();
+            if (RequestLiveFrameGenLines(FgQuality::Step(FgLiveOutputHeight(), current, step))) g_pending_framegen = -1;
         }
+        g_revision.fetch_add(1, std::memory_order_acq_rel);
         return;
     }
     const auto* path = std::getenv("KYTY_MENU_SETTINGS");
@@ -938,14 +942,17 @@ void DrawGameMenu(vk::Extent2D extent) {
             const std::string up_lbl = wrap(c.dlss ? "HLX DLSS Model E (HDR bridge)" : "HLX FSR 4 (KHL2 exposure)");
             const std::string res_lbl = wrap(c.height == 1080 ? "Performance  1920 x 1080" :
                                              c.height == 1296 ? "Balanced  2304 x 1296" : "Quality  2560 x 1440");
-            const std::string fg_lbl = wrap(c.fg ? "FSR 3 fixed 2x (720p)" : "Off");
+            const std::string fg_lbl = wrap(!c.fg ? "Off" : c.fg_lines == FgQuality::Full(PssrLive::kOutputHeight)
+                                                                 ? "FSR 3 fixed 2x  3840 x 2160 (full output)"
+                                                                 : "FSR 3 fixed 2x  2560 x 1440");
             row(UpItemUpscaler, view.ready ? "Upscaler (live)" : "Upscaler", up_lbl.c_str());
             row(UpItemRender, view.ready ? "Render resolution (live)" : "Render resolution", res_lbl.c_str());
             row(UpItemFrameGen, view.ready ? "Frame generation (live)" : "Frame generation", fg_lbl.c_str());
             row(UpItemBack, "Back", nullptr);
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
-            ImGui::TextWrapped("Session-only live PSSR -> 3840 x 2160. Pool caps presets at 1440p; FG uses 720p HUD-less planes.");
+            ImGui::TextWrapped("Session-only live PSSR -> 3840 x 2160. Pool caps presets at 1440p. FG interpolates at the chosen "
+                               "output height with render-resolution guides; a quality that does not fit memory is refused.");
             ImGui::TextWrapped("%s", view.message);
             if (const std::string fg_status = FrameGenStatus(); !fg_status.empty()) {
                 ImGui::TextWrapped("%s", fg_status.c_str());
@@ -983,10 +990,19 @@ void DrawGameMenu(vk::Extent2D extent) {
                 row(UpItemRender,live_render?"Render resolution (live)":"Render resolution",label);
             }
             const bool live_fg = LiveFrameGenSession();
-            const auto pending_fg = !live_fg && g_pending_framegen >= 0 ? static_cast<FrameGenMode>(g_pending_framegen) : FrameGen();
+            const auto fg_lines = live_fg ? FgLiveQualityLines() : 0u;
+            const auto pending_fg = live_fg ? (fg_lines ? FrameGenMode::Fsr3 : FrameGenMode::Off) :
+                                    g_pending_framegen >= 0 ? static_cast<FrameGenMode>(g_pending_framegen) : FrameGen();
             const bool can_change_fg = live_fg && LiveFrameGenAvailable();
-            const std::string fg = live_fg
-                ? std::string(can_change_fg ? "< " : "") + FrameGenName(pending_fg) + (can_change_fg ? " >" : " (wait)")
+            std::string fg_name = FrameGenName(pending_fg);
+            if (fg_lines) {
+                char quality[64];
+                std::snprintf(quality, sizeof(quality), "  %up%s", fg_lines,
+                              fg_lines == FgLiveOutputHeight() ? " (full output)" : "");
+                fg_name += quality;
+            }
+            const std::string fg = !FrameGenOutputSupported() ? "Unavailable at this output" : live_fg
+                ? std::string(can_change_fg ? "< " : "") + fg_name + (can_change_fg ? " >" : " (wait)")
                 : std::string("< ") + FrameGenName(pending_fg) + " >" + (g_pending_framegen >= 0 ? " (restart)" : "");
             row(UpItemFrameGen, live_fg ? "Frame generation (live)" : "Frame generation", fg.c_str());
             row(UpItemBack, "Back", nullptr);

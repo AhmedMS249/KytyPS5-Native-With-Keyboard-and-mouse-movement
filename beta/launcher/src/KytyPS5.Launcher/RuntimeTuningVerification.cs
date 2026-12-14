@@ -156,10 +156,29 @@ internal static class RuntimeTuningVerification
         check(Matches(selectorFgOff, "0", "0.7,0.10,0.30", "0", "1", "0", "sequential") &&
               selectorFgOff.GetValueOrDefault("KYTY_FRAMEGEN") == "off",
             "Correction settings stay available for the PS menu when native frame generation starts off");
+        foreach (var (size, lines, fg) in new (string, string?, string)[]
+                 { ("3840x2160", null, "fsr3"), ("2560x1440", "1440", "fsr3"), ("1920x1080", "1080", "fsr3"),
+                   ("3200x1800", "1800", "off"), ("1280x720", null, "off") })
+        {
+            Update(values =>
+            {
+                values["resolution"] = size == "1280x720" ? size : "2560x1440";
+                values["upscale_output"] = size == "1280x720" ? "display" : size;
+            });
+            var selected = DryRun(Build(game));
+            check(selected.GetValueOrDefault("KYTY_UPSCALE_OUTPUT") == lines && selected.GetValueOrDefault("KYTY_FRAMEGEN") == fg &&
+                  !selected.ContainsKey("KYTY_FRAMEGEN_WORKING_HEIGHT") && !selected.ContainsKey("KYTY_FRAMEGEN_GUIDE_HEIGHT"),
+                $"GTA VI launcher resolves the FG output for {size}");
+        }
+        Update(values =>
+        {
+            values.Remove("resolution");
+            values.Remove("upscale_output");
+        });
         for (var mode = 0; mode <= 3; mode++)
         {
             var advice = new[] { "normal", "random", "sequential" }[mode % 3];
-            var (preset, height) = new[] { ("performance", "1080"), ("balanced", "1296"), ("quality", "1440") }[mode % 3];
+            var preset = new[] { "performance", "balanced", "quality" }[mode % 3];
             Update(values =>
             {
                 values[GameRuntimeTuning.Lookahead] = mode.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -171,10 +190,11 @@ internal static class RuntimeTuningVerification
                     mode.ToString(System.Globalization.CultureInfo.InvariantCulture), advice),
                 $"Selector propagates APR mode {mode} with {advice} advice");
             if (mode < 3)
-                check(launch["KYTY_FRAMEGEN_WORKING_HEIGHT"] == height && launch["KYTY_FRAMEGEN_GUIDE_HEIGHT"] == height &&
+                check(!launch.ContainsKey("KYTY_FRAMEGEN_WORKING_HEIGHT") && !launch.ContainsKey("KYTY_FRAMEGEN_GUIDE_HEIGHT") &&
+                      launch["KYTY_FRAMEGEN_REQUIRE_HUDLESS"] == "1" &&
                       launch["KYTY_RENDER_PRESET_PATCH"]!.EndsWith($"-{preset}-jitter32.json", StringComparison.Ordinal) &&
                       launch["KYTY_GTA_TAA_MASK"] == "1" && launch["KYTY_HLX_EARLY_GUIDES"] == "1" && launch["KYTY_HLX_DESPECKLE"] == "1",
-                    $"The {preset} profile retains {height}p FG buffers, 32-phase jitter, early guides, the history mask and despeckle");
+                    $"The {preset} profile uses output-relative HUD-less FG, 32-phase jitter, early guides, the history mask and despeckle");
         }
         Update(values =>
         {

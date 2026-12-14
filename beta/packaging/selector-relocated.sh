@@ -94,9 +94,17 @@ case "$fg_mode" in off|fixed|adaptive) ;; *) fg_mode=off ;; esac
 unset KYTY_SHARP_FG_MODE
 # Native upscaler build (copy of the selector for the upscaling frontend build): captured before the KYTY_* strip.
 up_build="${KYTY_NATIVE_UPSCALER_BUILD:-0}"; up_kind="${KYTY_UPSCALER:-game}"; up_preset="${KYTY_UPSCALE_PRESET:-dynamic}"
-up_output="${KYTY_UPSCALE_OUTPUT:-}"; case "$up_output" in 1800|1440|1080) ;; *) up_output= ;; esac
+up_output="${KYTY_UPSCALE_OUTPUT:-}"
+gta_fg_output_valid=1
+case "$up_output" in
+    1800|1440|1080) ;;
+    ""|native|2160) up_output= ;;
+    *) up_output=; gta_fg_output_valid=0 ;;
+esac
 up_fg="${KYTY_FRAMEGEN:-}"; case "$up_fg" in off|fsr3|fsr3_dynamic|auto) ;; *) up_fg= ;; esac
 case "$up_kind" in auto|game|hlx_fsr4|hlx_fsr4_full|hlx_dlss_e) ;; *) up_kind=game ;; esac
+gta_fg_lines="${KYTY_FRAMEGEN_LIVE_LINES:-}"
+unset KYTY_FRAMEGEN_LIVE_LINES KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT
 gta_live_requested="${KYTY_GTA_LIVE_RENDER:-1}"
 yotei_live_requested="${KYTY_YOTEI_LIVE_RENDER:-1}"
 unset KYTY_GTA_LIVE_RENDER KYTY_YOTEI_LIVE_RENDER KYTY_FRAMEGEN_LIVE KYTY_GTA_LIVE_UPSCALER
@@ -393,7 +401,6 @@ if [[ "$mode" == upstream && "$content_title" == PPSA38500 && -x "$gta_binary" &
                 up_preset=quality ;;
             *) up_preset=quality ;;
         esac
-        gta_render_h=1440
         if [[ "$gta_live_requested" == 1 && "$up_kind" != auto && "$fg_mode" == off && -z "$up_output" &&
               "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
               "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json ]]; then
@@ -430,7 +437,6 @@ PYJITTER
                 export KYTY_RENDER_PRESET_PATCH="$gta_plan"
                 gta_render_wh="${gta_sizes%% *}"
                 gta_out_wh="${gta_sizes#* }"
-                gta_render_h="${gta_render_wh#*x}"
                 echo "[Kyty launcher] PPSA38500: $up_preset renders at $gta_render_wh -> HLX $gta_out_wh." >&2
             else
                 case "$up_preset" in
@@ -443,11 +449,6 @@ PYJITTER
                 else
                     export KYTY_RENDER_PRESET_PATCH="$title_profiles/PPSA38500-render-$up_preset.json"
                 fi
-                case "$up_preset" in
-                    performance) gta_render_h=1080 ;;
-                    balanced) gta_render_h=1296 ;;
-                    *) gta_render_h=1440 ;;
-                esac
             fi
         fi
         # These are the native mapping and streaming settings used in the CachyOS gameplay tests.
@@ -495,30 +496,38 @@ PYJITTER
         export KYTY_SAVEDATA_TRANSACTIONS=1
         if [[ "$up_kind" != game && "$fg_mode" == off && ( "$up_fg" == auto || "$up_fg" == fsr3 || "$up_fg" == fsr3_dynamic ) ]]; then
             up_fg=fsr3
-            fg_work_h="$gta_render_h"
-            if (( fg_work_h > 1440 )); then fg_work_h=1440; fi
-            if (( fg_work_h < 720 )); then fg_work_h=720; fi
-            export KYTY_FRAMEGEN_WORKING_HEIGHT="$fg_work_h" KYTY_FRAMEGEN_GUIDE_HEIGHT="$fg_work_h"
-            export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
-            export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
-            export KYTY_FRAMEGEN_RGBA8_HUD_GUARD=1
-            export KYTY_FRAMEGEN_TIMING="$fg_timing"
         else
             up_fg=off
-            # Live session (FG off at launch, Helix on): the same tested FG tuning, so the PS menu can switch FG on in
-            # the running game. Nothing is allocated until then; guide capacity follows the preset. The live
-            # interpolation target stays at 1080p.
-            if [[ "$gta_live" == 1 && "$up_kind" != game && "$fg_mode" == off ]]; then
-                fg_work_h="$gta_render_h"
-                if (( fg_work_h > 1440 )); then fg_work_h=1440; fi
-                if (( fg_work_h < 720 )); then fg_work_h=720; fi
-                export KYTY_FRAMEGEN_LIVE=1
-                export KYTY_FRAMEGEN_WORKING_HEIGHT="$fg_work_h" KYTY_FRAMEGEN_GUIDE_HEIGHT="$fg_work_h"
-                export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
-                export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
-                export KYTY_FRAMEGEN_RGBA8_HUD_GUARD=1
-                export KYTY_FRAMEGEN_TIMING="$fg_timing"
-            fi
+        fi
+        # The title's live resize executor is 4K-only. FG can switch independently on a fixed lower HLX output.
+        if [[ "$gta_live_requested" == 1 && "$up_kind" == hlx_* && "$fg_mode" == off &&
+              "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
+              "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json &&
+              "${up_output:-2160}" != 1800 ]]; then
+            export KYTY_FRAMEGEN_LIVE=1
+            case "${up_output:-2160}/$gta_fg_lines" in
+                2160/2160|2160/1440|1440/1440|1440/1080|1080/1080) export KYTY_FRAMEGEN_LIVE_LINES="$gta_fg_lines" ;;
+                2160/|1440/|1080/) ;;
+                *) echo "[Kyty launcher] Unsupported FG height for ${up_output:-2160}p output. Frame generation left off." >&2
+                   up_fg=off ;;
+            esac
+        elif [[ -n "$gta_fg_lines" && "$up_fg" == fsr3 ]]; then
+            echo '[Kyty launcher] A live FG height was requested outside a live session. Frame generation left off.' >&2
+            up_fg=off
+        elif [[ "$up_output" == 1800 && "$up_fg" == fsr3 ]]; then
+            echo '[Kyty launcher] No GTA VI frame generation quality for 1800p output. Frame generation left off.' >&2
+            up_fg=off
+        fi
+        if [[ "$gta_fg_output_valid" != 1 ]]; then
+            echo '[Kyty launcher] Unsupported output for GTA VI frame generation. Frame generation left off.' >&2
+            up_fg=off
+            unset KYTY_FRAMEGEN_LIVE_LINES
+        fi
+        # Both live and restart-only GTA routes use the core's output-sized buffers and memory checks.
+        if [[ "$up_fg" == fsr3 || "${KYTY_FRAMEGEN_LIVE:-}" == 1 ]]; then
+            export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
+            export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
+            export KYTY_FRAMEGEN_RGBA8_HUD_GUARD=1 KYTY_FRAMEGEN_TIMING="$fg_timing"
         fi
         # v0.1.9: GTA VI HelixSR inputs. Default (launcher "GTA VI HelixSR inputs" = auto): the title's own PSSR (mfsr2)
         # inputs on the guarded base-mode PSSR path, where the emulator turns on the checkerboard silhouette repair and
@@ -526,8 +535,9 @@ PYJITTER
         # needs what the loader's install gate checks (src/loader/gtaPssrInstall.h): HLX DLSS, Performance (1080p ->
         # 4K), no output override, the 12800 MiB budget, and native FG off or FSR 3 (fixed 2x on the PSSR route).
         # Anything else keeps the TAA route for this launch. In a live PSSR session, the PS menu switches fixed 2x FG
-        # (720p HUD-less), internal render size (1080/1296/1440), and HLX DLSS <-> HLX FSR 4 (via the separate KHL2
-        # exposure helper) for the running session without modifying saved launcher defaults.
+        # (HUD-less, interpolated at 2160p full output by default or 1440p, independent of the render size and upscaler),
+        # internal render size (1080/1296/1440), and HLX DLSS <-> HLX FSR 4 (via the separate KHL2 exposure helper) for
+        # the running session without modifying saved launcher defaults.
         gta_inputs="${candidate_overrides[KYTY_NATIVE_PSSR]:-auto}"
         if [[ "$gta_inputs" == auto || "$gta_inputs" == hlx-hdr ]]; then
             if [[ "$up_kind" == hlx_dlss_e && "$up_preset" == performance && -z "$up_output" &&
@@ -544,18 +554,11 @@ PYJITTER
                 export KYTY_NATIVE_PSSR=hlx-hdr KYTY_GTA_PSSR_BASE=hlx-hdr KYTY_HLX_MEMORY_GUARD=1
                 export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
                 if [[ "$pssr_live" == 1 ]]; then
-                    # Validated PSSR live transaction: 720p working and guide planes, HUD-less pairs only, ready for
-                    # live Off <-> FSR 3 toggles without allocating FG memory while FG is off.
                     export KYTY_PSSR_LIVE=1 KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_LIVE=1
-                    export KYTY_FRAMEGEN_WORKING_HEIGHT=720 KYTY_FRAMEGEN_GUIDE_HEIGHT=720
-                    export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
-                    export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
-                    export KYTY_FRAMEGEN_RGBA8_HUD_GUARD=1
                 else
                     unset KYTY_PSSR_LIVE
                     if [[ "$up_fg" == fsr3 ]]; then
-                        # The tested PSSR FG configuration: 720p working and guide planes, HUD-less pairs only.
-                        export KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_WORKING_HEIGHT=720 KYTY_FRAMEGEN_GUIDE_HEIGHT=720
+                        export KYTY_PSSR_FRAMEGEN=1
                         export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1
                     else
                         unset KYTY_PSSR_FRAMEGEN KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT
@@ -667,7 +670,6 @@ if [[ "$up_state" == "available" ]]; then
         # Verified GTA VI main display. The presenter checks the actual layout and
         # falls back to the cached surface for conversion or incompatible flips.
         export KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD=1
-        if [[ "$up_kind" != game && "$fg_mode" == off ]]; then export KYTY_FRAMEGEN_LIVE=1; fi
     fi
     if [[ "$yotei_live_requested" == 1 && "$content_title" == PPSA26344 && "$up_kind" == game &&
           "$up_fg" == off && "$fg_mode" == off && -z "$up_output" && "$runtime_backend" == dmoraza ]]; then
@@ -747,7 +749,7 @@ if [[ -n "$hlx_unavailable" ]]; then
     export KYTY_UPSCALER=game
     unset KYTY_RENDER_PRESET_PATCH
     if [[ -n "$gta_profile" ]]; then
-        unset KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT KYTY_NATIVE_PSSR KYTY_GTA_PSSR_BASE KYTY_PSSR_FRAMEGEN KYTY_PSSR_LIVE KYTY_FRAMEGEN_LIVE
+        unset KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT KYTY_FRAMEGEN_LIVE_LINES KYTY_NATIVE_PSSR KYTY_GTA_PSSR_BASE KYTY_PSSR_FRAMEGEN KYTY_PSSR_LIVE KYTY_FRAMEGEN_LIVE
         export KYTY_FRAMEGEN=off
     fi
 fi

@@ -8,6 +8,7 @@
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/presentation/window/frameGenHistory.h"
+#include "graphics/native_gpu/upscaler/fgQuality.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/window/fgMvCheck.spv.h"
 
@@ -798,9 +799,10 @@ struct Generator::Impl {
 			const char* v = std::getenv("KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR");
 			return v != nullptr && std::strcmp(v, "4") == 0 ? 4u : 2u;
 		}();
+		const auto grid = NativeUpscaler::FgQuality::OpticalFlow(real.extent.width, real.extent.height, flow_divisor);
 		if (!MakeImage(depth, vk::Format::eR32Sfloat, cap, read) ||
 		    !MakeImage(motion, vk::Format::eR16G16Sfloat, cap, read | vk::ImageUsageFlagBits::eStorage) ||
-		    !MakeImage(flow_color, real.format, {std::max(real.extent.width / flow_divisor, 1u), std::max(real.extent.height / flow_divisor, 1u)}, read | vk::ImageUsageFlagBits::eTransferSrc)) {
+		    !MakeImage(flow_color, real.format, {grid.width, grid.height}, read | vk::ImageUsageFlagBits::eTransferSrc)) {
 			Report("image allocation failed; off\n");
 			failed = true;
 			return false;
@@ -848,6 +850,11 @@ struct Generator::Impl {
 		if ((Dynamic() || fixed_history) && Hudless().image.image != nullptr && !MakeImage(PreviousHudless(), real.format, real.extent,
 		    vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled)) DestroyImage(PreviousHudless());
 		external_history = fixed_history && Hudless().image.image != nullptr && PreviousHudless().image.image != nullptr;
+		if (fixed_history && !external_history) {
+			Report("required HUD-less history unavailable; off\n");
+			failed = true;
+			return false;
+		}
 		if (external_history) description.flags |= KYTY_FI_EXTERNAL_HISTORY;
 		if (TimingWanted()) std::fprintf(stderr, "[frame generation] history=%s\n", external_history ? "native" : "SDK");
 		description.maxRenderSize                     = {cap.width, cap.height};
@@ -861,6 +868,12 @@ struct Generator::Impl {
 		shared_created = true;
 		FfxOpticalflowSharedResourceDescriptions flow_resources {};
 		KYTY_FG_CHECK(ffxOpticalflowGetSharedResourceDescriptions(&optical_flow, &flow_resources));
+		const auto& vectors = flow_resources.opticalFlowVector.resourceDescription;
+		if (vectors.width != grid.vectors_w || vectors.height != grid.vectors_h) {
+			Report("unexpected optical flow vector dimensions\n");
+			failed = true;
+			return false;
+		}
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &flow_resources.opticalFlowVector, shared, &flow_vectors));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &flow_resources.opticalFlowSCD, shared, &scene_change));
 		FfxFrameInterpolationSharedResourceDescriptions resources {};
@@ -878,9 +891,36 @@ struct Generator::Impl {
 		hdr        = hdr_wanted;
 		max_render = cap;
 		reset      = true;
-		Report("FSR 3.1 frame interpolation %ux%u, depth and motion up to %ux%u, optical flow %ux%u (FidelityFX SDK 1.1.4)\n",
-		       display.width, display.height, cap.width, cap.height, flow_color.info.extent.width, flow_color.info.extent.height);
+		const uint64_t bytes = MeasuredBytes();
+		Report("FSR 3.1 frame interpolation %ux%u, depth and motion up to %ux%u, optical flow %ux%u, history %s, %llu MiB allocated "
+		       "(FidelityFX SDK 1.1.4)\n",
+		       display.width, display.height, cap.width, cap.height, flow_color.info.extent.width, flow_color.info.extent.height,
+		       external_history ? "alternating HUD-less" : "SDK copy", static_cast<unsigned long long>(bytes >> 20u));
+		// The live session proves the interpolation height against this (no silent downgrade) and logs the real bytes.
+		NativeUpscaler::FgNotePresenterMemory(display.width, display.height, bytes);
 		return true;
+	}
+
+	// What this generator really holds: FidelityFX's own accounting of its three effect contexts (the driver's
+	// requirement of each resource it allocated) and the driver's requirement of each of Kyty's images.
+	uint64_t MeasuredBytes() {
+		uint64_t total = 0;
+		FfxEffectMemoryUsage usage {};
+		if (interpolation_created && ffxFrameInterpolationContextGetGpuMemoryUsage(&interpolation, &usage) == FFX_OK) {
+			total += usage.totalUsageInBytes;
+		}
+		usage = {};
+		if (flow_created && ffxOpticalflowContextGetGpuMemoryUsage(&optical_flow, &usage) == FFX_OK) total += usage.totalUsageInBytes;
+		usage = {};
+		if (shared_created && backend.fpGetEffectGpuMemoryUsage != nullptr &&
+		    backend.fpGetEffectGpuMemoryUsage(&backend, shared, &usage) == FFX_OK) {
+			total += usage.totalUsageInBytes;
+		}
+		for (const OwnedImage* i: {&depth, &motion, &flow_color, &hudless_images[0], &hudless_images[1], &hudless_full, &working_current,
+		                           &working_previous, &working_output, &mvc_small[0], &mvc_small[1], &mvc_mask, &mvc_corr}) {
+			if (i->image.image != nullptr) total += g.device.getImageMemoryRequirements(i->image.image).size;
+		}
+		return total;
 	}
 
 	bool Begin(vk::CommandBuffer command, const Target& source_frame, bool working) {
@@ -900,17 +940,34 @@ struct Generator::Impl {
 		const vk::Extent2D render {std::max(f.capacity_w, f.depth.width), std::max(f.capacity_h, f.depth.height)};
 		Target real = source_frame;
 		// A flip without usable guides does not need a working-resolution copy of its color.
-		if (f.depth.width != f.motion.width || f.depth.height != f.motion.height || !History::Valid(f) || !EnsureBuffer(f) ||
-		    (working && !WorkingTarget(source_frame, working_current, &real)) || real.extent.width < 64 ||
-		    !EnsureResources(real, render, working && NativeUpscaler::FgRequiresHudless() && f.hudless_ok &&
-		                     f.hudless.width == real.extent.width && f.hudless.height == real.extent.height)) {
+		// Fixed 2x with strict HUD-less pairs (the live GTA routes), at a working height or at full output: the previous
+		// HUD-less image is exactly FSR's history, so two images alternate and the SDK's per-frame history copy (and its
+		// display-sized texture) is not made.
+		const bool strict = NativeUpscaler::FgRequiresHudless();
+		const auto lines = WorkingHeight();
+		if (strict && (!NativeUpscaler::FgQuality::MatchesSource(source_frame.extent.width, source_frame.extent.height, lines) ||
+		               !f.hudless_ok || f.hudless.height != lines || f.hudless.width != lines * 16u / 9u ||
+		               render.width > f.hudless.width || render.height > f.hudless.height)) {
+			NativeUpscaler::FgRelease(f.set);
+			reset = true;
+			return false;
+		}
+		if (f.depth.width != f.motion.width || f.depth.height != f.motion.height || !History::Valid(f)) {
+			NativeUpscaler::FgRelease(f.set);
+			reset = true;
+			return false;
+		}
+		if (!EnsureBuffer(f) || (working && !WorkingTarget(source_frame, working_current, &real)) || real.extent.width < 64 ||
+		    !EnsureResources(real, render, strict)) {
+			if (strict) failed = true;
 			NativeUpscaler::FgRelease(f.set);
 			reset = true;
 			return false;
 		}
 		pending_set = f.set;
-		if (working) {
-			CopyInputs(command, real, f, &source_frame);
+		if (working || external_history) {
+			// (Full output: the same copies as the working path, without the downsample.)
+			CopyInputs(command, real, f, working ? &source_frame : nullptr);
 			return true;
 		}
 
@@ -1342,7 +1399,8 @@ struct Generator::Impl {
 #undef KYTY_FG_CHECK2
 
 	bool Record(vk::CommandBuffer command, const Target& real, const Target& output) {
-		if (failed || !created) return false;
+		if (failed || !created || output.extent != display || real.extent != display ||
+		    (NativeUpscaler::FgRequiresHudless() && !hudless_valid)) return false;
 		auto&      b     = backend;
 		const auto list  = ffxGetCommandListVK(static_cast<VkCommandBuffer>(command));
 		const auto color = ToResource(real.image, InfoOf(real.format, real.extent, real.usage), L"KytyFgColor", false);
@@ -1789,12 +1847,14 @@ bool Generator::Begin(vk::CommandBuffer command, const Target& real) {
 	m_impl->TsBegin(command);
 	const bool ok = m_impl->Begin(command, real, m_impl->UsesWorking(real));
 	if (!ok) m_impl->ts_active = -1;
+	if (m_impl->failed) NativeUpscaler::FgPresenterFailed();
 	return ok;
 }
 bool Generator::Record(vk::CommandBuffer command, const Target& real, const Target& output) {
-	if (m_impl->UsesWorking(real)) return m_impl->WorkingRecord(command, real, output, true);
-	const bool ok = m_impl->Record(command, real, output);
-	m_impl->TsMark(command, 7);
+	const bool working = m_impl->UsesWorking(real);
+	const bool ok = working ? m_impl->WorkingRecord(command, real, output, true) : m_impl->Record(command, real, output);
+	if (!working) m_impl->TsMark(command, 7);
+	if (m_impl->failed) NativeUpscaler::FgPresenterFailed();
 	return ok;
 }
 void Generator::Submitted(uint64_t tick) {

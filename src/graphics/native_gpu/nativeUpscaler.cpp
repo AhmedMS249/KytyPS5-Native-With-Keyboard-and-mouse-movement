@@ -1834,7 +1834,7 @@ std::atomic<int> g_framegen {0}; // FrameGenMode
 // ignored). It pauses (frees its memory) only in an emergency: the headroom (free memory plus what Linux can still swap
 // out, ReadMemState) below kFgPauseMiB (the OOM killer next), thrashing (PSI above kFgStallPause % for
 // kFgStallChecks checks in a row); it resumes after kFgResumeChecks checks
-// in a row with kFgResumeMiB of headroom and calm memory. GPU usage is logged, but is not an FG requirement.
+// in a row with kFgResumeMiB of headroom and calm memory. GTA additionally requires real RAM and GTT headroom.
 // Checked every 250 ms: a title loading an area can take hundreds of MB within a second.
 // A last resort only: in Gaming Mode (nothing but the emulator) it never acts; it keeps a cluttered session from
 // the kernel's OOM killer. KYTY_FRAMEGEN_MEMORY_GUARD=0: off.
@@ -1869,7 +1869,7 @@ long MemAvailableMiB() {
 //   native rings is a GPU page fault.
 struct MemState {
 	long   available = -1, swappable = 0, headroom = -1;
-	double stall     = 0;
+	double stall     = -1;
 	long   gpu = -1, gpu_limit = -1;
 };
 MemState ReadMemState(bool gpu) {
@@ -1935,11 +1935,8 @@ MemState ReadMemState(bool gpu) {
 	}
 	return m;
 }
-// A GPU-buffer allocation of `need_mib` would stay below the ceiling with a margin (unknown: assumed fine).
-// Frame generation's GPU memory: kFgGpuMiB, and the HUD-less frames when the profile has them (three 4K slots in GTT
-// and the presenter's copy: ~135 MB).
-// Live GTA FG lazily allocates fixed 1080p working buffers. Off drains the exact FG work and
-// releases private allocations outside the translator lock. Other titles keep their lifetime policy.
+// Live GTA FG lazily allocates its buffers at the chosen output-relative quality (FgQuality). Off drains the exact FG
+// work and releases private allocations outside the translator lock. Other titles keep their lifetime policy.
 bool LiveFrameGenOptIn() {
 	if (Loader::GtaPssr::Live()) return true;
 	static const bool on = [] {
@@ -1948,12 +1945,39 @@ bool LiveFrameGenOptIn() {
 	}();
 	return on;
 }
-// Keep the verified 1080p interpolation size stable throughout a live GTA session.
-// Guide packing retains the actual render extent, jitter and motion scale; no Helix input changes.
-uint32_t LiveFgLines() { return Loader::GtaPssr::Live() ? 720u : 1080u; }
-// Opt-in guide capacity for the lightweight-FG experiment. Leave other titles' defaults unchanged.
+// Restart-only GTA uses the same dimensions and guards without enabling the live menu.
+bool GtaFgQuality() {
+	return LiveFrameGenOptIn() || (Prof().taa_hl_rgba8 && VerifiedGtaGuideTitle());
+}
+// Helix's output is independent of the TAA intermediate and the physical 4K video-out surface.
+std::pair<uint32_t, uint32_t> FgOutputExtent() {
+	// Direct launches bypass the selector. Reject unknown overrides before the general output default maps them to 4K.
+	static const bool known_output = [] {
+		const char* v = std::getenv("KYTY_UPSCALE_OUTPUT");
+		return !v || !*v || !std::strcmp(v, "native") || !std::strcmp(v, "2160") ||
+		       !std::strcmp(v, "1800") || !std::strcmp(v, "1440") || !std::strcmp(v, "1080");
+	}();
+	if (!known_output) return {};
+	const auto configured = static_cast<uint32_t>(g_output_h.load());
+	const auto h = Loader::GtaPssr::Live() || !configured ? PssrLive::kOutputHeight : configured;
+	return {h * 16u / 9u, h};
+}
+std::atomic<uint32_t> g_fg_lines {0};
+std::mutex g_fg_switch_mutex;
+std::atomic<bool> g_fg_switch_pending {false};
+std::atomic<uint64_t> g_fg_native_bytes {0};
+std::atomic<long> g_fg_presenter_need {-1}; // remaining cost for the actual guide packet
+std::atomic<uint32_t> g_fg_live_lines {0}; // the presenter's FSR displaySize height (FgNotePresenterMemory), 0 none
+std::atomic<uint64_t> g_fg_presenter_bytes {0};
+std::atomic<bool> g_fg_presenter_failed {false};
+uint32_t FgLiveLines() {
+	return FgQuality::Resolve(FgOutputExtent().second, g_fg_lines.load(std::memory_order_acquire));
+}
+bool SetFgLines(uint32_t lines); // (with FgBusy below)
+// Guide capacity: render-resolution guides up to the FG height (FgQuality::GuideLimit; the profile's guide_lines caps it
+// in GuideLines). Opt-in KYTY_FRAMEGEN_GUIDE_HEIGHT for the static routes; other titles' defaults unchanged.
 uint32_t FgGuideLimit() {
-    if (LiveFrameGenOptIn()) return LiveFgLines();
+    if (GtaFgQuality()) return FgLiveLines();
     static const uint32_t lines = [] {
         const char* v = std::getenv("KYTY_FRAMEGEN_GUIDE_HEIGHT");
         const unsigned n = v != nullptr ? static_cast<unsigned>(std::atoi(v)) : 720u;
@@ -1966,10 +1990,11 @@ bool FgStrictHudless() {
         const char* v = std::getenv("KYTY_FRAMEGEN_REQUIRE_HUDLESS");
         return v != nullptr && v[0] == '1';
     }();
-    return (on || Loader::GtaPssr::Live()) && Prof().taa_hl_rgba8;
+    return Prof().taa_hl_rgba8 && (on || GtaFgQuality());
 }
+// The presenter compares this height to the actual video-out source (which may be larger than HLX output).
 uint32_t FgWorkingHeight() {
-	if (LiveFrameGenOptIn()) return LiveFgLines();
+	if (GtaFgQuality()) return FgLiveLines();
 	static const uint32_t h = [] {
 		const char* v = std::getenv("KYTY_FRAMEGEN_WORKING_HEIGHT");
 		const unsigned n = v != nullptr ? static_cast<unsigned>(std::atoi(v)) : 0u;
@@ -1977,13 +2002,52 @@ uint32_t FgWorkingHeight() {
 	}();
 	return h;
 }
-long FgGpuMiB() {
-	const uint32_t wh = FgWorkingHeight();
+// The previous fixed estimate: still the floor of every live estimate below, so no guard is weaker than before.
+long FgLegacyGpuMiB(uint32_t wh, uint32_t guide_limit) {
 	const long hl_mib = Prof().taa_hl_hash == 0 ? 0 : (wh == 720 ? 24 : wh == 1080 ? 35 : wh == 1296 ? 50 : wh == 1440 ? 60 : 135);
 	// Reserve conservatively for guide and interpolation allocations at higher render presets.
-	const uint32_t lines = std::min(FgGuideLimit(), Prof().taa_guide_lines);
+	const uint32_t lines = std::min(guide_limit, Prof().taa_guide_lines);
 	const long extra = lines <= 720 ? 0 : (128L * lines * lines + 1080L * 1080L - 1) / (1080L * 1080L);
 	return kFgGpuMiB + hl_mib + extra;
+}
+// The title's current render size for the guide planes (the engine's own after each reset, else the preset's level).
+std::pair<uint32_t, uint32_t> FgRenderExtent() {
+	const uint32_t ew = GtaLiveRender::g.engine_w.load(std::memory_order_acquire), eh = GtaLiveRender::g.engine_h.load(std::memory_order_acquire);
+	if (ew != 0 && eh != 0) return {ew, eh};
+	const auto level = LevelSize(g_level.load());
+	return level.first != 0 ? level : std::pair<uint32_t, uint32_t> {1920u, 1080u};
+}
+FgQuality::Params FgParams() {
+	FgQuality::Params k;
+	k.sets    = kFgSets;
+	k.hudless = Prof().taa_hl_hash != 0;
+	k.external = FgStrictHudless(); // fixed 2x with strict HUD-less pairs alternates two HUD-less images (frameGen.cpp)
+	static const uint32_t divisor = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR");
+		return v != nullptr && std::strcmp(v, "4") == 0 ? 4u : 2u;
+	}();
+	k.flow_divisor = divisor;
+	static const bool mv_check = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN_MV_CHECK");
+		return v == nullptr || v[0] != '0';
+	}();
+	k.mv_check = mv_check;
+	return k;
+}
+// What live FG at `lines` needs, with the render size's guide planes: FgQuality's estimated resources and fixed overhead,
+// never below the previous estimate. `native_allocated`: the guide buffer is already held (a resume after a pause).
+long FgNeedMiBFor(uint32_t lines, std::pair<uint32_t, uint32_t> render, bool native_allocated = false) {
+	const auto out  = FgOutputExtent();
+	const auto plan = FgQuality::MakePlan(out.first, out.second, lines, render.first, render.second, Prof().taa_guide_lines, 2160);
+	if (!plan.Ok()) return -1;
+	const long need = FgQuality::NeedMiB(FgQuality::Estimate(plan, FgParams()), native_allocated);
+	const long floor = FgLegacyGpuMiB(FgQuality::WorkingHeight(out.second, lines), lines);
+	const long held = native_allocated ? static_cast<long>(g_fg_native_bytes.load() >> 20u) : 0;
+	return std::max(need, floor - held);
+}
+long FgGpuMiB() {
+	if (GtaFgQuality()) return FgNeedMiBFor(FgLiveLines(), FgRenderExtent());
+	return FgLegacyGpuMiB(FgWorkingHeight(), FgGuideLimit());
 }
 bool GpuRoomFor(const MemState& m, long need_mib) {
 	return m.gpu < 0 || m.gpu_limit <= 0 || m.gpu + need_mib <= m.gpu_limit - 256;
@@ -2012,6 +2076,7 @@ struct FgState {
 	std::array<uint32_t, kFgSets>               hl_fw {}, hl_fh {};
 	std::atomic<unsigned>                       hl_next {0};
 	std::atomic<uint64_t>                       hl_last {0}; // the boundary of the last composite saved
+	std::atomic<uint32_t>                       lines {0};   // live FG: the interpolation height this buffer was sized for
 } g_fg;
 // The newest boundary whose guides were emitted, in translation order (FgEmit): a display buffer the title draws
 // into after it holds that frame's image (FgNoteDisplayWrite).
@@ -2019,8 +2084,7 @@ std::atomic<uint64_t> g_fg_translated {0};
 
 bool Calibrating(); // (taa_static_v1: the title's TAA is still being calibrated; defined with the calibration below)
 // Guide / calibration planes hold at most this many lines: the profile's (GTA VI 1080, full resolution for the
-// image-measured jitter) while calibrating; 720 for frame generation (its factor-2 path, tested on DeS and Wolverine;
-// GTA VI's full-resolution guides gave speckled generated frames, 11-27). The buffer is sized for the larger.
+// image-measured jitter) while calibrating. For GTA FG the profile and interpolation height both cap the guides.
 inline uint32_t GuideLines() {
 	return Calibrating() ? Prof().taa_guide_lines : std::min<uint32_t>(FgGuideLimit(), Prof().taa_guide_lines);
 }
@@ -2040,17 +2104,27 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 	if (!EnsureControl()) {
 		return false;
 	}
-	// Planes are 1/factor of the render size with factor = ceil(height / 720): never more than 720 lines, and
-	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up).
 	const uint32_t rw = std::clamp<uint32_t>(render_w, 64, 8192);
 	const uint32_t rh = std::clamp<uint32_t>(render_h, 64, 8192);
-	const uint32_t lines = GuideLines(); // (720; GTA VI 1080 while calibrating: full-resolution planes for the image-measured jitter)
-	g_fg.cap_h       = std::min<uint32_t>(rh, lines);
-	g_fg.cap_w       = std::min<uint32_t>(rw, static_cast<uint32_t>((static_cast<uint64_t>(lines) * rw + rh - 1) / rh) + 2);
-	if (LiveFrameGenOptIn() && !Calibrating()) {
-		const auto factor = FrameGenGuard::GuideFactor(rh, lines);
-		g_fg.cap_w = FrameGenGuard::PackedExtent(rw, factor);
-		g_fg.cap_h = FrameGenGuard::PackedExtent(rh, factor);
+	const bool managed = GtaFgQuality() && !Calibrating();
+	const auto out = FgOutputExtent();
+	const uint32_t fg_lines = managed ? FgLiveLines() : 0u;
+	const auto plan = FgQuality::MakePlan(out.first, out.second, fg_lines, rw, rh, Prof().taa_guide_lines, out_h);
+	const auto before = managed ? ReadMemState(true) : MemState {};
+	if (managed) {
+		const long need = FgNeedMiBFor(fg_lines, {rw, rh});
+		if (!plan.Ok() || !FgQuality::MatchesSource(out_w, out_h, fg_lines) ||
+		    !PssrLive::FgStartSafe(before.available, before.gpu, before.gpu_limit, before.stall, need)) {
+			std::fprintf(stderr, "[FG] refused guides output=%ux%u source=%ux%u lines=%u render=%ux%u need=%ld MiB available=%ld GTT=%ld/%ld\n",
+			             out.first, out.second, out_w, out_h, fg_lines, rw, rh, need, before.available, before.gpu, before.gpu_limit);
+			return false;
+		}
+		g_fg.cap_w = plan.guide_w;
+		g_fg.cap_h = plan.guide_h;
+	} else {
+		const uint32_t lines = GuideLines();
+		g_fg.cap_h = std::min(rh, lines);
+		g_fg.cap_w = std::min(rw, static_cast<uint32_t>((static_cast<uint64_t>(lines) * rw + rh - 1) / rh) + 2);
 	}
 	g_fg.pitch       = ((g_fg.cap_w * 4u + 255u) & ~255u) / 4u;
 	g_fg.plane_bytes = (static_cast<uint64_t>(g_fg.pitch) * g_fg.cap_h * 4u + 0xffffu) & ~0xffffull;
@@ -2063,7 +2137,10 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 		g_fg.hl_src_w = out_w;
 		g_fg.hl_src_h = out_h;
 		const uint32_t wh = FgWorkingHeight();
-		if (wh != 0 && out_h > wh) {
+		if (managed) {
+			g_fg.hl_h = plan.fg_h;
+			g_fg.hl_w = plan.fg_w;
+		} else if (wh != 0 && out_h > wh) {
 			g_fg.hl_h = wh;
 			g_fg.hl_w = static_cast<uint32_t>(static_cast<uint64_t>(out_w) * wh / out_h);
 		} else {
@@ -2076,9 +2153,22 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 		LogJson("{\"event\":\"error\",\"what\":\"frame generation guide buffer\"}");
 		return false;
 	}
+	g_fg_native_bytes.store(g_fg.buf.size);
+	g_fg_presenter_need.store(managed ? FgNeedMiBFor(fg_lines, {rw, rh}, true) : -1);
+	g_fg.lines.store(fg_lines, std::memory_order_release);
 	g_fg.generation.fetch_add(1);
 	LogJson("{\"event\":\"framegen_guides\",\"sets\":%d,\"capacity\":[%u,%u],\"bytes\":%llu,\"va\":\"0x%llx\"}", kFgSets, g_fg.cap_w,
 	        g_fg.cap_h, static_cast<unsigned long long>(g_fg.buf.size), static_cast<unsigned long long>(g_fg.buf.va));
+	if (managed) {
+		const auto     est  = FgQuality::Estimate(plan, FgParams());
+		const auto     after = ReadMemState(true);
+		LogJson("{\"event\":\"framegen_quality\",\"side\":\"native\",\"lines\":%u,\"output\":[%u,%u],\"fg\":[%u,%u],\"render\":[%u,%u],"
+		        "\"guides\":[%u,%u],\"factor\":%u,\"hudless\":[%u,%u],\"bytes\":%llu,\"model_bytes\":%llu,\"need_mib\":%ld,"
+		        "\"avail_mib\":[%ld,%ld],\"gtt_mib\":[%ld,%ld]}",
+		        fg_lines, out.first, out.second, plan.fg_w, plan.fg_h, rw, rh, g_fg.cap_w, g_fg.cap_h, plan.factor, g_fg.hl_w, g_fg.hl_h,
+		        static_cast<unsigned long long>(g_fg.buf.size), static_cast<unsigned long long>(est.Native()),
+		        FgNeedMiBFor(fg_lines, {rw, rh}), before.available, after.available, before.gpu, after.gpu);
+	}
 	return true;
 }
 // Never allocates on the translation worker (see DeviceReady): the buffer comes from its own thread.
@@ -2090,8 +2180,8 @@ bool FgReady(const Snapshot& s) {
 		const uint32_t out_w = Prof().taa_hl_hash != 0 ? std::max(3840u, s.Field<uint32_t>(0x700)) : s.Field<uint32_t>(0x700);
 		const uint32_t out_h = Prof().taa_hl_hash != 0 ? std::max(2160u, s.Field<uint32_t>(0x704)) : s.Field<uint32_t>(0x704);
 		uint32_t       w = out_w, h = out_h;
-		if (s.stage == kPssrStage && s.Field<uint32_t>(0x6f8) != 0 && s.Field<uint32_t>(0x6fc) != 0) {
-			// Size PSSR guide planes from the actual packet's render size (never stale g_level during live resize).
+		if ((s.stage == kPssrStage || (GtaFgQuality() && !Calibrating())) && s.Field<uint32_t>(0x6f8) != 0 && s.Field<uint32_t>(0x6fc) != 0) {
+			// Size guide planes from the actual packet's render size (never stale g_level during live resize).
 			w = s.Field<uint32_t>(0x6f8);
 			h = s.Field<uint32_t>(0x6fc);
 		} else {
@@ -2101,7 +2191,14 @@ bool FgReady(const Snapshot& s) {
 				h = level.second;
 			}
 		}
-		std::thread([w, h, out_w, out_h] { g_fg.state.store(FgInit(w, h, out_w, out_h) ? 2 : -1, std::memory_order_release); }).detach();
+		std::thread([w, h, out_w, out_h] {
+			const bool ready = FgInit(w, h, out_w, out_h);
+			if (!ready && GtaFgQuality() && !Calibrating()) {
+				SetFrameGen(FrameGenMode::Off);
+				SetFgStatus("Frame generation stopped. Guide allocation failed or memory headroom was insufficient.");
+			}
+			g_fg.state.store(ready ? 2 : -1, std::memory_order_release);
+		}).detach();
 	}
 	return st == 2;
 }
@@ -2120,9 +2217,11 @@ std::atomic<uint64_t> g_fg_retired {0}; // completed retires (status, tests of r
 void FgClearDisplayRecords(); // (with the display watch below)
 void FgDropEarlySetLocked();  // (with the composite route's early guides below; caller holds g_mutex)
 void FgRetireFinish();
+void FgQualityTick(); // (the TAA live route's quality switch, with the live FG menu functions)
 // The tracker thread, at every GPU-reached flip.
 void FgRetireOnFlip() {
 	if (!LiveFrameGenOptIn()) return;
+	FgQualityTick(); // (one atomic load unless a quality switch is in flight)
 	int st = g_fg.state.load(std::memory_order_acquire);
 	if (st != 2 && st != 3) return;
 	const bool off = g_framegen.load(std::memory_order_acquire) == static_cast<int>(FrameGenMode::Off);
@@ -2202,6 +2301,9 @@ void FgRetireFinish() {
     }
     if (retired.cpu) munmap(retired.cpu,retired.size);
     const auto after=ReadMemState(true);
+    g_fg_presenter_need.store(-1);
+    g_fg_native_bytes.store(0);
+    g_fg.lines.store(0);
     g_fg.state.store(0,std::memory_order_release);
     const auto n=g_fg_retired.fetch_add(1)+1;
     std::fprintf(stderr,"[live FG] native reclaim complete: %llu bytes, GTT=%ld->%ld MiB (whole process/system)\n",
@@ -2282,7 +2384,9 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		return false;
 	}
 	const uint32_t w = s.dims[kDepth][0], h = s.dims[kDepth][1];
-	const uint32_t factor = FrameGenGuard::GuideFactor(h, GuideLines());
+	const uint32_t limit = GuideLines();
+	if (!limit) return false;
+	const uint32_t factor = FrameGenGuard::GuideFactor(h, limit);
 	const uint32_t ow = FrameGenGuard::PackedExtent(w, factor), oh = FrameGenGuard::PackedExtent(h, factor);
 	if (!ow || !oh || ow > g_fg.cap_w || oh > g_fg.cap_h || s.dims[kMotion] != s.dims[kDepth] ||
 	    table + 2 > kTablesPerSlot) {
@@ -3716,6 +3820,23 @@ void LoadSettings() {
 		g_preset   = static_cast<int>(Preset::Dynamic);
 		g_output_h = 0;
 	}
+	if (GtaFgQuality()) {
+		const char* v = std::getenv("KYTY_FRAMEGEN_LIVE_LINES");
+		const uint32_t lines = v == nullptr ? FgQuality::Full(FgOutputExtent().second) :
+		                       !std::strcmp(v, "2160") ? 2160u : !std::strcmp(v, "1440") ? 1440u :
+		                       !std::strcmp(v, "1080") ? 1080u : 0u;
+		if (!FgQuality::Valid(FgOutputExtent().second, lines)) {
+			g_framegen = int(FrameGenMode::Off);
+			SetFgStatus("Requested FG quality is unavailable for this output. Frame generation left off.");
+		} else {
+			g_fg_lines = lines;
+			if (g_framegen.load() != int(FrameGenMode::Off)) {
+				g_framegen = int(FrameGenMode::Fsr3);
+				// Launch also goes through the start guard, after the helper has acquired its memory.
+				g_fg_paused = true;
+			}
+		}
+	}
 	if (g_auto.load()) g_upscaler = static_cast<int>(UpscalerKind::Game); // the game's upscaler until the self-check passes
 	if (g_auto.load() || g_fg_when_slow.load()) { // frame generation starts from OnVerified
 		g_auto_framegen = g_framegen.load();
@@ -3977,7 +4098,7 @@ void ApplySettings(const Settings& in) {
 		const MemState ms       = ReadMemState(true);
 		const long     free_mib = ms.headroom; // (free, plus what Linux can swap out of other programs)
 		const long     need     = HlxNeedMiB(in.output_h);
-		const long fg_gtt = FgWanted() && !LiveFrameGenOptIn() ? FgGpuMiB() : 0; // do not credit FG memory before reclamation actually completes
+		const long fg_gtt = FgWanted() && !GtaFgQuality() ? FgGpuMiB() : 0; // do not credit FG memory before reclamation actually completes
 		if (!GpuRoomFor(ms, need - (ReclaimWanted() && !PoolBlocksFsr3() ? 224 : 0) - fg_gtt)) { // (FSR3's histories go first: 224 MB)
 			char why[256];
 			std::snprintf(why, sizeof(why), "%s would take GPU buffers past the kernel's limit (%ld of %ld MB in use, about %ld MB more needed).",
@@ -5494,6 +5615,7 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 		downsample = true;
 	}
 	if (w == 0 || h == 0 || w > g_fg.hl_w || h > g_fg.hl_h) return false;
+	if (FgStrictHudless() && (w != g_fg.hl_w || h != g_fg.hl_h)) return false;
     std::unique_lock<std::mutex> owner(g_fg.mutex, std::defer_lock);
     unsigned k = 0;
     if (Prof().taa_hl_rgba8) {
@@ -6427,6 +6549,7 @@ PssrLive::Transaction g_native_tx;
 std::atomic<uint64_t> g_fg_pairs {};
 std::atomic<bool> g_pssr_quarantined {};
 std::atomic<bool> g_pssr_fg_mem_blocked {};
+std::atomic<bool> g_pssr_fg_start_refused {}; // the FG height could not be applied (FG still held buffers)
 uint64_t g_native_replies = 0;
 const char* g_live_note = "Waiting for native temporal output.";
 struct PssrProof {
@@ -6449,17 +6572,30 @@ bool RequestLocked(Choice next) {
 		g_live_note = "Fixed 2x needs native PSSR guides and strict HUD-less pairing.";
 		return false;
 	}
-	if (next.fg && !g_native_tx.committed.fg) {
-		const auto ms = ReadMemState(true);
-		const long need = FgGpuMiB();
-		if (!PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
-			std::fprintf(stderr, "[pssr-live] fg request refused by memory guard avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n",
-			             ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
-			g_live_note = "Insufficient memory or GTT headroom for frame generation.";
+	next = PssrLive::Normalize(next);
+	if (next.fg && !FgQuality::Valid(PssrLive::kOutputHeight, next.fg_lines)) {
+		g_live_note = "This frame generation quality is not offered for the 3840 x 2160 output.";
+		return false;
+	}
+	if (next.fg && (!g_native_tx.committed.fg || next.fg_lines != g_native_tx.committed.fg_lines ||
+	                next.height != g_native_tx.committed.height)) {
+		// Early refusal only; StartFg checks again after the old allocation is really gone. What the running FG holds
+		// (its native buffer and the presenter's sized images, both measured) is released before that start.
+		const auto ms   = ReadMemState(true);
+		const long need = FgNeedMiBFor(next.fg_lines, {next.height * 16u / 9u, next.height});
+		const long held = g_native_tx.committed.fg && g_fg.state.load(std::memory_order_acquire) == 2
+		                      ? static_cast<long>((g_fg_native_bytes.load() + g_fg_presenter_bytes.load(std::memory_order_relaxed)) >> 20u) : 0L;
+		const long gtt  = ms.gpu < 0 ? ms.gpu : std::max(0L, ms.gpu - held);
+		if (!PssrLive::FgStartSafe(ms.available < 0 ? ms.available : ms.available + held, gtt, ms.gpu_limit, ms.stall, need)) {
+			std::fprintf(stderr, "[pssr-live] fg request refused by memory guard lines=%u avail=%ld gtt=%ld/%ld need=%ld held=%ld psi=%.2f\n",
+			             next.fg_lines, ms.available, ms.gpu, ms.gpu_limit, need, held, ms.stall);
+			g_live_note = next.fg_lines == FgQuality::Full(PssrLive::kOutputHeight)
+			                  ? "Full-output frame generation does not fit the memory / GTT headroom. Not started."
+			                  : "Frame generation at this quality does not fit the memory / GTT headroom. Not started.";
 			return false;
 		}
 	}
-	if (!next.dlss) {
+	if (!next.dlss && (g_native_tx.committed.dlss || next.height != g_native_tx.committed.height)) {
 		const char* home = std::getenv("KYTY_HLX_HOME");
 		if (!home || access((std::string(home) + "/helper-khl2/hlx_server.exe.so").c_str(), R_OK)) {
 			g_live_note = "FSR 4 requires the separate KHL2 exposure helper.";
@@ -6481,7 +6617,21 @@ bool NativeTick(uint32_t height, uint64_t id) {
 	const int fg = g_fg.state.load();
 	const bool on = FrameGen() != FrameGenMode::Off;
 	if (tx.phase == Phase::Boot) {
-		tx.target = {height, g_upscaler.load() == int(UpscalerKind::HlxDlss), on};
+		bool boot_fg = on;
+		if (on && g_fg_paused.load() && st == 2 && fg == 0) {
+			// FG chosen at launch and paused: if this quality cannot run in the real headroom, say so and switch it off
+			// rather than fail the boot proof or substitute a lower height. (A pause for the helper start alone passes.)
+			const auto ms = ReadMemState(true);
+			const long need = FgNeedMiBFor(FgLiveLines(), {height * 16u / 9u, height});
+			if (!FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
+				std::fprintf(stderr, "[pssr-live] launch FG at %up does not fit avail=%ld gtt=%ld/%ld need=%ld: switched off\n",
+				             FgLiveLines(), ms.available, ms.gpu, ms.gpu_limit, need);
+				SetFrameGen(FrameGenMode::Off);
+				SetFgStatus("Launch FG switched off. Insufficient memory or GTT headroom for this quality.");
+				boot_fg = false;
+			}
+		}
+		tx.target = Normalize({height, g_upscaler.load() == int(UpscalerKind::HlxDlss), boot_fg, boot_fg ? FgLiveLines() : 0u});
 		if (!tx.deadline) tx.deadline = MonoSec() + 40;
 	}
 	const auto engine = GtaLiveRender::Engine(g.engine.load());
@@ -6490,34 +6640,47 @@ bool NativeTick(uint32_t height, uint64_t id) {
 	const bool retiring = g_hlx_retire.load();
 	const int want_backend = tx.target.dlss ? 1 : 0;
 	const bool helper_ready = st == 2 && !retiring && g_hlx.load() >= 0 && g_hlx_backend.load() == want_backend;
-	const Input in {MonoSec(), height, NativeReady(height), !FgBusy(), on, fg == -1,
+	const Input in {MonoSec(), height, NativeReady(height), !FgBusy(), on,
+	                fg == -1 || g_fg_presenter_failed.load() || g_pssr_fg_start_refused.load(std::memory_order_acquire),
 	                (st == 0 || st == -1) && !retiring, g_hlx_healthy.load(), st == -1,
 	                st == -2 || fg == -2 || g_pssr_quarantined.load(), reply,
 	                helper_ready, id - 1, g_fg_pairs.load(),
-	                g_pssr_fg_mem_blocked.load(std::memory_order_acquire)};
+	                g_pssr_fg_mem_blocked.load(std::memory_order_acquire),
+	                g_fg_live_lines.load(std::memory_order_acquire)};
 	const Action a = tx.Step(in);
 	g_pssr_verifying.store(tx.phase == Phase::Boot || tx.phase == Phase::Verify, std::memory_order_release);
 	const auto target = tx.target;
 	if (a != Action::Frame && a != Action::Spatial) {
-		std::fprintf(stderr, "[pssr-live] id=%llu action=%s target=%s/%u/fg%u packet_h=%u pairs=%llu verified=%u rollback=%d reason=%s\n",
+		std::fprintf(stderr, "[pssr-live] id=%llu action=%s target=%s/%u/fg%u/%up packet_h=%u fg_live=%u pairs=%llu verified=%u rollback=%d reason=%s\n",
 		             (unsigned long long)id, ActionName(a), target.dlss ? "dlss" : "fsr4", target.height,
-		             unsigned(target.fg), height, (unsigned long long)in.pairs, tx.verified, tx.rollback, tx.reason);
+		             unsigned(target.fg), target.fg_lines, height, in.fg_lines_live, (unsigned long long)in.pairs, tx.verified,
+		             tx.rollback, tx.reason);
 	}
 	switch (a) {
 	case Action::StopFg:
 		g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
+		g_pssr_fg_start_refused.store(false, std::memory_order_release);
 		SetFrameGen(FrameGenMode::Off);
 		break;
 	case Action::StartFg: {
+		// FG is drained here (DrainFg waited for FgBusy to clear), so the new height can take effect before allocation.
+		if (!SetFgLines(target.fg_lines)) {
+			std::fprintf(stderr, "[pssr-live] fg quality %u refused: frame generation still holds buffers\n", target.fg_lines);
+			g_pssr_fg_start_refused.store(true, std::memory_order_release);
+			break;
+		}
+		g_pssr_fg_start_refused.store(false, std::memory_order_release);
 		const auto ms = ReadMemState(true);
-		const long need = FgGpuMiB();
+		const long need = FgNeedMiBFor(target.fg_lines, {height * 16u / 9u, height});
 		if (!FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
-			std::fprintf(stderr, "[pssr-live] fg start blocked by memory guard avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n",
-			             ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
+			std::fprintf(stderr, "[pssr-live] fg start blocked by memory guard lines=%u avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n",
+			             target.fg_lines, ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
 			g_pssr_fg_mem_blocked.store(true, std::memory_order_release);
 			break;
 		}
 		g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
+		std::fprintf(stderr, "[pssr-live] fg start lines=%u avail=%ld gtt=%ld/%ld need=%ld\n", target.fg_lines, ms.available, ms.gpu,
+		             ms.gpu_limit, need);
 		int failed = -1;
 		g_fg.state.compare_exchange_strong(failed, 0);
 		SetFrameGen(FrameGenMode::Fsr3);
@@ -6546,13 +6709,17 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		const Preset preset = height == 1080 ? Preset::Performance : height == 1296 ? Preset::Balanced : Preset::Quality;
 		g_preset.store(int(preset));
 		g_level.store(PresetLevelFor(preset, 2160));
-		g_live_note = tx.rollback ? "Change failed. Restored last verified settings." : "Verified GPU output and title post-processing (session only).";
+		g_live_note = tx.rollback ? "Change failed. Restored last verified settings." :
+		              *tx.reason ? tx.reason : "Verified GPU output and title post-processing (session only).";
 		break;
 	}
 	case Action::Rollback:
 		g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
 		return false;
-	case Action::Failed: g_live_note = tx.reason; break;
+	case Action::Failed:
+		SetFrameGen(FrameGenMode::Off);
+		g_live_note = tx.reason;
+		break;
 	case Action::Frame: break;
 	}
 	return true;
@@ -6574,7 +6741,9 @@ PssrLive::View PssrLive::Status() {
 	default: break;
 	}
 	if (t.rollback && t.Pending()) msg = "Restoring last verified settings.";
-	return {t.committed, true, t.phase == Phase::Idle && NativeReady(t.committed.height), msg};
+	auto shown = t.committed;
+	if (t.phase == Phase::Failed) shown = Normalize({shown.height, shown.dlss, false});
+	return {shown, true, t.phase == Phase::Idle && NativeReady(t.committed.height), msg};
 }
 bool PssrLive::Request(Choice next) {
 	if (!Loader::GtaPssr::Live()) return false;
@@ -6582,12 +6751,14 @@ bool PssrLive::Request(Choice next) {
 	return RequestLocked(next);
 }
 void PssrLive::Presented(uint64_t id, bool generated) {
-	if (!Loader::GtaPssr::Live()) return;
-	if (PssrSamples()) LogJson(R"({"event":"pssr_present","parent":%llu,"gen":%d,"time_ms":%.4f})",
-	                            (unsigned long long)id, generated, MonoSec() * 1e3);
-	static std::atomic<uint64_t> parent {};
-	const uint64_t pending = parent.exchange(generated ? id : 0);
-	if (!generated && pending && pending == id) g_fg_pairs.fetch_add(1);
+	// Real/generated pairs prove a live FG change on both live routes (PssrLive and the TAA route's FgQuality::Switch).
+	if (!LiveFrameGenOptIn()) return;
+	if (Loader::GtaPssr::Live() && PssrSamples()) LogJson(R"({"event":"pssr_present","parent":%llu,"gen":%d,"time_ms":%.4f})",
+	                                                      (unsigned long long)id, generated, MonoSec() * 1e3);
+	static FgQuality::PairTracker pairs; // serialized by the presentation thread
+	const uint32_t lines = g_fg_live_lines.load(std::memory_order_acquire);
+	const bool valid = lines && lines == FgLiveLines() && lines == g_fg.lines.load() && FgWanted();
+	if (pairs.Present(id, generated, valid)) g_fg_pairs.fetch_add(1);
 }
 
 // ---- PSSR packets on the native path (upscaler/pssrBridge.h, KYTY_NATIVE_PSSR) ------------------------------------
@@ -6698,7 +6869,8 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	if (!TakeBoundaryLocked(s, false, out)) return "pack";
 	if (PssrVerify()) {
 		const bool sampled = PssrSamples() || PssrVerifying();
-		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_mode == int(FrameGenMode::Fsr3)}, s->live_camera, false, s->fg_set, sampled};
+		const bool fg_on = fg_mode == int(FrameGenMode::Fsr3);
+		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_on, fg_on ? FgLiveLines() : 0u}, s->live_camera, false, s->fg_set, sampled};
 	}
 	g_pssr.history = next;
 	g_pssr.context_generation = e.context_generation;
@@ -7180,6 +7352,8 @@ bool LiveSwitchAvailable() {
 }
 int LiveSwitchPending() { return LiveBackend(g_live_request.load(std::memory_order_acquire)); }
 bool RequestLiveUpscaler(UpscalerKind target) {
+    std::lock_guard lock(g_fg_switch_mutex);
+    if (g_fg_switch_pending.load()) return false;
     if (!LiveSwitchAvailable() || target<UpscalerKind::Game || target>=UpscalerKind::Count ||
         !LiveUpscalerTarget(target) || !UpscalerAvailable(target) || CurrentSettings().upscaler==target) return false;
     uint32_t expected=kNoLiveRequest;
@@ -7199,6 +7373,8 @@ std::vector<Preset> LiveRenderPresets() {
 // The API boundary: only a listed preset height, only when nothing else is in flight. An unsupported height (GTA
 // VI's Ultra Quality, any DLAA, a test value) is refused here, before the title is touched.
 bool RequestLiveRender(uint32_t height) {
+    std::lock_guard lock(g_fg_switch_mutex);
+    if (g_fg_switch_pending.load()) return false;
     if (!LiveRenderAvailable() || LiveSwitchPending() >= 0) return false;
     bool listed = false;
     for (Preset p: LiveRenderPresets()) listed = listed || LevelSize(PresetLevelFor(p, 2160)).second == height;
@@ -7371,7 +7547,7 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
         if (ok && resume_fg!=FrameGenMode::Off && g_fg.state.load()!=-2 && GetMode()==Mode::Hlx && g_hlx_healthy.load() &&
             g_dev.state.load()==2 && !g_hlx_retire.load()) {
             SetFrameGen(resume_fg);
-            std::fprintf(stderr,"[live transition] FG restored, game=%u lines, FG=%u lines\n",LevelSize(g_level.load()).second,FgWorkingHeight());
+            std::fprintf(stderr,"[live transition] FG restored, game=%u lines, FG=%u lines\n",LevelSize(g_level.load()).second,FgLiveLines());
         }
         resume_fg=FrameGenMode::Off;
         g_live_inplace.store(false);
@@ -8393,13 +8569,16 @@ uint32_t FgDepthFlags() {
 }
 static std::mutex g_fg_mode_mutex;
 void SetFrameGen(FrameGenMode m) {
-	if (!TitleSupported()) return;
-	if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
+	if (!TitleSupported() || (m != FrameGenMode::Off && !FrameGenOutputSupported())) return;
+	if (GtaFgQuality() && m != FrameGenMode::Off) m = FrameGenMode::Fsr3;
+	else if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	const MemState ms = m == FrameGenMode::Off ? MemState {} : ReadMemState(true);
 	std::lock_guard lock(g_fg_mode_mutex);
 	g_fg_changes.fetch_add(1);
-	const bool     pssr_mem = Loader::GtaPssr::Live() && m != FrameGenMode::Off &&
+	if (m != FrameGenMode::Off) g_fg_presenter_failed = false;
+	// Live FG (both GTA routes): the real MemAvailable / GTT start guard with this quality's measured-model need.
+	const bool     pssr_mem = GtaFgQuality() && m != FrameGenMode::Off &&
 	                          !PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, FgGpuMiB());
 	const bool     memory = (ms.headroom >= 0 && ms.headroom < kFgResumeMiB) || pssr_mem;
 	const bool     paused = m != FrameGenMode::Off && memory;
@@ -8424,57 +8603,214 @@ void SetFrameGen(FrameGenMode m) {
 uint32_t FgPresenterWorkingHeight() {
 	return FgWorkingHeight();
 }
+void FgNotePresenterMemory(uint32_t display_w, uint32_t display_h, uint64_t bytes) {
+	if (!LiveFrameGenOptIn()) return;
+	if (display_w != display_h * 16u / 9u || display_h != g_fg.lines.load()) return;
+	g_fg_presenter_bytes.store(bytes, std::memory_order_relaxed);
+	g_fg_live_lines.store(display_h, std::memory_order_release);
+	const auto ms = ReadMemState(true);
+	LogJson("{\"event\":\"framegen_quality\",\"side\":\"presenter\",\"display\":[%u,%u],\"bytes\":%llu,\"native_lines\":%u,"
+	        "\"avail_mib\":%ld,\"gtt_mib\":%ld}",
+	        display_w, display_h, static_cast<unsigned long long>(bytes), g_fg.lines.load(std::memory_order_acquire), ms.available, ms.gpu);
+}
+uint32_t FgLiveOutputHeight() {
+	return LiveFrameGenOptIn() ? FgOutputExtent().second : 0u;
+}
+bool FrameGenOutputSupported() {
+	return !GtaFgQuality() || FgQuality::Full(FgOutputExtent().second) != 0;
+}
 bool LiveFrameGenSession() {
 	return LiveFrameGenOptIn() && TitleSupported();
 }
 void FgPresenterInUse(bool busy) {
-    if (LiveFrameGenOptIn()) g_fg_presenter_busy.store(busy,std::memory_order_release);
+	if (!LiveFrameGenOptIn()) return;
+	if (!busy) {
+		g_fg_live_lines.store(0, std::memory_order_release);
+		g_fg_presenter_bytes.store(0, std::memory_order_relaxed);
+	}
+	g_fg_presenter_busy.store(busy, std::memory_order_release);
+}
+void FgPresenterFailed() {
+	if (!GtaFgQuality() || !FgWanted()) return;
+	g_fg_presenter_failed = true;
+	SetFrameGen(FrameGenMode::Off);
+	SetFgStatus("Frame generation stopped. Could not generate at the requested quality.");
 }
 bool FgPresenterCanStart() {
-    return g_fg.state.load(std::memory_order_acquire)==2;
+	if (!GtaFgQuality()) return true;
+	if (g_fg.state.load(std::memory_order_acquire) != 2 || !FgWanted()) return false;
+	const auto ms = ReadMemState(true);
+	const long need = g_fg_presenter_need.load();
+	if (PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) return true;
+	FgPresenterFailed();
+	SetFgStatus("Frame generation stopped. Insufficient memory or GTT headroom for the presenter.");
+	return false;
 }
 bool FgBusy() {
 	const int st = g_fg.state.load(std::memory_order_acquire);
-	return st == 1 || st == 3 || st == 4 || (LiveFrameGenOptIn() && (st == 2 || g_fg_presenter_busy.load(std::memory_order_acquire)));
+	return st == -2 || st == 1 || st == 3 || st == 4 || (LiveFrameGenOptIn() && (st == 2 || g_fg_presenter_busy.load(std::memory_order_acquire)));
 }
+namespace {
+// The only writer of the live FG height. Refused unless FG is off and fully released: a buffer sized for one height is
+// never reused or interpolated at another (FgRetireOnFlip's cancel path reuses an allocation only at its own height).
+bool SetFgLines(uint32_t lines) {
+	if (!LiveFrameGenOptIn() || !FgQuality::Valid(FgOutputExtent().second, lines)) return false;
+	if (FrameGen() != FrameGenMode::Off || FgBusy()) return false;
+	if (lines == FgLiveLines()) return true;
+	g_fg_lines.store(lines, std::memory_order_release);
+	LogJson("{\"event\":\"framegen_quality\",\"side\":\"select\",\"lines\":%u,\"output_h\":%u}", lines, FgOutputExtent().second);
+	return true;
+}
+// ---- Live FG quality on the TAA live route (the mode-5 route changes it inside PssrLive::Transaction) ----
+// A height change while FG runs: FgQuality::Switch drains FG, starts it at the new height behind the real-memory guard,
+// and commits only when real/generated pairs come from an interpolator of exactly that height; anything else restores
+// the previous height. Stepped at every GPU-reached flip (FgRetireOnFlip), on the tracker thread.
+FgQuality::Switch   g_fg_switch;                  // (g_fg_switch_mutex)
+std::atomic<bool>   g_fg_switch_mem_blocked {false};
+std::atomic<bool>   g_fg_switch_refused {false};
+std::string         g_fg_switch_note;             // (g_fg_switch_mutex) the last switch's outcome, for the menu
+void FgQualityTick() {
+	if (!g_fg_switch_pending.load(std::memory_order_acquire) || Loader::GtaPssr::Live()) return;
+	std::lock_guard lock(g_fg_switch_mutex);
+	auto&           sw = g_fg_switch;
+	FgQuality::SwitchInput in;
+	in.now         = MonoSec();
+	in.fg_idle     = !FgBusy();
+	in.fg_on       = FrameGen() != FrameGenMode::Off;
+	in.fg_failed   = g_fg.state.load(std::memory_order_acquire) == -1 || g_fg_presenter_failed.load() || g_fg_switch_refused.load(std::memory_order_acquire);
+	in.mem_blocked = g_fg_switch_mem_blocked.load(std::memory_order_acquire);
+	in.live_lines  = g_fg_live_lines.load(std::memory_order_acquire);
+	in.pairs       = g_fg_pairs.load();
+	const auto a   = sw.Step(in);
+	if (a == FgQuality::SwitchAction::None) return;
+	std::fprintf(stderr, "[live FG] quality switch action=%d target=%u committed=%u fg_live=%u pairs=%llu rollback=%d reason=%s\n",
+	             static_cast<int>(a), sw.target, sw.committed, in.live_lines, static_cast<unsigned long long>(in.pairs), sw.rollback ? 1 : 0,
+	             sw.reason);
+	switch (a) {
+		case FgQuality::SwitchAction::StopFg:
+			SetFrameGen(FrameGenMode::Off);
+			break;
+		case FgQuality::SwitchAction::StartFg: {
+			g_fg_switch_mem_blocked.store(false, std::memory_order_release);
+			if (!SetFgLines(sw.target)) {
+				g_fg_switch_refused.store(true, std::memory_order_release);
+				break;
+			}
+			g_fg_switch_refused.store(false, std::memory_order_release);
+			const auto ms   = ReadMemState(true);
+			const long need = FgGpuMiB();
+			if (!PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
+				std::fprintf(stderr, "[live FG] quality %u blocked by memory guard avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n", sw.target,
+				             ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
+				g_fg_switch_mem_blocked.store(true, std::memory_order_release);
+				break;
+			}
+			int failed = -1;
+			g_fg.state.compare_exchange_strong(failed, 0, std::memory_order_acq_rel);
+			SetFrameGen(FrameGenMode::Fsr3);
+			break;
+		}
+		case FgQuality::SwitchAction::Commit:
+			g_fg_switch_note = sw.rollback ? std::string(sw.reason) + (sw.committed ? " Restored the previous quality." : " Frame generation left off.")
+			                               : std::string();
+			g_fg_switch_pending.store(false, std::memory_order_release);
+			break;
+		case FgQuality::SwitchAction::Rollback: break; // (drains the failed start, then restarts the committed height)
+		case FgQuality::SwitchAction::Failed:
+			// Neither height could be proven: frame generation stays off and says why. Nothing else is substituted.
+			SetFrameGen(FrameGenMode::Off);
+			g_fg_switch_note = std::string("Frame generation off: ") + sw.reason;
+			sw = {};
+			g_fg_switch_pending.store(false, std::memory_order_release);
+			break;
+		case FgQuality::SwitchAction::None: break;
+	}
+}
+} // namespace
 // Live FG (menu): the verified GTA VI live session, Helix reconstructing (the tested FG route), no live render or backend
 // transition in flight or queued, and the title's reset executor idle. Live render / backend requests in turn need FG off
 // and its work drained (FgBusy), so the two never overlap.
 bool LiveFrameGenAvailable() {
 	if (PssrVerify()) return false; // routed through a complete PssrLive transaction
 	if (!LiveFrameGenOptIn() || !TitleSupported() || !RuntimeVerified() || g_auto.load() || Calibrating()) return false;
+	if (g_fg_switch_pending.load(std::memory_order_acquire) || g_fg.state.load() == -2 || !FgQuality::Full(FgOutputExtent().second)) return false;
 	if (g_live_phase.load(std::memory_order_acquire) != LivePhase::Idle || LiveSwitchPending() >= 0 ||
 	    GtaLiveRender::g.request_h.load(std::memory_order_acquire) != 0) return false;
 	return FrameGen() != FrameGenMode::Off || // (switching off is always allowed while nothing else is in flight)
 	       (GetMode() == Mode::Hlx && CurrentSettings().upscaler != UpscalerKind::Game && g_hlx_healthy.load() &&
 	        g_dev.state.load(std::memory_order_acquire) == 2 && !g_hlx_retire.load());
 }
+uint32_t FgLiveQualityLines() {
+	if (!LiveFrameGenOptIn()) return 0;
+	std::lock_guard lock(g_fg_switch_mutex);
+	if (g_fg_switch.Pending()) return g_fg_switch.committed;
+	return FrameGen() == FrameGenMode::Off ? 0u : FgLiveLines();
+}
 bool RequestLiveFrameGen(FrameGenMode m) {
-	if (m == FrameGenMode::Fsr3Dynamic) m = FrameGenMode::Fsr3; // (dynamic is not offered live)
-	if (FrameGen() == m) return true;                          // idempotent
-	if (!LiveFrameGenAvailable()) return false;
-	if (m != FrameGenMode::Off) {
-        if (g_fg.state.load(std::memory_order_acquire)==-2) return false;
-		int failed = -1; // a failed allocation is retried by an explicit ON (never automatically)
-		g_fg.state.compare_exchange_strong(failed, 0, std::memory_order_acq_rel);
+	return RequestLiveFrameGenLines(m == FrameGenMode::Off ? 0u : FgLiveLines());
+}
+bool RequestLiveFrameGenLines(uint32_t lines) {
+	if (!LiveFrameGenOptIn() || Loader::GtaPssr::Live()) return false; // (the mode-5 route: PssrLive::Request)
+	std::lock_guard lock(g_fg_switch_mutex);
+	if (g_fg_switch.Pending()) return false;
+	const uint32_t out_h = FgOutputExtent().second;
+	const bool     on    = FrameGen() != FrameGenMode::Off;
+	if (lines == 0) {
+		if (on && !LiveFrameGenAvailable()) return false;
+		if (on) SetFrameGen(FrameGenMode::Off);
+		g_fg_switch.committed = 0;
+		g_fg_switch_note.clear();
+		return true;
 	}
-	SetFrameGen(m);
-	LogJson("{\"event\":\"framegen_live\",\"mode\":\"%s\",\"native_state\":%d,\"render_h\":%u}", FrameGenName(FrameGen()),
-	        g_fg.state.load(), LevelSize(g_level.load()).second);
+	if (!FgQuality::Valid(out_h, lines)) return false;
+	if (on && lines == FgLiveLines()) return true; // idempotent
+	if (!LiveFrameGenAvailable()) return false;
+	const auto ms = ReadMemState(true);
+	// Early refusal may credit the current allocation. StartFg always checks again after actual retirement.
+	const long need = FgNeedMiBFor(lines, FgRenderExtent());
+	const long held = on && g_fg.state.load(std::memory_order_acquire) == 2
+	                      ? static_cast<long>((g_fg_native_bytes.load() + g_fg_presenter_bytes.load(std::memory_order_relaxed)) >> 20u) : 0L;
+	const long gtt  = ms.gpu < 0 ? ms.gpu : std::max(0L, ms.gpu - held);
+	if (!PssrLive::FgStartSafe(ms.available < 0 ? ms.available : ms.available + held, gtt, ms.gpu_limit, ms.stall, need)) {
+		char why[192];
+		std::snprintf(why, sizeof(why), "%up frame generation does not fit: %ld MiB available, %ld/%ld MiB GTT, %ld MiB needed. Unchanged.",
+		              lines, ms.available, ms.gpu, ms.gpu_limit, need);
+		g_fg_switch_note = why;
+		return false;
+	}
+	g_fg_switch.committed = on ? FgLiveLines() : 0u;
+	if (!g_fg_switch.Request(out_h, lines)) return false;
+	g_fg_switch_mem_blocked.store(false, std::memory_order_release);
+	g_fg_switch_refused.store(false, std::memory_order_release);
+	g_fg_switch_note.clear();
+	g_fg_switch_pending.store(true, std::memory_order_release);
+	LogJson("{\"event\":\"framegen_quality\",\"side\":\"switch\",\"from\":%u,\"to\":%u,\"need_mib\":%ld,\"held_mib\":%ld}", g_fg_switch.committed,
+	        lines, need, held);
 	return true;
 }
 std::string LiveFrameGenStatus() {
 	if (!LiveFrameGenOptIn()) return {};
 	const int st = g_fg.state.load(std::memory_order_acquire);
 	const bool on = FrameGen() != FrameGenMode::Off;
+	const auto out = FgOutputExtent();
+	const auto describe = [&](const char* what, uint32_t lines) {
+		char buf[160];
+		std::snprintf(buf, sizeof(buf), "%s %u x %u%s.", what, FgQuality::Width(out.first, out.second, lines), lines,
+		              lines == out.second ? " (full output)" : "");
+		return std::string(buf);
+	};
+	{
+		std::lock_guard lock(g_fg_switch_mutex);
+		if (g_fg_switch.Pending() && !g_fg_switch.target) return "Frame generation failed. Returning to Off.";
+		if (g_fg_switch.Pending()) return describe(g_fg_switch.rollback ? "Frame generation: restoring" : "Frame generation: changing to",
+		                                           g_fg_switch.target);
+		if (!g_fg_switch_note.empty()) return g_fg_switch_note;
+	}
 	if (on && st == -1) return "Frame generation could not allocate its guide buffers. Select On to retry.";
 	if (st == -2) return "FG memory release failed; restart required.";
-    if (on && (st == 0 || st == 1 || st == 3 || st == 4)) {
-		char buf[96];
-		const uint32_t wh = FgWorkingHeight();
-		std::snprintf(buf, sizeof(buf), "Frame generation: starting (%up working buffers).", wh ? wh : 1080u);
-		return buf;
-	}
+	if (on && (st == 0 || st == 1 || st == 3 || st == 4)) return describe("Frame generation: starting at", FgLiveLines());
+	if (on && st == 2) return describe(g_fg_live_lines.load() == FgLiveLines() ? "Frame generation interpolates at" :
+	                                  "Waiting for HUD-less frames at", FgLiveLines());
 	if (!on && (st == 3 || st == 4)) return "Frame generation off: draining and releasing GPU memory.";
 	if (!on && st == 2) return "Frame generation off.";
 	return {};
@@ -8483,24 +8819,24 @@ namespace {
 void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wait& last_wait) {
 	const MemState ms = ReadMemState(true);
 	std::lock_guard lock(g_fg_mode_mutex);
-	if (ms.headroom < 0 || generation != g_fg_changes.load() || FrameGen() == FrameGenMode::Off) return;
+	if ((ms.headroom < 0 && !GtaFgQuality()) || generation != g_fg_changes.load() || FrameGen() == FrameGenMode::Off) return;
 	// While HLX starts or changes network (a new helper), frame generation steps aside: its GPU buffers go to the
 	// helper, and it comes back once the helper runs and there is room (the user accepts a pause on a switch).
 	const bool hlx_starting = GetMode() == Mode::Hlx && g_hlx_healthy.load() && (g_dev.state.load() != 2 || g_hlx_retire.load() ||
 	                                                                               g_hlx_backend.load() < 0);
 	if (hlx_starting) g_fg_paused = true;
-	const bool pssr_live = Loader::GtaPssr::Live();
+	const bool managed = GtaFgQuality();
 	if (!g_fg_paused.load()) {
 		// (Running, its own GPU buffers are already in the total.)
-		const double stall_lim = pssr_live ? PssrLive::kFgPauseMaxPsi : kFgStallPause;
+		const double stall_lim = managed ? PssrLive::kFgPauseMaxPsi : kFgStallPause;
 		stalled           = ms.stall > stall_lim ? stalled + 1 : 0;
-		const bool pssr_guard = pssr_live && !PssrLive::FgKeepSafe(ms.available, ms.gpu, ms.gpu_limit);
-		const bool memory = ms.headroom < kFgPauseMiB || pssr_guard || stalled >= kFgStallChecks;
+		const bool unsafe = managed && (!(ms.stall >= 0) || !PssrLive::FgKeepSafe(ms.available, ms.gpu, ms.gpu_limit));
+		const bool memory = ms.headroom < kFgPauseMiB || unsafe || stalled >= kFgStallChecks;
 		if (memory) { // at once: its buffers stand between a load spike and the OOM killer
 			high = 0;
 			g_fg_paused = true;
 			char why[256];
-			if (pssr_guard) {
+			if (unsafe) {
 				std::snprintf(why, sizeof(why), "Frame generation paused for safety: %ld MiB avail, %ld/%ld MiB GTT. It resumes automatically.",
 				              ms.available, ms.gpu, ms.gpu_limit);
 			} else if (stalled >= kFgStallChecks) {
@@ -8515,8 +8851,12 @@ void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wai
 			        ms.swappable, ms.stall, ms.gpu);
 		}
 	} else {
-		const bool pssr_wait_mem = pssr_live && !PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, FgGpuMiB());
-		const long eff_headroom  = pssr_wait_mem ? 0 : ms.headroom;
+		// A pause frees the presenter's part; the native guide buffer stays allocated (already in MemAvailable and GTT),
+		// so only the presenter's part is still to come.
+		const bool native_held   = g_fg.state.load(std::memory_order_acquire) == 2;
+		const long resume_need   = managed ? (native_held ? g_fg_presenter_need.load() : FgGpuMiB()) : 0;
+		const bool wait_for_memory = managed && !PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, resume_need);
+		const long eff_headroom  = wait_for_memory ? 0 : ms.headroom;
 		const auto wait = FrameGenGuard::ResumeWait(hlx_starting, eff_headroom, ms.stall,
 		                                               kFgResumeMiB, kFgStallResume, kFgResumeChecks, high);
 		if (wait == FrameGenGuard::Wait::None) {
@@ -8535,7 +8875,11 @@ void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wai
 					break;
 				case FrameGenGuard::Wait::Memory:
 					code = "memory";
-					std::snprintf(why, sizeof(why), "Frame generation waits for memory: %ld MB free or swappable, %ld MB needed.", ms.headroom, kFgResumeMiB);
+					if (wait_for_memory)
+						std::snprintf(why, sizeof(why), "FG waiting for headroom. Available %ld MiB, GTT %ld/%ld MiB, need %ld MiB.",
+						              ms.available, ms.gpu, ms.gpu_limit, resume_need);
+					else
+						std::snprintf(why, sizeof(why), "Frame generation waits for memory: %ld MB free or swappable, %ld MB needed.", ms.headroom, kFgResumeMiB);
 					break;
 				case FrameGenGuard::Wait::Pressure:
 					code = "memory_pressure";
@@ -8563,7 +8907,7 @@ bool FgMemoryTick() {
 		const char* v = std::getenv("KYTY_FRAMEGEN_MEMORY_GUARD");
 		return v == nullptr || v[0] != '0';
 	}();
-	if (guard && !g_fg_mem_tick_running.exchange(true, std::memory_order_acq_rel)) {
+	if ((guard || GtaFgQuality()) && !g_fg_mem_tick_running.exchange(true, std::memory_order_acq_rel)) {
 		std::thread([generation = g_fg_changes.load()] {
 			int high = 0, stalled = 0;
 			auto last_wait = FrameGenGuard::Wait::None;
@@ -9177,12 +9521,18 @@ uint32_t FgDepthFlags() {
 	return 1u;
 }
 void        SetFrameGen(FrameGenMode) {}
+bool        FrameGenOutputSupported() { return true; }
 bool        LiveFrameGenSession() { return false; }
 bool        LiveFrameGenAvailable() { return false; }
 bool        RequestLiveFrameGen(FrameGenMode) { return false; }
+bool        RequestLiveFrameGenLines(uint32_t) { return false; }
+uint32_t    FgLiveQualityLines() { return 0; }
+uint32_t    FgLiveOutputHeight() { return 0; }
+void        FgNotePresenterMemory(uint32_t, uint32_t, uint64_t) {}
 std::string LiveFrameGenStatus() { return {}; }
 void        FgPresenterInUse(bool) {}
-bool        FgPresenterCanStart() { return false; }
+bool        FgPresenterCanStart() { return true; }
+void        FgPresenterFailed() {}
 bool        FgBusy() { return false; }
 uint32_t    FgPresenterWorkingHeight() { return 0; }
 bool        FgMemoryTick() {

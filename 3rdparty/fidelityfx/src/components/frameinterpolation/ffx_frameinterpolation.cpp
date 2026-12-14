@@ -1113,8 +1113,9 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
     uint32_t renderDispatchSizeX = uint32_t(params->renderSize.width + 7) / 8;
     uint32_t renderDispatchSizeY = uint32_t(params->renderSize.height + 7) / 8;
 
-    uint32_t opticalFlowDispatchSizeX = uint32_t(params->displaySize.width / float(params->opticalFlowBlockSize) + 7) / 8;
-    uint32_t opticalFlowDispatchSizeY = uint32_t(params->displaySize.height / float(params->opticalFlowBlockSize) + 7) / 8;
+    // Kyty computes flow on a smaller colour image. Use the actual vector grid, including partial edge blocks.
+    const uint32_t opticalFlowDispatchSizeX = (params->opticalFlowBufferSize.width + 7u) / 8u;
+    const uint32_t opticalFlowDispatchSizeY = (params->opticalFlowBufferSize.height + 7u) / 8u;
 
     const bool bExecutePreparationPasses = (false == contextPrivate->constants.Reset);
 

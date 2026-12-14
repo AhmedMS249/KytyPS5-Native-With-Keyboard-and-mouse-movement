@@ -780,6 +780,8 @@ internal static class KytyBridge
             if (hlxOutput.Length > 0) env["KYTY_UPSCALE_OUTPUT"] = hlxOutput;
         }
         var framegen = Value("framegen");
+        // A 720p display has no GTA VI FG mode. Keep an explicit supported HLX target independent of window size.
+        if (titleId == GameRuntimeTuning.TitleId && effectiveOutput == "1280x720") framegen = "off";
         if (framegen is "fsr3" or "auto")
         {
             env["KYTY_NATIVE_UPSCALER_BUILD"] = "1";

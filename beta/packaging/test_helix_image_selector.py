@@ -81,6 +81,8 @@ class HelixImageSelectorTest(unittest.TestCase):
                 f'elif "--archive-codec" in sys.argv: print("zar")\n'
             )
             hlx = root / "upscalers"
+            (hlx / "title-profiles").mkdir(parents=True)
+            shutil.copy(Path(__file__).resolve().parents[1] / "title-profiles/gta-render-preset.py", hlx / "title-profiles")
             (hlx / "proton/bin").mkdir(parents=True)
             wine = hlx / "proton/bin/wine"
             wine.write_text("#!/bin/sh\nexit 0\n")
@@ -136,8 +138,11 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(base.get("KYTY_PSSR_LIVE"), "1")
             self.assertEqual(base.get("KYTY_FRAMEGEN_LIVE"), "1")
             self.assertEqual(base.get("KYTY_PSSR_FRAMEGEN"), "1")
-            self.assertEqual(base.get("KYTY_FRAMEGEN_WORKING_HEIGHT"), "720")
-            self.assertEqual(base.get("KYTY_FRAMEGEN_GUIDE_HEIGHT"), "720")
+            # Live FG quality is output-relative and chosen by the core (2160p full output by default, 1440p in the
+            # PS menu): no fixed 720p working or guide planes are exported.
+            self.assertNotIn("KYTY_FRAMEGEN_WORKING_HEIGHT", base)
+            self.assertNotIn("KYTY_FRAMEGEN_GUIDE_HEIGHT", base)
+            self.assertNotIn("KYTY_FRAMEGEN_LIVE_LINES", base)
             self.assertEqual(base.get("KYTY_FRAMEGEN_REQUIRE_HUDLESS"), "1")
             fg = self.select_gta({"KYTY_FRAMEGEN": "fsr3"})
             self.assertEqual(fg.get(PSSR), "hlx-hdr")
@@ -145,9 +150,18 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(fg.get("KYTY_PSSR_LIVE"), "1")
             self.assertEqual(fg.get("KYTY_FRAMEGEN_LIVE"), "1")
             self.assertEqual(fg.get("KYTY_PSSR_FRAMEGEN"), "1")
-            self.assertEqual(fg.get("KYTY_FRAMEGEN_WORKING_HEIGHT"), "720")
-            self.assertEqual(fg.get("KYTY_FRAMEGEN_GUIDE_HEIGHT"), "720")
+            self.assertNotIn("KYTY_FRAMEGEN_WORKING_HEIGHT", fg)
+            self.assertNotIn("KYTY_FRAMEGEN_GUIDE_HEIGHT", fg)
             self.assertEqual(fg.get("KYTY_HLX_EARLY_START"), "0")
+            # An A/B arm may preselect an offered height; invalid requests leave FG off.
+            for lines in ("2160", "1440"):
+                with self.subTest(lines=lines):
+                    self.assertEqual(self.select_gta({"KYTY_FRAMEGEN_LIVE_LINES": lines}).get("KYTY_FRAMEGEN_LIVE_LINES"), lines)
+            for bad in ("720", "720/", "0", "1296", "2160 ", "full", "$(id)", "1440\nKYTY_VRR=1"):
+                with self.subTest(bad=bad):
+                    refused = self.select_gta({"KYTY_FRAMEGEN_LIVE_LINES": bad, "KYTY_FRAMEGEN": "fsr3"})
+                    self.assertNotIn("KYTY_FRAMEGEN_LIVE_LINES", refused)
+                    self.assertEqual(refused.get("KYTY_FRAMEGEN"), "off")
             # Explicit live opt-out keeps the static v0.1.9 PSSR environment cleanly separated.
             static_off = self.select_gta({"KYTY_GTA_LIVE_RENDER": "0"})
             self.assertEqual(static_off.get("KYTY_GTA_PSSR_BASE"), "hlx-hdr")
@@ -158,7 +172,8 @@ class HelixImageSelectorTest(unittest.TestCase):
             static_fg = self.select_gta({"KYTY_GTA_LIVE_RENDER": "0", "KYTY_FRAMEGEN": "fsr3"})
             self.assertEqual(static_fg.get("KYTY_GTA_PSSR_BASE"), "hlx-hdr")
             self.assertEqual(static_fg.get("KYTY_PSSR_FRAMEGEN"), "1")
-            self.assertEqual(static_fg.get("KYTY_FRAMEGEN_WORKING_HEIGHT"), "720")
+            self.assertNotIn("KYTY_FRAMEGEN_WORKING_HEIGHT", static_fg)
+            self.assertNotIn("KYTY_FRAMEGEN_GUIDE_HEIGHT", static_fg)
             self.assertNotIn("KYTY_PSSR_LIVE", static_fg)
             self.assertNotIn("KYTY_FRAMEGEN_LIVE", static_fg)
         else:
@@ -174,6 +189,38 @@ class HelixImageSelectorTest(unittest.TestCase):
                 self.assertNotIn("KYTY_PSSR_LIVE", got)
                 self.assertNotEqual(got.get(PSSR), "hlx-hdr")
                 self.assertEqual(got.get("KYTY_HLX_EARLY_START"), "1")
+
+    def test_gta_fg_matrix(self):
+        for output, allowed in (("2160", {"2160", "1440"}), ("1440", {"1440", "1080"}), ("1080", {"1080"})):
+            for lines in ("", "2160", "1440", "1080", "720", "1440junk"):
+                with self.subTest(output=output, lines=lines):
+                    got = self.select_gta({PSSR: "taa", "KYTY_UPSCALE_OUTPUT": output, "KYTY_FRAMEGEN": "fsr3",
+                                           "KYTY_FRAMEGEN_LIVE_LINES": lines, "KYTY_FRAMEGEN_WORKING_HEIGHT": "720",
+                                           "KYTY_FRAMEGEN_GUIDE_HEIGHT": "720"})
+                    self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE"), "1")
+                    self.assertIn(f"-{output}p", got["KYTY_RENDER_PRESET_PATCH"])
+                    self.assertEqual(got.get("KYTY_FRAMEGEN"), "fsr3" if not lines or lines in allowed else "off")
+                    self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE_LINES"), lines if lines in allowed else None)
+                    self.assertNotIn("KYTY_FRAMEGEN_WORKING_HEIGHT", got)
+                    self.assertNotIn("KYTY_FRAMEGEN_GUIDE_HEIGHT", got)
+                    self.assertEqual(got.get("KYTY_FRAMEGEN_REQUIRE_HUDLESS"), "1")
+                    self.assertEqual(got.get("KYTY_FRAMEGEN_RGBA8_HUD_GUARD"), "1")
+                    if output != "2160":
+                        self.assertEqual(got.get("KYTY_UPSCALE_OUTPUT"), output)
+                        self.assertNotIn("KYTY_GTA_LIVE_RENDER", got)
+                        self.assertNotIn("KYTY_PSSR_LIVE", got)
+            off = self.select_gta({PSSR: "taa", "KYTY_UPSCALE_OUTPUT": output, "KYTY_FRAMEGEN": "off"})
+            self.assertEqual(off.get("KYTY_FRAMEGEN_LIVE"), "1")
+            self.assertEqual(off.get("KYTY_FRAMEGEN"), "off")
+        unsupported = self.select_gta({"KYTY_UPSCALE_OUTPUT": "720", "KYTY_FRAMEGEN": "fsr3"})
+        self.assertEqual(unsupported.get("KYTY_FRAMEGEN"), "off")
+        for options in ({"KYTY_GTA_LIVE_RENDER": "0"}, {"KYTY_UPSCALE_OUTPUT": "1800"},
+                        {"KYTYPS5_SAFE_LAUNCH": "1"}, {"KYTY_UPSCALER": "game"}):
+            got = self.select_gta({"KYTY_FRAMEGEN": "fsr3", "KYTY_FRAMEGEN_LIVE_LINES": "1440", **options})
+            self.assertNotIn("KYTY_FRAMEGEN_LIVE_LINES", got)
+            self.assertNotIn("KYTY_FRAMEGEN_LIVE", got)
+            if options.get("KYTY_UPSCALE_OUTPUT") == "1800" or options.get("KYTY_GTA_LIVE_RENDER") == "0":
+                self.assertEqual(got.get("KYTY_FRAMEGEN"), "off")
 
     def test_safe_launch_and_other_backends_drop_them(self):
         on = {INPLACE: "1", PROBE: "1", TEMPORAL: "1", TRANSFER: "srgb", PSSR: "linear"}

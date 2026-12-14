@@ -30,14 +30,16 @@ int main() {
 	Check(!r.Ready(true), "no larger pool");
 	Check(!SupportedSize(2944, 1656) && !SupportedSize(1920, 1296), "unsupported title dimensions");
 	Transaction t;
-	const Choice boot {}, fg {1080, true, true}, fsr {1080, false, false}, balanced {1296, true, false};
+	// FG is chosen with its output-relative height; {1080, true, true} alone means full output (Normalize).
+	const Choice boot {}, fg {1080, true, true, kOutputHeight}, fsr {1080, false, false}, balanced {1296, true, false};
 	Input i {1, 1080, true, true, false, false, false, true, false, false, 0, true, 0, 0};
 	Check(!t.Request(fg), "no request before boot proof");
 	Prove(t, i, boot);
 	Check(t.Step(i) == Action::Commit && !t.Request({1656, true, false}), "boot and reject high preset");
-	Check(t.Request(fg) && !t.Request(fsr) && t.Step(i) == Action::StartFg, "serialize FG");
+	Check(t.Request({1080, true, true}) && t.target == fg && !t.Request(fsr) && t.Step(i) == Action::StartFg, "serialize FG");
 	i.fg_on = true;
 	i.fg_idle = false;
+	i.fg_lines_live = kOutputHeight;
 	Prove(t, i, fg);
 	Check(t.Step(i) == Action::Frame && t.committed == boot, "no commit until matched presents");
 	i.pairs = 3;
@@ -46,6 +48,7 @@ int main() {
 	i.fg_on = false;
 	Check(t.Step(i) == Action::Frame && t.phase == Phase::DrainFg, "hold until GPU idle");
 	i.fg_idle = true;
+	i.fg_lines_live = 0;
 	t.Step(i);
 	Prove(t, i, boot);
 	Check(t.Step(i) == Action::Commit && t.Request(fsr), "off then request FSR");
@@ -108,6 +111,88 @@ int main() {
 	t.Step(i);
 	Prove(t, i, quality);
 	Check(t.Step(i) == Action::Commit && t.rollback && t.committed == quality, "restored after FG memory refusal");
+	// Output-relative FG quality: full output by default, 1440 selectable, committed only at exactly that height.
+	Check(Normalize({1080, true, true, 0}).fg_lines == 2160 && Normalize({1080, true, false, 1440}).fg_lines == 0,
+	      "FG on means full output unless a height is chosen; off carries none");
+	Check(!t.Request({1440, true, true, 720}) && !t.Request({1440, true, true, 1080}) && !t.Request({1440, true, true, 1296}),
+	      "no 720p or other heights for the 4K output");
+	const Choice q_full {1440, true, true, 2160}, q_1440 {1440, true, true, 1440};
+	Check(t.Request({1440, true, true, 0}) && t.target == q_full && t.Step(i) == Action::StartFg, "FG on defaults to full output");
+	i.fg_on = true;
+	i.fg_idle = false;
+	i.fg_lines_live = 1440; // an interpolator at another height must never prove this choice
+	i.pairs += 10;
+	Prove(t, i, q_full);
+	Check(t.Step(i) == Action::Frame && t.committed == quality, "no silent downgrade: pairs from 1440 do not commit 2160");
+	i.fg_lines_live = 2160;
+	Check(t.Step(i) == Action::Frame, "old pairs do not prove a new generator");
+	i.pairs += 3;
+	Check(t.Step(i) == Action::Commit && t.committed == q_full, "commit full output");
+	// 2160 -> 1440 while FG runs: drain, then restart at 1440 with the same helper and title size.
+	Check(t.Request(q_1440) && t.Step(i) == Action::StopFg, "a quality change drains FG first");
+	i.fg_on = false;
+	Check(t.Step(i) == Action::Frame && t.phase == Phase::DrainFg, "wait until its buffers are released");
+	i.fg_idle = true;
+	i.fg_lines_live = 0;
+	Check(t.Step(i) == Action::StartFg && t.phase == Phase::Verify, "restart at 1440 without retiring the helper");
+	i.fg_on = true;
+	i.fg_idle = false;
+	i.fg_lines_live = 1440;
+	i.pairs += 3;
+	Prove(t, i, q_1440);
+	Check(t.Step(i) == Action::Commit && t.committed == q_1440 && !t.rollback, "commit 1440");
+	// 1440 -> 2160 refused by the memory guard after the drain: restore 1440, never another height.
+	Check(t.Request(q_full) && t.Step(i) == Action::StopFg, "an upgrade drains too");
+	i.fg_on = false;
+	i.fg_idle = true;
+	i.fg_lines_live = 0;
+	Check(t.Step(i) == Action::StartFg, "try full output");
+	i.fg_mem_blocked = true;
+	Check(t.Step(i) == Action::Rollback && t.target == q_1440, "a memory refusal restores the committed height");
+	i.fg_mem_blocked = false;
+	Check(t.Step(i) == Action::StartFg && t.target == q_1440, "restart 1440");
+	i.fg_on = true;
+	i.fg_idle = false;
+	i.fg_lines_live = 1440;
+	i.pairs += 3;
+	Prove(t, i, q_1440);
+	Check(t.Step(i) == Action::Commit && t.rollback && t.committed == q_1440, "1440 restored and reported");
+	Transaction launch;
+	launch.target = q_1440;
+	launch.deadline = i.now - 1;
+	auto startup = i;
+	Prove(launch, startup, q_1440);
+	Check(launch.Step(startup) == Action::StopFg && launch.target == quality, "boot pair timeout drains to Off");
+	startup.fg_on = false;
+	startup.fg_idle = true;
+	Check(launch.Step(startup) == Action::Frame && !launch.verified, "new proof required after boot timeout");
+	Prove(launch, startup, quality);
+	Check(launch.Step(startup) == Action::Commit && !launch.committed.fg, "verified boot remains usable with FG off");
+	// The FG height does not follow the render size or the upscaler.
+	Transaction u = t;
+	Check(u.Request({1440, false, true, 1440}) && u.target.fg_lines == 1440 && u.change_helper, "DLSS -> FSR 4 keeps the FG height");
+	auto j = i;
+	Check(u.Step(j) == Action::StopFg, "backend change drains FG before helper");
+	j.fg_on = false;
+	j.fg_idle = true;
+	j.fg_lines_live = 0;
+	Check(u.Step(j) == Action::Retire, "retire previous backend");
+	j.stopped = true;
+	Check(u.Step(j) == Action::Start, "new backend starts after retirement");
+	j.stopped = false;
+	Check(u.Step(j) == Action::StartFg && u.target.fg_lines == 1440, "restart same quality");
+	j.fg_on = true;
+	j.fg_idle = false;
+	j.fg_lines_live = 1440;
+	j.pairs += 3;
+	Prove(u, j, q_1440);
+	Check(u.Step(j) == Action::Frame && u.committed.dlss, "old backend cannot prove new choice");
+	Prove(u, j, u.target);
+	Check(u.Step(j) == Action::Commit && !u.committed.dlss && u.committed.fg_lines == 1440, "commit FSR 4 and FG");
+	j.fg_on = false;
+	j.fg_failed = true;
+	Check(u.Step(j) == Action::Commit && !u.committed.fg && u.committed.fg_lines == 0, "lost presenter clears confirmed FG");
+	Check(t.Request({1296, true, true, 1440}) && t.target.fg_lines == 1440 && t.change_helper, "a render change keeps the FG height");
 	t.Request(boot);
 	t.Step(i);
 	i.quarantine = true;

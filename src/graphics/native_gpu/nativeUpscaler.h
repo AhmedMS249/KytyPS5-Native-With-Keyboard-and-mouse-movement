@@ -183,16 +183,30 @@ void         SetFrameGen(FrameGenMode m);
 // Live frame generation from the PS menu (KYTY_FRAMEGEN_LIVE=1: the launcher's verified GTA VI live session only).
 // Available while Helix reconstructs and no live render / backend change is in flight; switching on allocates on demand
 // at the current render size, switching off stops FG work at once and retires its native buffers after the GPU drained.
+bool         FrameGenOutputSupported(); // also applies to the restart-only menu
 bool         LiveFrameGenSession();   // this launch offers live FG at all (fixed for the process)
 bool         LiveFrameGenAvailable(); // and a change can be made now
 bool         RequestLiveFrameGen(FrameGenMode m); // idempotent; false: refused (not available now)
+// Output-relative FG quality (upscaler/fgQuality.h): the interpolation height, 0 = off. 3840 x 2160 offers 2160 (full
+// output, default) or 1440, 2560 x 1440 offers 1440 or 1080, 1920 x 1080 only 1080, independent of the render size and
+// the upscaler. TAA live route only (the mode-5 route uses PssrLive::Request). A change while FG runs drains it, starts
+// the new height behind the real-memory guard and commits only on real/generated pairs at that height, else restores
+// the previous one. False: refused (it does not fit, or something else is in flight); LiveFrameGenStatus says why.
+bool         RequestLiveFrameGenLines(uint32_t lines);
+uint32_t     FgLiveQualityLines(); // the live session's chosen interpolation height (0: no live FG)
+uint32_t     FgLiveOutputHeight(); // the output height the options are offered for (0: no live FG)
 std::string  LiveFrameGenStatus();
 // FG's native guide buffer is being allocated, held for live FG, or retiring: live render / backend changes wait.
 void         FgPresenterInUse(bool busy); // live FG import lifetime
-bool         FgPresenterCanStart(); // native guide pool ready
+bool         FgPresenterCanStart(); // native guide pool ready and remaining allocation fits
+void         FgPresenterFailed(); // stop fixed FG and notify any pending transaction
 bool         FgBusy();
-// The presenter's working (generated-frame) height: the native side's, so both agree when it follows the render size.
+// Maximum source height for FSR. GTA specifies the chosen height even for full HLX output,
+// since the physical composite may be larger. Zero leaves the source unchanged.
 uint32_t     FgPresenterWorkingHeight();
+// The presenter, once its interpolator exists: FSR's displaySize and the bytes its contexts and images really hold
+// (FidelityFX's own accounting plus the driver's image requirements). Live FG verifies the chosen height against it.
+void         FgNotePresenterMemory(uint32_t display_w, uint32_t display_h, uint64_t bytes);
 const char*  FrameGenName(FrameGenMode m);
 // Why frame generation is off (not enough free memory to start, or it stopped itself), else empty.
 std::string  FrameGenStatus();

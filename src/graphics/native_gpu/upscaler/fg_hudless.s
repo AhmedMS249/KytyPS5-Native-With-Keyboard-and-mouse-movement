@@ -4,9 +4,9 @@
 // With no UI that is sRGB(scene), computed here with the same instructions and constants, then packed as the display
 // buffer holds it (A2B10G10R10: R in bits 0-9, alpha 3) into a linear buffer. FidelityFX interpolates this frame and
 // takes the UI from the real one where they differ (currentBackBuffer_HUDLess).
-// When Table +0x3c is non-zero (KYTY_FRAMEGEN_WORKING_HEIGHT < display height), samples directly at working resolution
+// When Table +0x3c is non-zero (FG height < source height), samples directly at working resolution
 // with bilinear clamp-to-edge S# (+0x40) and {1/dst_w, 1/dst_h} (+0x50), matching Vulkan's linear blit while cutting
-// HUD-less GTT bandwidth by 3-6x and avoiding the presenter's full-size staging image + blit.
+// HUD-less GTT bandwidth and avoiding the presenter's full-size staging image + blit.
 // wave64, one 64-lane group per 8x8 tile, 1-D local id in v0.
 // user SGPRs: s[0:1] table {scene T# 8 dw, out V# 4 dw, flags 4 dw, S# 4 dw, inv_size 2 dw}, s2 width, s3 height,
 // s4 pitch (elements); s5 TGID_X, s6 TGID_Y. 16 VGPRs.

@@ -57,7 +57,7 @@ struct Presenter::Frame {
 
 	[[nodiscard]] bool IsHdr() const { return (source_flags & 4u) != 0; }
 	[[nodiscard]] bool IsLinear() const { return (source_flags & 8u) != 0; }
-	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
+	bool Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format, bool optional = false);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
 	void CopyFrom(CommandBuffer& command, Image& source);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
@@ -181,7 +181,7 @@ private:
 	uint64_t                                       m_acquisitions = 0;
 };
 
-void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format) {
+bool Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format, bool optional) {
 	if (extent.width == 0 || extent.height == 0 || format == vk::Format::eUndefined) {
 		EXIT("unsupported prepared frame, extent=%ux%u format=%d\n", extent.width, extent.height,
 		     static_cast<int>(format));
@@ -195,7 +195,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	                        dst.extent.height == extent.height && dst.format == format &&
 	                        (!storage || static_cast<bool>(dst.usage & vk::ImageUsageFlagBits::eStorage));
 	if (compatible) {
-		return;
+		return true;
 	}
 
 	const auto required =
@@ -230,9 +230,11 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst)) {
+		if (optional) return false;
 		EXIT("failed to allocate prepared presentation image, extent=%ux%u format=%d\n",
 		     extent.width, extent.height, static_cast<int>(format));
 	}
+	return true;
 }
 
 void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout,
@@ -1680,7 +1682,7 @@ static void CountFgPresent(bool generated) {
 
 bool Presenter::Impl::PresentPendingReal() {
 	if (fg_real == nullptr) {
-		if (fg_repeat && layers[0].frame != nullptr) {
+		if (fg_repeat && layers[0].frame != nullptr && NativeUpscaler::FrameGenActive()) {
 			fg_repeat = false;
 			Present();
 			return true;
@@ -1725,8 +1727,8 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
         }
         return false;
     }
-    if (NativeUpscaler::LiveFrameGenSession() && !NativeUpscaler::FgPresenterCanStart()) return false;
 	if (fg == nullptr) {
+		if (!NativeUpscaler::FgPresenterCanStart()) return false;
 		fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
 	}
 	static uint64_t fg_inputs = 0;
@@ -1756,11 +1758,21 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		generated->fg_generated = true;
 		generated->fg_boundary  = 0;
 		generated->fg_parent    = real.fg_boundary;
-		generated->Configure(window.graphic_ctx, out_extent, real.image.format);
+		if (!generated->Configure(window.graphic_ctx, out_extent, real.image.format, true) ||
+		    !(generated->image.usage & vk::ImageUsageFlagBits::eStorage)) {
+			// Begin already recorded the guide copies. Retire that submission normally and present only the real frame.
+			const auto tick = present_scheduler.Submit();
+			fg->Submitted(tick);
+			real.present_tick = std::max(real.present_tick, tick);
+			frames.Release(generated);
+			fg->Reset();
+			NativeUpscaler::FgPresenterFailed();
+			return false;
+		}
 		real.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
 		const FrameGen::Target output {generated->image.image, generated->image.format, out_extent, generated->image.usage};
-		shown = (generated->image.usage & vk::ImageUsageFlagBits::eStorage) && fg->Record(command.Handle(), source, output);
+		shown = fg->Record(command.Handle(), source, output);
 		dumping = shown && fg->DumpRecord(command.Handle(), source, output); // (diagnostic, KYTY_FRAMEGEN_DUMP)
 		generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
 		                          vk::ImageLayout::eGeneral};
@@ -1839,7 +1851,7 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		if (generated != nullptr) {
 			frames.Release(generated);
 		}
-		fg_repeat = true; // (the caller presents `real` now; the next tick shows it again)
+		fg_repeat = NativeUpscaler::FrameGenActive(); // Do not insert a repeat after FG has stopped or paused.
 		return false;
 	}
 	auto& main = layers[0];
