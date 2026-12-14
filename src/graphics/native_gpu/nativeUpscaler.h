@@ -141,6 +141,10 @@ bool SkipFsr3Dispatch(uint64_t packet);
 // into the output through the title's T#s, when the packet passes the linear checks. `barrier`: the translator can
 // emit its full barrier (fence). hlx-hdr: gated temporal write followed by a retirement point. True when *out holds work to emit.
 void PreparePssr();
+// Gfx direct dispatches surrounding the verified mfsr2 packet. A nonzero
+// return requests an EOP after a matching, unpredicated title consumer.
+uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x);
+void PssrConsumerComplete(uint64_t id, bool reached);
 bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
                 Boundary* out);
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).

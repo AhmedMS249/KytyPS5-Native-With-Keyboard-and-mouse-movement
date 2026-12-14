@@ -3,6 +3,7 @@
 #include "diagnostics/criticalPath.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "loader/gtaPssr.h"
 
 #include <ctime>
 #include <algorithm>
@@ -8025,13 +8026,29 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				if (upscaler_hit && NativeUpscaler::TaaBoundaryBeforeDispatch()) emit_upscaler_boundary(upscaler);
+				uint64_t consumer = 0;
+				if (labels && !m_compute_ring && !cond.active && !upscaler_hit && body_count == 4 && !(dcb[dw] & 1u) &&
+				    ((bptr[0] == 240 && bptr[1] == 135) || (bptr[0] == 60 && bptr[1] == 34)) &&
+				    bptr[2] == 1 && (bptr[3] & 1u) && Loader::GtaPssr::Enabled()) {
+					const auto cs = (uint64_t(reg(sh, 0x20cu)) << 8u) | (uint64_t(reg(sh, 0x20du) & 255u) << 40u);
+					const auto table = uint64_t(reg(sh, 0x242u)) | (uint64_t(reg(sh, 0x243u) & 0xffffu) << 32u);
+					consumer = NativeUpscaler::ObservePssrPass(cs, table, bptr[0]);
+				}
 #endif
 				if (m_compute_ring) {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					body[body.size() - size] |= 2u;
 				} else {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-					if (upscaler_hit) {
+					if (consumer) {
+						// Keep the game dispatch verbatim. It must precede the EOP in this IB.
+						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrConsumer;
+						p.addr = consumer;
+						tracker_point(std::move(p));
+						flush_points();
+					} else if (upscaler_hit) {
 						if (!upscaler.skip_dispatch) {
 							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size); // a copy: work follows it
 						}

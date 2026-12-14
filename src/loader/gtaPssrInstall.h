@@ -1,12 +1,12 @@
 #pragma once
-#include "loader/gtaPssr.h"
-#include "loader/gtaLiveRender.h"
-#include "loader/systemContent.h"
-#include "loader/runtimeLinker.h"
-#include "loader/elf.h"
-#include "kernel/memory.h"
 #include "common/file.h"
 #include "common/virtualMemory.h"
+#include "kernel/memory.h"
+#include "loader/elf.h"
+#include "loader/gtaLiveRender.h"
+#include "loader/gtaPssr.h"
+#include "loader/runtimeLinker.h"
+#include "loader/systemContent.h"
 
 extern "C" {
 #include <libavutil/mem.h>
@@ -22,102 +22,123 @@ extern "C" {
 namespace Loader::GtaPssr {
 
 inline bool ExactSelf(const Program& p) {
-    Common::File f(p.file_name, Common::File::Mode::Read);
-    if (f.IsInvalid() || f.Size() != 195555354) return false;
-    std::unique_ptr<AVSHA, decltype(&av_free)> hash(av_sha_alloc(), &av_free);
-    if (!hash || av_sha_init(hash.get(), 256) != 0) return false;
-    std::vector<uint8_t> buf(1u << 20);
-    while (f.Remaining()) {
-        const auto n = static_cast<uint32_t>(std::min<uint64_t>(f.Remaining(), buf.size()));
-        uint32_t got = 0;
-        f.Read(buf.data(), n, &got);
-        if (got != n) return false;
-        av_sha_update(hash.get(), buf.data(), got);
-    }
-    uint8_t digest[32];
-    av_sha_final(hash.get(), digest);
-    char hex[65];
-    for (unsigned i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
-    return !std::strcmp(hex, GtaLiveRender::kSelfSha256);
+	Common::File f(p.file_name, Common::File::Mode::Read);
+	if (f.IsInvalid() || f.Size() != 195555354) return false;
+	std::unique_ptr<AVSHA, decltype(&av_free)> hash(av_sha_alloc(), &av_free);
+	if (!hash || av_sha_init(hash.get(), 256) != 0) return false;
+	std::vector<uint8_t> buf(1u << 20);
+	while (f.Remaining()) {
+		const auto n   = static_cast<uint32_t>(std::min<uint64_t>(f.Remaining(), buf.size()));
+		uint32_t   got = 0;
+		f.Read(buf.data(), n, &got);
+		if (got != n) return false;
+		av_sha_update(hash.get(), buf.data(), got);
+	}
+	uint8_t digest[32];
+	av_sha_final(hash.get(), digest);
+	char hex[65];
+	for (unsigned i = 0; i < 32; ++i)
+		std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+	return !std::strcmp(hex, GtaLiveRender::kSelfSha256);
 }
 
 inline Renderer ReadRenderer(uintptr_t base) {
-    auto u32 = [base](uintptr_t off) { return __atomic_load_n(reinterpret_cast<const uint32_t*>(base + off), __ATOMIC_RELAXED); };
-    return {u32(kSoc) & 255, u32(0xb3d212c), u32(0xb3d2130), u32(0xd6fabb0), u32(0xd6fabb4),
-            u32(0xd6ff360), u32(0xd6ff364), u32(0xc042d18), u32(0xcd74850), u32(kPool)};
+	auto u32 = [base](uintptr_t off) {
+		return __atomic_load_n(reinterpret_cast<const uint32_t*>(base + off), __ATOMIC_RELAXED);
+	};
+	return {u32(kSoc) & 255, u32(0xb3d212c), u32(0xb3d2130), u32(0xd6fabb0), u32(0xd6fabb4),
+	        u32(0xd6ff360),  u32(0xd6ff364), u32(0xc042d18), u32(0xcd74850), u32(kPool)};
 }
 
 inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
-    namespace Mem = Libs::LibKernel::Memory;
-    const auto state = ReadRenderer(active.load()->base);
-    const auto stats = Mem::GetDebugStats();
-    const auto used = stats.direct_allocated + stats.automatic_allocated + stats.pooled_allocated;
-    bool ok = !state.soc && stats.direct_total == kBudget && used <= kBudget;
-    if (stage == Stage::Shared || stage == Stage::Context) {
-        // GTA builds an array of 2 MiB sub-blocks from a single type 11 allocation.
-        // It ignores allocation errors, so verify ownership with the kernel too.
-        struct { int64_t start, end; int type; } block {};
-        ok = ok && Mem::KernelDirectMemoryQuery(addr, 0, &block, sizeof(block)) == 0 &&
-             block.start == static_cast<int64_t>(addr) && block.end == static_cast<int64_t>(addr + bytes) && block.type == 11;
-    }
-    if (stage == Stage::Shared || stage == Stage::Context || stage == Stage::Dispatch) ok = ok && state.Ready();
-    constexpr const char* names[] = {"init", "shared", "context", "dispatch", "release_context", "release_shared"};
-    std::fprintf(stderr, "[pssr-base] %s ok=%d soc=%u mask=%x mode=%u render=%ux%u post=%ux%u display=%ux%u pool=%llu "
-                 "block_MiB=%llu used_MiB=%llu direct_MiB=%llu auto_MiB=%llu mapped_MiB=%llu budget_MiB=%llu\n",
-                 names[static_cast<unsigned>(stage)], ok, state.soc, state.support, state.mode,
-                 state.render_w, state.render_h, state.post_w, state.post_h, state.display_w, state.display_h,
-                 (unsigned long long)state.pages, (unsigned long long)(bytes >> 20), (unsigned long long)(used >> 20),
-                 (unsigned long long)(stats.direct_allocated >> 20), (unsigned long long)(stats.automatic_allocated >> 20),
-                 (unsigned long long)(stats.direct_mapped >> 20), (unsigned long long)(stats.direct_total >> 20));
-    return ok;
+	namespace Mem    = Libs::LibKernel::Memory;
+	const auto state = ReadRenderer(active.load()->base);
+	const auto stats = Mem::GetDebugStats();
+	const auto used  = stats.direct_allocated + stats.automatic_allocated + stats.pooled_allocated;
+	bool       ok    = !state.soc && stats.direct_total == kBudget && used <= kBudget;
+	if (stage == Stage::Shared || stage == Stage::Context) {
+		// GTA builds an array of 2 MiB sub-blocks from a single type 11 allocation.
+		// It ignores allocation errors, so verify ownership with the kernel too.
+		struct {
+			int64_t start, end;
+			int     type;
+		} block {};
+		ok = ok && Mem::KernelDirectMemoryQuery(addr, 0, &block, sizeof(block)) == 0 &&
+		     block.start == static_cast<int64_t>(addr) &&
+		     block.end == static_cast<int64_t>(addr + bytes) && block.type == 11;
+	}
+	if (stage == Stage::Shared || stage == Stage::Context || stage == Stage::Dispatch)
+		ok = ok && state.Ready();
+	constexpr const char* names[] = {"init",     "shared",          "context",
+	                                 "dispatch", "release_context", "release_shared"};
+	std::fprintf(stderr,
+	             "[pssr-base] %s ok=%d soc=%u mask=%x mode=%u render=%ux%u post=%ux%u "
+	             "display=%ux%u pool=%llu "
+	             "block_MiB=%llu used_MiB=%llu direct_MiB=%llu auto_MiB=%llu mapped_MiB=%llu "
+	             "budget_MiB=%llu\n",
+	             names[static_cast<unsigned>(stage)], ok, state.soc, state.support, state.mode,
+	             state.render_w, state.render_h, state.post_w, state.post_h, state.display_w,
+	             state.display_h, (unsigned long long)state.pages,
+	             (unsigned long long)(bytes >> 20), (unsigned long long)(used >> 20),
+	             (unsigned long long)(stats.direct_allocated >> 20),
+	             (unsigned long long)(stats.automatic_allocated >> 20),
+	             (unsigned long long)(stats.direct_mapped >> 20),
+	             (unsigned long long)(stats.direct_total >> 20));
+	return ok;
 }
 
 inline bool Install(Program* p) {
-    const auto eq = [](const char* key, const char* value) {
-        const auto* v = std::getenv(key);
-        return v && !std::strcmp(v, value);
-    };
-    if (!std::getenv("KYTY_GTA_PSSR_BASE")) return true;
-    const bool capture = eq("KYTY_GTA_PSSR_BASE", "capture") && eq("KYTY_NATIVE_PSSR", "probe") &&
-                         eq("KYTY_NATIVE_GPU_NULL", "1") && eq("KYTY_NATIVE_GPU_PRIMARY", "0") &&
-                         eq("KYTY_NATIVE_GPU_GEM", "0") && !std::getenv("KYTY_NATIVE_GPU_SHADOW");
-    const bool native = eq("KYTY_GTA_PSSR_BASE", "hlx-hdr") && eq("KYTY_NATIVE_PSSR", "hlx-hdr") &&
-                        eq("KYTY_UPSCALER", "hlx_fsr4") && eq("KYTY_NATIVE_GPU_PRIMARY", "1") &&
-                        eq("KYTY_NATIVE_GPU_GEM", "1") && !eq("KYTY_NATIVE_GPU", "0") &&
-                        !std::getenv("KYTY_NATIVE_GPU_NULL");
-    std::string title, version;
-    if ((!capture && !native) || Enabled() || !p || !p->elf || p->elf->IsShared() || p->file_name.filename() != "eboot.bin" ||
-        p->mapped_size < 0xe7c54e8 || SystemContentIsTrinityMode() ||
-        !SystemContentParamSfoGetString("TITLE_ID", &title) || title != "PPSA38500" ||
-        !SystemContentParamSfoGetString("APP_VER", &version) || version != "01.002.001" ||
-        !eq("KYTY_UPSCALE_PRESET", "performance") || !eq("KYTY_FRAMEGEN", "off") ||
-        std::getenv("KYTY_UPSCALE_OUTPUT") || eq("KYTY_GTA_LIVE_RENDER", "1") ||
-        Libs::LibKernel::Memory::KernelGetDirectMemorySize() != kBudget || !ExactSelf(*p)) return false;
+	const auto eq = [](const char* key, const char* value) {
+		const auto* v = std::getenv(key);
+		return v && !std::strcmp(v, value);
+	};
+	if (!std::getenv("KYTY_GTA_PSSR_BASE")) return true;
+	const bool  capture = eq("KYTY_GTA_PSSR_BASE", "capture") && eq("KYTY_NATIVE_PSSR", "probe") &&
+	                      eq("KYTY_NATIVE_GPU_NULL", "1") && eq("KYTY_NATIVE_GPU_PRIMARY", "0") &&
+	                      eq("KYTY_NATIVE_GPU_GEM", "0") && !std::getenv("KYTY_NATIVE_GPU_SHADOW");
+	const bool  native = eq("KYTY_GTA_PSSR_BASE", "hlx-hdr") && eq("KYTY_NATIVE_PSSR", "hlx-hdr") &&
+	                     eq("KYTY_UPSCALER", "hlx_fsr4") && eq("KYTY_NATIVE_GPU_PRIMARY", "1") &&
+	                     eq("KYTY_NATIVE_GPU_GEM", "1") && !eq("KYTY_NATIVE_GPU", "0") &&
+	                     !std::getenv("KYTY_NATIVE_GPU_NULL");
+	std::string title, version;
+	if ((!capture && !native) || Enabled() || !p || !p->elf || p->elf->IsShared() ||
+	    p->file_name.filename() != "eboot.bin" || p->mapped_size < 0xe7c54e8 ||
+	    SystemContentIsTrinityMode() || !SystemContentParamSfoGetString("TITLE_ID", &title) ||
+	    title != "PPSA38500" || !SystemContentParamSfoGetString("APP_VER", &version) ||
+	    version != "01.002.001" || !eq("KYTY_UPSCALE_PRESET", "performance") ||
+	    !eq("KYTY_FRAMEGEN", "off") || std::getenv("KYTY_UPSCALE_OUTPUT") ||
+	    eq("KYTY_GTA_LIVE_RENDER", "1") ||
+	    Libs::LibKernel::Memory::KernelGetDirectMemorySize() != kBudget || !ExactSelf(*p))
+		return false;
 
-    const auto base = p->base_vaddr;
-    auto* text = reinterpret_cast<uint8_t*>(base);
-    for (auto off : kChecks) if (!Matches(text + off, off)) return false;
-    // Compare each affected loaded range with the file-backed code before any
-    // writes. Reject conflicting graphics mods, including a changed pool.
-    const auto* ph = p->elf->GetPhdr();
-    if (!ph || ph->p_type != PT_LOAD || ph->p_vaddr || !(ph->p_flags & PF_X) || ph->p_filesz != 0x8f692dc) return false;
-    for (auto off : {kSize, 0x62e6c22u, 0x62e6a16u, 0x3e0fb69u, 0x8530d97u, 0x64b13a0u}) {
-        uint8_t original[18];
-        p->elf->LoadSegment(reinterpret_cast<uint64_t>(original), ph->p_offset + off, sizeof(original));
-        if (std::memcmp(text + off, original, sizeof(original))) return false;
-    }
-    // Installation precedes guest execution. Abort launch on any failed flush.
-    for (auto off : kChecks) {
-        text[off + 6] = 0;
-        if (!Common::VirtualMemory::FlushInstructionCache(base + off, 7)) return false;
-    }
-    std::memcpy(text + kSize, kPin.data(), kPin.size());
-    if (!Common::VirtualMemory::FlushInstructionCache(base + kSize, kPin.size())) return false;
-    static const Session session {base, CheckStage};
-    active.store(&session, std::memory_order_release);
-    std::fprintf(stderr, "[pssr-base] exact SELF %s, %zu reconstruction sites, %s\n",
-                 GtaLiveRender::kSelfSha256, kChecks.size(), native ? "HLX HDR" : "capture only");
-    return true;
+	const auto base = p->base_vaddr;
+	auto*      text = reinterpret_cast<uint8_t*>(base);
+	for (auto off: kChecks)
+		if (!Matches(text + off, off)) return false;
+	// Compare each affected loaded range with the file-backed code before any
+	// writes. Reject conflicting graphics mods, including a changed pool.
+	const auto* ph = p->elf->GetPhdr();
+	if (!ph || ph->p_type != PT_LOAD || ph->p_vaddr || !(ph->p_flags & PF_X) ||
+	    ph->p_filesz != 0x8f692dc)
+		return false;
+	for (auto off: {kSize, 0x62e6c22u, 0x62e6a16u, 0x3e0fb69u, 0x8530d97u, 0x64b13a0u}) {
+		uint8_t original[18];
+		p->elf->LoadSegment(reinterpret_cast<uint64_t>(original), ph->p_offset + off,
+		                    sizeof(original));
+		if (std::memcmp(text + off, original, sizeof(original))) return false;
+	}
+	// Installation precedes guest execution. Abort launch on any failed flush.
+	for (auto off: kChecks) {
+		text[off + 6] = 0;
+		if (!Common::VirtualMemory::FlushInstructionCache(base + off, 7)) return false;
+	}
+	std::memcpy(text + kSize, kPin.data(), kPin.size());
+	if (!Common::VirtualMemory::FlushInstructionCache(base + kSize, kPin.size())) return false;
+	static const Session session {base, CheckStage};
+	active.store(&session, std::memory_order_release);
+	std::fprintf(stderr, "[pssr-base] exact SELF %s, %zu reconstruction sites, %s\n",
+	             GtaLiveRender::kSelfSha256, kChecks.size(), native ? "HLX HDR" : "capture only");
+	return true;
 }
 
 } // namespace Loader::GtaPssr

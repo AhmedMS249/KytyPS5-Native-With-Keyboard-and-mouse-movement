@@ -10,9 +10,9 @@
 namespace Loader::GtaPssr {
 
 constexpr uint32_t kSoc = 0xe0e7650, kPool = 0xe3d1f20, kSize = 0x62e6bc5;
-constexpr uint64_t kMiB = 1u << 20;
+constexpr uint64_t kMiB    = 1u << 20;
 constexpr uint64_t kBudget = 12800 * kMiB; // existing base GTA launcher plan
-constexpr uint64_t kBlock = 2 * kMiB;
+constexpr uint64_t kBlock  = 2 * kMiB;
 constexpr uint32_t kShared = 123, kContext = 32;
 
 // Each is a cmp byte [rip + disp32],1 on the cached SoC, immediately
@@ -21,46 +21,51 @@ constexpr uint32_t kShared = 123, kContext = 32;
 constexpr std::array<uint32_t, 22> kChecks {
     0x62e5ef3, 0x62e5f8b, 0x62e6768, 0x62e6c96, // support, init, release, dispatch
     0x2993530, 0x2afc165, 0x64b09ca, 0x64b103e, // mode getter, sizes, reset, startup
-    0xf3445, 0xf3488, 0xf6e22, 0xf6e71, 0xf7012, 0xf7053, 0xfb9c7,
-    0x356283, 0x14960f0, 0x14997a4, 0x3858248, 0x385829c, 0x38583da, 0x642b77a
-};
+    0xf3445,   0xf3488,   0xf6e22,   0xf6e71,   0xf7012,   0xf7053,   0xfb9c7,
+    0x356283,  0x14960f0, 0x14997a4, 0x3858248, 0x385829c, 0x38583da, 0x642b77a};
 inline bool Matches(const uint8_t* p, uint32_t rva) {
-    int32_t disp;
-    std::memcpy(&disp, p + 2, sizeof(disp));
-    return p[0] == 0x80 && p[1] == 0x3d && p[6] == 1 && int64_t(rva) + 7 + disp == kSoc;
+	int32_t disp;
+	std::memcpy(&disp, p + 2, sizeof(disp));
+	return p[0] == 0x80 && p[1] == 0x3d && p[6] == 1 && int64_t(rva) + 7 + disp == kSoc;
 }
 // Same Performance pin as tools/live-render-ab. Continue at the height
 // store and the original epilogue. The +0x60 post-size method is untouched.
-constexpr std::array<uint8_t, 13> kPin {0xc7,0x06,0x80,0x07,0,0,0xb8,0x38,0x04,0,0,0xeb,0x50};
+constexpr std::array<uint8_t, 13> kPin {0xc7, 0x06, 0x80, 0x07, 0,    0,   0xb8,
+                                        0x38, 0x04, 0,    0,    0xeb, 0x50};
 
 struct Renderer {
-    uint32_t soc, support, mode, render_w, render_h, post_w, post_h, display_w, display_h;
-    uint64_t pages;
-    bool Ready() const {
-        return !soc && (support & 0x10) && mode == 5 && render_w == 1920 && render_h == 1080 &&
-               post_w == 3840 && post_h == 2160 && display_w == post_w && display_h == post_h && pages == 0x2d80;
-    }
+	uint32_t soc, support, mode, render_w, render_h, post_w, post_h, display_w, display_h;
+	uint64_t pages;
+	bool     Ready() const {
+		return !soc && (support & 0x10) && mode == 5 && render_w == 1920 && render_h == 1080 &&
+		       post_w == 3840 && post_h == 2160 && display_w == post_w && display_h == post_h &&
+		       pages == 0x2d80;
+	}
 };
 enum class Stage { Initialize, Shared, Context, Dispatch, ReleaseContext, ReleaseShared };
 struct Session {
-    uintptr_t base;
-    bool (*check)(Stage, uint64_t, uint64_t);
+	uintptr_t base;
+	bool (*check)(Stage, uint64_t, uint64_t);
 };
 inline std::atomic<const Session*> active {};
-inline bool Enabled() { return active.load(std::memory_order_acquire) != nullptr; }
+inline bool                        Enabled() {
+	return active.load(std::memory_order_acquire) != nullptr;
+}
 inline bool Check(Stage stage, uint64_t addr = 0, uint64_t bytes = 0) {
-    const auto* session = active.load(std::memory_order_acquire);
-    return session && session->check(stage, addr, bytes);
+	const auto* session = active.load(std::memory_order_acquire);
+	return session && session->check(stage, addr, bytes);
 }
 
-template<class Block>
+template <class Block>
 bool Contiguous(const Block* blocks, uint64_t count, uint64_t expected) {
-    if (!blocks || !expected || expected > kBudget / kBlock || count != expected ||
-        blocks[0].offset % kBlock || blocks[0].offset > kBudget - count * kBlock) return false;
-    for (uint64_t i = 0; i < count; ++i) {
-        if (blocks[i].offset != blocks[0].offset + i * kBlock || blocks[i].size != kBlock) return false;
-    }
-    return true;
+	if (!blocks || !expected || expected > kBudget / kBlock || count != expected ||
+	    blocks[0].offset % kBlock || blocks[0].offset > kBudget - count * kBlock)
+		return false;
+	for (uint64_t i = 0; i < count; ++i) {
+		if (blocks[i].offset != blocks[0].offset + i * kBlock || blocks[i].size != kBlock)
+			return false;
+	}
+	return true;
 }
 
 } // namespace Loader::GtaPssr

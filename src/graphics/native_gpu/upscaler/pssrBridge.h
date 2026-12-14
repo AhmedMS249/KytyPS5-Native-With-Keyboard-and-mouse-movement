@@ -132,6 +132,16 @@ inline bool GtaMfsr2(const Pssr::Request& r, const Pssr::Extension& e) {
 	return true;
 }
 
+inline bool MatchProjection(const Pssr::Request& r, const Pssr::Extension& e, const float* p,
+                            Temporal::CameraPlanes* camera) {
+	return (e.present & Pssr::kHasDepthRange) && (r.flags & Pssr::kReverseDepth) &&
+	       Temporal::ExtractReversedZCamera(p, r.width, r.height, camera) && !camera->infinite &&
+	       std::abs(camera->near_plane - e.depth_range[0]) < camera->near_plane * 1e-4f &&
+	       std::abs(camera->far_plane - e.depth_range[1]) < camera->far_plane * 1e-4f &&
+	       std::abs(p[8] * (-0.5f * r.width) - r.jitter[0]) < 0.0001f &&
+	       std::abs(p[9] * (0.5f * r.height) - r.jitter[1]) < 0.0001f;
+}
+
 inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension* ext, bool compute_ring, bool cond_exec,
                       bool barrier, const Limits& lim = {}, bool base = false) {
 	Verdict v;
@@ -212,7 +222,8 @@ inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const 
 }
 
 inline uint32_t HlxFlags(const Pssr::Request& r) {
-	// No exposure texture on this wire. Preserve the supplied pre-exposure
+	// Explicit KHL2 exposure is mutually exclusive with automatic exposure.
+	// Preserve the supplied pre-exposure
 	// separately and request auto exposure only when the title requested it.
 	return Temporal::kDynamic | Temporal::kHdr | Temporal::kInverted |
 	       ((r.flags & Pssr::kAutoExposure) ? Temporal::kAutoExposure : 0u);

@@ -32,14 +32,15 @@ struct Layout {
 		// masks, early submission, arbitrary strides or aliased regions.
 		constexpr uint32_t fmt[] = {71, 22, 29, 1, 1, 71, 22};
 		constexpr uint32_t bpp[] = {8, 4, 4, 1, 1, 8, 4};
-		uint64_t at = 0;
+		uint64_t           at    = 0;
 		for (unsigned i = 0; i < 7; ++i) {
-			const auto& t = At(i);
-			const uint32_t w = i < 3 ? 1920 : i == 5 ? 3840 : 1;
-			const uint32_t h = i < 3 ? 1080 : i == 5 ? 2160 : 1;
+			const auto&    t     = At(i);
+			const uint32_t w     = i < 3 ? 1920 : i == 5 ? 3840 : 1;
+			const uint32_t h     = i < 3 ? 1080 : i == 5 ? 2160 : 1;
 			const uint32_t pitch = ((w * bpp[i] + 255u) & ~255u) / bpp[i];
-			if (t.w != w || t.h != h || t.format != fmt[i] || t.bpp != bpp[i] ||
-			    t.pitch != pitch || t.offset != at || t.pad) return false;
+			if (t.w != w || t.h != h || t.format != fmt[i] || t.bpp != bpp[i] || t.pitch != pitch ||
+			    t.offset != at || t.pad)
+				return false;
 			at = (at + pitch * h * bpp[i] + 65535) & ~uint64_t(65535);
 		}
 		return total == at;

@@ -126,6 +126,25 @@ void TestCapturedViews() {
 	p.e.present |= Pssr::kHasDepthRange;
 	p.e.depth_range[0] = 0.15f;
 	p.e.depth_range[1] = 10000;
+	// Captured scene projection independently pins the two planes and
+	// pixel jitter. This fixture never enters a guest command buffer.
+	float proj[16] {};
+	proj[5] = 6.249f;
+	proj[0] = proj[5] * 9 / 16;
+	proj[8] = 0.09375f / 960;
+	proj[9] = -0.0185185671f / 540;
+	proj[10] = 0.15f / (10000 - 0.15f);
+	proj[11] = -1;
+	proj[14] = proj[10] * 10000;
+	p.r.jitter[0] = -0.09375f;
+	p.r.jitter[1] = -0.0185185671f;
+	NativeUpscaler::Temporal::CameraPlanes camera;
+	Check(MatchProjection(p.r, p.e, proj, &camera), "same scene camera and jitter");
+	proj[8] *= -1;
+	Check(!MatchProjection(p.r, p.e, proj, &camera), "jitter sign mismatch");
+	proj[8] *= -1;
+	proj[10] *= 2;
+	Check(!MatchProjection(p.r, p.e, proj, &camera), "reject different range");
 	auto base = [&] { return Assess(true, p.r, &p.e, false, false, true, {}, true); };
 	Check(!AssessGpu(p).LinearReady(), "new output forbidden without session");
 	Check(base().TemporalReady() && HlxContract(p.r, p.e, base()), "title mfsr2 descriptors");

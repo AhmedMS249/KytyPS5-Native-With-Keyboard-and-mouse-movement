@@ -460,7 +460,10 @@ constexpr uint64_t kCodeGlintTaa = 0x20400; // pre-bloom ranked clamp and exposu
 constexpr uint64_t kPssrTables  = 0x21000; // KYTY_NATIVE_PSSR=linear: scale4_a0 tables, a ring of kPssrTableCount
 constexpr uint32_t kPssrTableCount = 32;    // (128 bytes each; the translator runs at most a few frames ahead)
 constexpr uint64_t kControlSize = 0x22000;
-constexpr uint64_t kSampleStride = 8192; // per slot, six 8x8 float4 planes plus tables
+// Six typed 8x8 planes, tables, two timestamps and a sparse luma plane.
+constexpr uint64_t kSampleStride = 16384;
+constexpr uint32_t kLumaW = 60, kLumaH = 33;
+static_assert(8192 + kLumaW * kLumaH * sizeof(float) <= kSampleStride);
 bool PssrExposure() {
 	static const bool requested = [] {
 		const auto* opt = std::getenv("KYTY_PSSR_EXPOSURE");
@@ -2048,14 +2051,13 @@ struct CalPlanes {
 };
 std::array<CalPlanes, kFgSets> g_cal_planes {}; // (g_fg.mutex)
 // One cal_luma.s dispatch: `t`'s luminance at the centre of each `factor` block into the plane at `off` (w x h).
-void EmitCalLuma(const ShaderTextureResource& t, uint64_t table_off, uint64_t off, uint32_t w, uint32_t h, uint32_t factor,
-                 bool compute_ring, std::vector<uint32_t>& ib) {
+void EmitLumaPlane(const ShaderTextureResource& t, uint64_t table_off, uint64_t base, uint32_t pitch, uint32_t rows,
+                   uint32_t w, uint32_t h, uint32_t factor, bool compute_ring, std::vector<uint32_t>& ib) {
 	auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table_off);
 	for (unsigned i = 0; i < 8; i++) p[i] = t.fields[i];
-	const uint64_t base = g_fg.buf.va + off;
 	p[8]  = static_cast<uint32_t>(base);
 	p[9]  = (static_cast<uint32_t>(base >> 32u) & 0xffffu) | (4u << 16u); // STRIDE 4
-	p[10] = g_fg.pitch * g_fg.cap_h;                                        // NUM_RECORDS
+	p[10] = pitch * rows;                                        // NUM_RECORDS
 	p[11] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (22u << 12u) | (1u << 24u);
 	const uint64_t code = g_dev.control.va + kCodeCalLuma, tva = g_dev.control.va + table_off;
 	const uint32_t rsrc1 = ((16u / 4u) - 1u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u);
@@ -2064,12 +2066,16 @@ void EmitCalLuma(const ShaderTextureResource& t, uint64_t table_off, uint64_t of
 	SetSh(ib, 0x212u, {rsrc1, rsrc2});
 	SetSh(ib, 0x228u, {0u});
 	SetSh(ib, 0x204u, {0u, 0u, 0u, 64u, 1u, 1u});
-	SetSh(ib, 0x240u, {static_cast<uint32_t>(tva), static_cast<uint32_t>(tva >> 32u), w, h, g_fg.pitch, factor});
+	SetSh(ib, 0x240u, {static_cast<uint32_t>(tva), static_cast<uint32_t>(tva >> 32u), w, h, pitch, factor});
 	ib.push_back(Pkt3(0x15, 4, compute_ring)); // DISPATCH_DIRECT
 	ib.push_back((w + 7u) / 8u);
 	ib.push_back((h + 7u) / 8u);
 	ib.push_back(1u);
 	ib.push_back(1u | (1u << 2u) | (1u << 6u));
+}
+void EmitCalLuma(const ShaderTextureResource& t, uint64_t table_off, uint64_t off, uint32_t w, uint32_t h, uint32_t factor,
+                 bool compute_ring, std::vector<uint32_t>& ib) {
+	EmitLumaPlane(t, table_off, g_fg.buf.va + off, g_fg.pitch, g_fg.cap_h, w, h, factor, compute_ring, ib);
 }
 // Returns true only if this dispatch also writes both HLX inputs.
 bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std::vector<uint32_t>& ib,
@@ -6249,6 +6255,9 @@ struct PssrState {
 	std::mutex              m;
 	PssrBridge::LogGate     gate;
 	bool                    ready = false;
+	uint64_t                pending_reader = 0;
+	ShaderTextureResource   expected {};
+	float                   projection[16] {};
 	Temporal::History       history;
 	uint32_t                context_generation = 0;
 	uint64_t                seen = 0, linear = 0, refused = 0, table = 0;
@@ -6296,11 +6305,24 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	SetField<float>(*s, 0x710, g_pssr.history.FrameMs(next.time));
 	SetField<float>(*s, 0x714, r.pre_exposure);
 	SetField<uint8_t>(*s, 0x718, reset);
-	// The Request does not carry projection planes. Do not interpret
-	// depth_range as metres. Use the profile defaults in reversed order.
-	SetField<float>(*s, 0x71c, Prof().taa_far);
-	SetField<float>(*s, 0x720, Prof().taa_near);
-	SetField<float>(*s, 0x724, Prof().taa_fov);
+	// Only the measured GTA scene handoff establishes the meaning of
+	// these two floats. Require matching jitter as well as both planes.
+	float near_plane = Prof().taa_far, far_plane = Prof().taa_near, fov = Prof().taa_fov;
+	if (Loader::GtaPssr::Enabled()) {
+		const auto* p = g_pssr.projection;
+		Temporal::CameraPlanes camera;
+		s->live_camera = PssrBridge::MatchProjection(r, e, p, &camera);
+		if (s->live_camera) {
+			near_plane = e.depth_range[1]; // reversed finite Z
+			far_plane = e.depth_range[0];
+			fov = camera.fov_y;
+		}
+		LogJson(R"({"event":"pssr_projection","source":%u,"matched":%d,"jitter":[%.8g,%.8g],"range":[%.8g,%.8g],"fov":%.8g})",
+		        e.dispatch_id, s->live_camera, -960 * p[8], 540 * p[9], camera.near_plane, camera.far_plane, camera.fov_y);
+	}
+	SetField<float>(*s, 0x71c, near_plane);
+	SetField<float>(*s, 0x720, far_plane);
+	SetField<float>(*s, 0x724, fov);
 	SetField<float>(*s, 0x728, 1.0f);
 	SetField<float>(*s, 0x72c, 1.0f);
 	if (!DeviceReady(*s)) return "starting";
@@ -6330,6 +6352,9 @@ void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx)
 	};
 	sample(3, PssrBridge::Tex(r.exposure), 1);
 	if (!PssrSamples()) return;
+	// Sample the scene every 32 pixels. A corner alone misses bright content.
+	EmitLumaPlane(PssrBridge::Tex(r.input), base + 6528, g_dev.control.va + base + 8192, kLumaW, kLumaH,
+	              kLumaW, kLumaH, 32, false, out->before);
 	sample(0, PssrBridge::Tex(r.input), 8);
 	sample(1, PssrBridge::Tex(r.depth), 8);
 	sample(2, PssrBridge::Tex(r.motion), 8);
@@ -6366,10 +6391,22 @@ void ReadPssrSamples(uint64_t id, bool hlx) {
 		}
 	}
 	const auto* x = planes[3][0];
+	std::array<float, kLumaW * kLumaH> luma {};
+	std::memcpy(luma.data(), g_dev.control.cpu + kControlSize + slot * kSampleStride + 8192, sizeof(luma));
+	float scene_peak = 0;
+	for (float v: luma) if (std::isfinite(v)) scene_peak = std::max(scene_peak, v);
+	// Emit valid JSON even for invalid first-frame pixels.
+	for (const auto& plane: planes)
+		for (const auto& pixel: plane)
+			for (const auto channel: pixel)
+				if (!std::isfinite(channel)) {
+					LogJson(R"({"event":"pssr_invalid_sample","id":%llu})", (unsigned long long)id);
+					return;
+				}
 	LogJson(R"({"event":"pssr_samples","id":%llu,"unpack":%d,"rgb_matches":%u,"nonzero":%u,)"
-	        R"("color":[%.9g,%.9g,%.9g],"peak":%.9g,"depth":%.9g,"motion":[%.9g,%.9g],)"
+	        R"("scene_peak":%.9g,"color":[%.9g,%.9g,%.9g],"peak":%.9g,"depth":%.9g,"motion":[%.9g,%.9g],)"
 	        R"("exposure":[%.9g,%.9g,%.9g,%.9g],"guest":[%.9g,%.9g,%.9g]})",
-	        (unsigned long long)id, unpack, equal, values, planes[0][0][0], planes[0][0][1], planes[0][0][2], peak,
+	        (unsigned long long)id, unpack, equal, values, scene_peak, planes[0][0][0], planes[0][0][1], planes[0][0][2], peak,
 	        planes[1][0][0], planes[2][0][0], planes[2][0][1], x[0], x[1], x[2], x[3],
 	        planes[4][0][0], planes[4][0][1], planes[4][0][2]);
 }
@@ -6386,6 +6423,41 @@ std::string PssrDescribe(const uint32_t (&words)[8]) {
 	return b;
 }
 } // namespace
+
+uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x) {
+	if (table < 0x10000 || !Loader::GtaPssr::Enabled()) return 0;
+	if (groups_x == 240) {
+		// Captured scene CS reads a pointer at user data pair 2 + 0xd0.
+		// The projection at dword 16 belongs to this frame's scene.
+		if (CodeHash64(shader) != 0x9de67a7435960e6aull) return 0;
+		uint64_t base = 0;
+		float projection[16] {};
+		if (TryRead(table + 0xd0, &base, 8) != 8 || base < 0x10000 || base > 0x7fffffffff80ull ||
+		    TryRead(base + 64, projection, sizeof(projection)) != sizeof(projection)) return 0;
+		std::lock_guard lock(g_pssr.m);
+		std::memcpy(g_pssr.projection, projection, sizeof(projection));
+		return 0;
+	}
+	if (!PssrSamples() || groups_x != 60 || CodeHash64(shader) != 0xd4ef2e03d45f2260ull) return 0;
+	// This CS loads s8:23 at [s2:3], then image_sample_lz RGB through
+	// s16:23. Read exactly its second T#, before the table can be reused.
+	ShaderTextureResource view {};
+	if (TryRead(table + 32, view.fields, 32) != 32) return 0;
+	std::lock_guard lock(g_pssr.m);
+	const auto& t = g_pssr.expected;
+	if (!g_pssr.pending_reader || t.Base40() != view.Base40() || t.Format() != view.Format() ||
+	    t.TileMode() != view.TileMode() || view.MetaCompress() || !PssrBridge::RgbInOrder(view) ||
+	    view.Width5() != 3839 || view.Height5() != 2159 || !Temporal::SingleView(view, 3840, 2160)) return 0;
+	const uint64_t id = g_pssr.pending_reader;
+	g_pssr.pending_reader = 0;
+	LogJson(R"({"event":"pssr_consumer","id":%llu,"hash":"0xd4ef2e03d45f2260","grid":[60,34,1],"output":"0x%llx","ud":2,"word":8})",
+	        (unsigned long long)id, (unsigned long long)view.Base40());
+	return id;
+}
+
+void PssrConsumerComplete(uint64_t id, bool reached) {
+	LogJson(R"({"event":"pssr_consumer_eop","id":%llu,"reached":%d})", (unsigned long long)id, reached);
+}
 
 // Do not allocate KFD memory on the translation thread. The staging
 // textures and helper are still created asynchronously on a valid packet.
@@ -6408,6 +6480,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	const bool temporal = mode == PssrBridge::Mode::HlxHdr;
 	std::lock_guard lock(g_pssr.m);
 	const uint64_t  seq = ++g_pssr.seen;
+	g_pssr.pending_reader = 0;
 	if (mode != PssrBridge::Mode::Off && parsed) {
 		if (r.width != g_pssr.w || r.height != g_pssr.h) {
 			g_pssr.w = r.width;
@@ -6465,7 +6538,10 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		if (temporal) std::fprintf(stderr, "[native PSSR] no safe output for packet %llu (%s)\n",
 		                           static_cast<unsigned long long>(seq), reason);
 	}
+	std::memset(g_pssr.projection, 0, sizeof(g_pssr.projection));
 	if (Loader::GtaPssr::Enabled() && (hlx || linear)) {
+		g_pssr.pending_reader = out->retire_id;
+		g_pssr.expected = PssrBridge::Tex(r.output);
 		if ((PssrSamples() || (hlx && PssrExposure())) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
 		out->dispatch_id = e.dispatch_id;
 		out->output_va = PssrBridge::Tex(r.output).Base40();
@@ -8402,6 +8478,8 @@ bool TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary*, uin
 	return false;
 }
 void PreparePssr() {}
+uint64_t ObservePssrPass(uint64_t, uint64_t, uint32_t) { return 0; }
+void PssrConsumerComplete(uint64_t, bool) {}
 bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary*) {
 	return false;
 }
