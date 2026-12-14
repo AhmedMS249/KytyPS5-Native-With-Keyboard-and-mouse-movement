@@ -1,3 +1,4 @@
+#include "graphics/native_gpu/upscaler/pssrLive.h"
 #include "common/quietPlay.h"
 #include "diagnostics/criticalPath.h"
 #include "common/assert.h"
@@ -1131,6 +1132,9 @@ Swapchain::Status Swapchain::Present(const Presenter::Frame* source) {
 		if (trace) before = cp::Now();
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 		if (trace) after = cp::Now();
+	}
+	if (source && !source->blank && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {
+		NativeUpscaler::PssrLive::Presented(source->fg_generated ? source->fg_parent : source->fg_boundary, source->fg_generated);
 	}
 	if (trace && source && !source->blank) {
 		trace->Put(cp::Event::Present, source->fg_generated ? source->fg_parent : source->fg_boundary,

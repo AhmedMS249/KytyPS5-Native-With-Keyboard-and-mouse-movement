@@ -1,3 +1,4 @@
+#include "graphics/native_gpu/upscaler/pssrLive.h"
 #include "graphics/presentation/gameMenu.h"
 
 #include "common/emulatorConfig.h"
@@ -249,6 +250,19 @@ NativeUpscaler::UpscalerKind NextUpscaler(int from, int step, bool live) {
 }
 void StepUpscaling(int item, int step) {
     using namespace NativeUpscaler;
+    if (auto view = PssrLive::Status(); view.enabled) {
+        if (!view.ready) return;
+        auto next = view.choice;
+        if (item == UpItemRender) {
+            constexpr uint32_t heights[] = {1080, 1296, 1440};
+            const unsigned i = next.height == 1080 ? 0 : next.height == 1296 ? 1 : 2;
+            next.height = heights[(i + (step < 0 ? 2 : 1)) % 3];
+        } else if (item == UpItemUpscaler) next.dlss = !next.dlss;
+        else if (item == UpItemFrameGen) next.fg = !next.fg;
+        else return;
+        if (PssrLive::Request(next)) g_revision.fetch_add(1, std::memory_order_acq_rel);
+        return;
+    }
     if (item == UpItemRender) {
         // Session-only, like the live upscaler: only the title's supported presets, never persisted.
         if (LiveRenderAvailable() && LiveSwitchPending() < 0) {
@@ -915,7 +929,20 @@ void DrawGameMenu(vk::Extent2D extent) {
     } else if (state.page == Page::Upscaling) {
         using namespace NativeUpscaler;
         ImGui::TextUnformatted("Upscaling");
-        if (!TitleSupported()) {
+        if (auto view = PssrLive::Status(); view.enabled) {
+            const auto c = view.choice;
+            row(UpItemUpscaler, "Upscaler", c.dlss ? "HLX DLSS Model E (D3D12)" : "HLX FSR 4 (Vulkan, title exposure)");
+            row(UpItemRender, "Render resolution", c.height == 1080 ? "Performance  1920 x 1080" :
+                c.height == 1296 ? "Balanced  2304 x 1296" : "Quality  2560 x 1440");
+            row(UpItemFrameGen, "Frame generation", c.fg ? "FSR 3 fixed 2x" : "Off");
+            row(UpItemBack, "Back", nullptr);
+            ImGui::PushFont(nullptr, 16.0f * scale);
+            ImGui::TextWrapped("Native PSSR to 3840 x 2160. The 728 MiB pool limits tested presets to 1440p.");
+            ImGui::TextWrapped("%s", view.message);
+            ImGui::TextWrapped("%s", view.ready ? "Left / Right changes the selection live." :
+                               "Rows show the last confirmed settings. Changes are locked.");
+            ImGui::PopFont();
+        } else if (!TitleSupported()) {
             ImGui::PushFont(nullptr, 16.0f * scale);
             ImGui::TextWrapped("%s", Status().c_str());
             ImGui::PopFont();

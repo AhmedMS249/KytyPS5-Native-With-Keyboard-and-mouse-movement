@@ -1,0 +1,142 @@
+#pragma once
+
+// One transaction per selective mode-5 session. The translator calls Step
+// at real mfsr2 boundaries. UI requests can only change the pending choice.
+#include <cstdint>
+
+namespace NativeUpscaler::PssrLive {
+struct Choice {
+	uint32_t height = 1080;
+	bool dlss = true, fg = false;
+	bool operator==(const Choice&) const = default;
+};
+enum class Phase { Boot, Idle, DrainFg, DrainHelper, Resize, Start, Verify, Failed };
+enum class Action { Frame, Spatial, StopFg, Retire, Resize, Start, StartFg, Commit, Rollback, Failed };
+inline const char* ActionName(Action a) {
+	constexpr const char* names[] = {"frame", "spatial", "stop_fg", "retire", "resize", "start", "start_fg", "commit", "rollback", "failed"};
+	return names[unsigned(a)];
+}
+struct Input {
+	double now;
+	uint32_t height; // from the actual packet
+	bool title_ready, fg_idle, fg_on, fg_failed;
+	bool stopped, healthy, start_failed, quarantine;
+	int resize_reply; // 0 pending, 1 engine acknowledged, -1 rejected, -2 unsafe timeout
+	bool helper_ready;
+	uint64_t last_id, pairs;
+};
+struct Transaction {
+	Choice committed, target;
+	Phase phase = Phase::Boot;
+	bool rollback = false, change_helper = false;
+	double deadline = 0;
+	uint64_t after = 0, pairs_at = 0, previous = 0;
+	unsigned verified = 0;
+	const char* reason = "";
+
+	bool Pending() const { return phase != Phase::Idle && phase != Phase::Failed && phase != Phase::Boot; }
+	bool Request(Choice next) {
+		if (phase != Phase::Idle || next == committed ||
+		    !(next.height == 1080 || next.height == 1296 || next.height == 1440)) return false;
+		change_helper = next.height != committed.height || next.dlss != committed.dlss;
+		target = next;
+		reason = "";
+		rollback = false;
+		phase = Phase::DrainFg;
+		deadline = 0;
+		return true;
+	}
+	// The output tracker and the title consumer have both completed this exact ID.
+	void Observe(uint64_t id, Choice frame, bool valid) {
+		if ((phase != Phase::Boot && phase != Phase::Verify) || id <= after || id <= previous) return;
+		if (id != previous + 1) verified = 0;
+		previous = id;
+		verified = valid && frame == target ? verified + 1 : 0;
+	}
+	Action Fail(const char* why, bool unsafe = false) {
+		reason = why;
+		if (unsafe || rollback || phase == Phase::Boot || phase == Phase::Idle) {
+			phase = Phase::Failed;
+			return Action::Failed;
+		}
+		target = committed;
+		rollback = true;
+		phase = Phase::DrainFg;
+		deadline = 0;
+		return Action::Rollback;
+	}
+	void Verify(const Input& in) {
+		phase = Phase::Verify;
+		verified = 0;
+		after = in.last_id;
+		pairs_at = in.pairs;
+		deadline = in.now + 12;
+	}
+	Action Step(const Input& in) {
+		if (phase == Phase::Failed) return Action::Frame;
+		if (in.quarantine) return Fail("GPU retirement unconfirmed. Resources retained.", true);
+		switch (phase) {
+		case Phase::Boot:
+		case Phase::Verify:
+			if (in.start_failed || !in.healthy) return Fail("Helix helper failed.");
+			if (in.fg_failed && target.fg) return Fail("Frame generation initialization failed.");
+			if (deadline && in.now > deadline) return Fail("Timed out verifying temporal output or presents.");
+			if (verified < 3 || (target.fg && in.pairs < pairs_at + 3)) return Action::Frame;
+			if (!in.title_ready || in.height != target.height || !in.helper_ready) return Action::Frame;
+			committed = target;
+			phase = Phase::Idle;
+			return Action::Commit;
+		case Phase::Idle:
+			if (!in.healthy || in.start_failed) return Fail("Helix stopped. Spatial output active.");
+			return Action::Frame;
+		case Phase::DrainFg:
+			if (!deadline) deadline = in.now + 10;
+			if (in.now > deadline) return Fail("Frame generation did not drain safely.", true);
+			if (in.fg_on) return Action::StopFg;
+			if (!in.fg_idle) return Action::Frame;
+			if (!change_helper) {
+				Verify(in);
+				return target.fg ? Action::StartFg : Action::Frame;
+			}
+			phase = Phase::DrainHelper;
+			deadline = in.now + 12;
+			return Action::Retire;
+		case Phase::DrainHelper:
+			if (in.now > deadline) return Fail("Old helper still owns GPU work.", true);
+			if (!in.stopped) return Action::Spatial;
+			if (in.height != target.height) {
+				if (!in.title_ready) return Fail("Renderer or pool not ready.");
+				phase = Phase::Resize;
+				deadline = in.now + 10;
+				return Action::Resize;
+			}
+			break;
+		case Phase::Resize:
+			if (in.resize_reply == -2 || (in.now > deadline && !in.resize_reply))
+				return Fail("Title reset not acknowledged. No second reset issued.", true);
+			if (in.resize_reply < 0) return Fail("Title refused the requested resolution.");
+			if (!in.resize_reply || in.height != target.height || !in.title_ready)
+				return in.now > deadline ? Fail("New title descriptors did not match.") : Action::Spatial;
+			break;
+		case Phase::Start:
+			if (in.start_failed || !in.healthy) return Fail("Selected helper failed to start.");
+			if (in.now > deadline) return Fail("No new-size temporal output.");
+			if (!in.helper_ready || in.height != target.height) return Action::Frame;
+			Verify(in);
+			return target.fg ? Action::StartFg : Action::Frame;
+		case Phase::Failed: break;
+		}
+		phase = Phase::Start;
+		deadline = in.now + 28;
+		return Action::Start;
+	}
+};
+struct View {
+	Choice choice;
+	bool enabled, ready;
+	const char* message;
+};
+View Status();
+bool Request(Choice next);
+void Presented(uint64_t id, bool generated);
+} // namespace NativeUpscaler::PssrLive

@@ -24,6 +24,7 @@ def close(a, b):
 def verify(root, save=None):
     records = defaultdict(dict)
     counts = Counter()
+    helper_logs = set()
 
     def index(kind, key, event):
         if key in records[kind]:
@@ -49,7 +50,13 @@ def verify(root, save=None):
             kind = e['event']
             counts[kind] += 1
             if kind == 'hlx_spawn':
-                with (root / 'data/upscalers/logs' / Path(e['log']).name).open(errors='replace') as log:
+                # Live helpers append to the same PID log. Read each file once,
+                # retaining the strict duplicate-ID check within and across files.
+                path = root / 'data/upscalers/logs' / Path(e['log']).name
+                if path in helper_logs:
+                    continue
+                helper_logs.add(path)
+                with path.open(errors='replace') as log:
                     for s in log:
                         if s.startswith('HLX_FFX id='):
                             data = dict(x.split('=', 1) for x in s.split()[1:] if '=' in x)

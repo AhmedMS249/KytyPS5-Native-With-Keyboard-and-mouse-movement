@@ -1,3 +1,4 @@
+#include "graphics/native_gpu/upscaler/pssrLive.h"
 #include "common/quietPlay.h"
 #include "common/threads.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -467,6 +468,7 @@ constexpr uint64_t kSampleStride = 16384;
 constexpr uint32_t kLumaW = 60, kLumaH = 33;
 static_assert(8192 + kLumaW * kLumaH * sizeof(float) <= kSampleStride);
 bool PssrExposure() {
+	if (Loader::GtaPssr::Live()) return g_upscaler.load() == int(UpscalerKind::Hlx);
 	static const bool requested = [] {
 		const auto* opt = std::getenv("KYTY_PSSR_EXPOSURE");
 		return opt && std::strcmp(opt, "khl2") == 0;
@@ -480,6 +482,7 @@ bool PssrAutoExposureFallback() {
 	}();
 	return requested && Loader::GtaPssr::Enabled() && !PssrExposure();
 }
+bool PssrVerify() { return Loader::GtaPssr::Live(); }
 bool PssrSamples() {
 	static const bool requested = [] {
 		const auto* opt = std::getenv("KYTY_PSSR_TRACE");
@@ -906,6 +909,7 @@ std::string SpawnHlxServer(UpscalerKind backend) {
 	std::vector<std::string> env;
 	for (char** e = environ; *e != nullptr; e++) {
 		const std::string_view entry = *e;
+		if (Loader::GtaPssr::Live() && (entry.starts_with("KYTY_HLX_BACKEND=") || entry.starts_with("KYTYPS5_HLX_BACKEND="))) continue;
 		if (full && entry.starts_with("KYTY_HLX_VK_DLL=")) {
 			continue;
 		}
@@ -934,7 +938,9 @@ std::string SpawnHlxServer(UpscalerKind backend) {
 	const char* backend_key = backend == UpscalerKind::HlxDlss ? "hlx_dlss_e" : "hlx_fsr4";
 	env.emplace_back(std::string("KYTY_UPSCALER=") + backend_key);
 	LogJson("{\"event\":\"hlx_spawn_backend\",\"backend\":\"%s\"}", backend_key);
-	std::string        exe  = h + "/helper/hlx_server.exe.so";
+	const bool separate = Loader::GtaPssr::Live();
+	if (separate) env.emplace_back(backend == UpscalerKind::Hlx ? "KYTY_HLX_BACKEND=vulkan" : "KYTY_HLX_BACKEND=d3d12");
+	std::string exe = h + (separate && backend == UpscalerKind::Hlx ? "/helper-khl2/hlx_server.exe.so" : "/helper/hlx_server.exe.so");
 	std::string dlss = "Z:" + h + "/dlls/hlx-dlss/helixsr.dll", ngx = "Z:" + h + "/logs/ngx";
 	for (char& c: dlss) {
 		if (c == '/') c = '\\';
@@ -958,7 +964,7 @@ std::string SpawnHlxServer(UpscalerKind backend) {
 	                            : h + "/logs/hlx_server-" + std::to_string(getpid()) + ".log";
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
-	posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | (separate ? O_APPEND : O_TRUNC), 0644);
 	posix_spawn_file_actions_adddup2(&fa, 1, 2);
 	pid_t      pid = 0;
 	LogJson("{\"event\":\"hlx_startup\",\"phase\":\"spawn\"}");
@@ -1033,7 +1039,7 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 	addr.sun_family = AF_UNIX;
 	std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
 	bool ok = false;
-	for (int i = 0; i < 400 && !ok; i++) { // the server may still be starting (Wine, vkd3d, HLX context)
+	for (int i = 0, limit = Loader::GtaPssr::Live() ? 100 : 400; i < limit && !ok; i++) { // the server may still be starting (Wine, vkd3d, HLX context)
 		ok = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
 		if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
@@ -1041,7 +1047,7 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 		close(s);
 		return false;
 	}
-	timeval startup_timeout {40, 0}; // layout and initial network creation can build cold pipelines
+	timeval startup_timeout {Loader::GtaPssr::Live() ? 12 : 40, 0}; // layout and initial network creation can build cold pipelines
 	if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &startup_timeout, sizeof(startup_timeout)) != 0) {
 		close(s);
 		return false;
@@ -1150,7 +1156,7 @@ bool EnsureControl() {
 		return true;
 	}
 	KfdBuffer control;
-	if (!control.Create(kControlSize + ((PssrExposure() || PssrSamples()) ? kSlots * kSampleStride : 0), true)) {
+	if (!control.Create(kControlSize + ((PssrExposure() || PssrSamples() || PssrVerify()) ? kSlots * kSampleStride : 0), true)) {
 		LogJson("{\"event\":\"error\",\"what\":\"control buffer\"}");
 		return false;
 	}
@@ -1809,6 +1815,7 @@ MemState ReadMemState(bool gpu) {
 // Live GTA FG lazily allocates fixed 1080p working buffers. Off drains the exact FG work and
 // releases private allocations outside the translator lock. Other titles keep their lifetime policy.
 bool LiveFrameGenOptIn() {
+	if (Loader::GtaPssr::Live()) return true;
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_FRAMEGEN_LIVE");
 		return v != nullptr && std::strcmp(v, "1") == 0 && VerifiedGtaGuideTitle();
@@ -1817,7 +1824,7 @@ bool LiveFrameGenOptIn() {
 }
 // Keep the verified 1080p interpolation size stable throughout a live GTA session.
 // Guide packing retains the actual render extent, jitter and motion scale; no Helix input changes.
-uint32_t LiveFgLines() { return 1080u; }
+uint32_t LiveFgLines() { return Loader::GtaPssr::Live() ? 720u : 1080u; }
 // Opt-in guide capacity for the lightweight-FG experiment. Leave other titles' defaults unchanged.
 uint32_t FgGuideLimit() {
     if (LiveFrameGenOptIn()) return LiveFgLines();
@@ -1833,7 +1840,7 @@ bool FgStrictHudless() {
         const char* v = std::getenv("KYTY_FRAMEGEN_REQUIRE_HUDLESS");
         return v != nullptr && v[0] == '1';
     }();
-    return on && Prof().taa_hl_rgba8;
+    return (on || Loader::GtaPssr::Live()) && Prof().taa_hl_rgba8;
 }
 uint32_t FgWorkingHeight() {
 	if (LiveFrameGenOptIn()) return LiveFgLines();
@@ -2890,32 +2897,7 @@ void TeardownHlx(bool failed_start = false) {
 		close(g_hlx);
 		g_hlx = -1;
 	}
-	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
-	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
-	// Drain all imports even if one fails. Never reuse a VA with an uncertain mapping.
-	std::erase_if(g_hlx_imports, [&](HlxImport& resource) {
-		if (resource.mapped) {
-			kfd_ioctl_unmap_memory_from_gpu_args um {};
-			um.handle = resource.handle;
-			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
-			um.n_devices = 1;
-			int rc;
-			do { rc = ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um); }
-			while (rc < 0 && errno == EINTR && um.n_success == 0);
-			if (um.n_success != 1) return false;
-			resource.mapped = false;
-		}
-		kfd_ioctl_free_memory_of_gpu_args fr {};
-		fr.handle = resource.handle;
-		int rc;
-		do { rc = ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr); } while (rc < 0 && errno == EINTR);
-		return rc == 0;
-	});
-	bool clean = g_hlx_imports.empty();
-	if (!clean) {
-		g_hlx_healthy.store(false);
-		std::fprintf(stderr, "[Helix] Failed to release %zu KFD imports. Restart required.\n", g_hlx_imports.size());
-	}
+	bool clean = true;
 	g_dev.region = {};
 	g_dev.staging_need = 0;
 	g_start_ok.store(false);
@@ -2971,6 +2953,32 @@ void TeardownHlx(bool failed_start = false) {
 			if (MonoSec() - t0 >= 5.0) clean = false;
 		}
 	}
+	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
+	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
+	// Drain all imports even if one fails. Never reuse a VA with an uncertain mapping.
+	if (clean) std::erase_if(g_hlx_imports, [&](HlxImport& resource) {
+		if (resource.mapped) {
+			kfd_ioctl_unmap_memory_from_gpu_args um {};
+			um.handle = resource.handle;
+			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
+			um.n_devices = 1;
+			int rc;
+			do { rc = ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um); }
+			while (rc < 0 && errno == EINTR && um.n_success == 0);
+			if (um.n_success != 1) return false;
+			resource.mapped = false;
+		}
+		kfd_ioctl_free_memory_of_gpu_args fr {};
+		fr.handle = resource.handle;
+		int rc;
+		do { rc = ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr); } while (rc < 0 && errno == EINTR);
+		return rc == 0;
+	});
+	clean = clean && g_hlx_imports.empty();
+	if (!clean) {
+		g_hlx_healthy.store(false);
+		std::fprintf(stderr, "[Helix] Failed to release %zu KFD imports. Restart required.\n", g_hlx_imports.size());
+	}
 	g_completed_composite_size.store(0);
 	g_last_hlx_ms.store(0);
 	g_hlx_backend.store(-1);
@@ -2997,7 +3005,7 @@ void MaybeRetireHlx() {
 			if (snap->gated) return;
 		}
 	}
-	if (MonoSec() - g_hlx_last_release.load() < 1.0) return;
+	if (!Loader::GtaPssr::Live() && MonoSec() - g_hlx_last_release.load() < 1.0) return;
 	TeardownHlx();
 }
 
@@ -3178,7 +3186,7 @@ void Worker() {
 			s = it->second;
 			g_inflight.erase(it);
 		}
-		if (s->fg_set >= 0) {
+		if (s->fg_set >= 0 && !(s->stage == kPssrStage && PssrVerify())) {
 			FgComplete(s->fg_set, w.reached);
 		}
 		if (!s->gated) {
@@ -6272,6 +6280,150 @@ bool Decide(Snapshot& s) {
 
 static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_ring, Boundary* out);
 
+namespace {
+using PssrLive::Choice;
+std::mutex g_pssr_live_mutex;
+PssrLive::Transaction g_native_tx;
+std::atomic<uint64_t> g_fg_pairs {};
+std::atomic<bool> g_pssr_quarantined {};
+uint64_t g_native_replies = 0;
+const char* g_live_note = "Waiting for native temporal output.";
+struct PssrProof {
+	uint64_t id;
+	Choice choice;
+	bool camera, rgb;
+	int guides;
+};
+std::array<PssrProof, kSlots> g_proof {}; // g_mutex
+bool NativeReady(uint32_t h) {
+	const auto& g = GtaLiveRender::g;
+	return g.max_h.load() == 1440 && g.engine_h.load() == h && g.engine_w.load() == h * 16 / 9 &&
+	       g.output_size.load() == ((3840u << 16) | 2160u) && g.request_h.load() == 0 &&
+	       (g.engine.load() == int(GtaLiveRender::Engine::Idle) || g.engine.load() == int(GtaLiveRender::Engine::Rejected));
+}
+bool SaveVerified(Choice c) {
+	const char* path = std::getenv("KYTY_MENU_SETTINGS");
+	if (!path || !*path) return false;
+	std::string tmp = std::string(path) + ".tmp.XXXXXX";
+	const int fd = mkstemp(tmp.data());
+	if (fd < 0) return false;
+	const int n = dprintf(fd, "{\"upscaler\":\"%s\",\"framegen\":\"%s\",\"upscale_preset\":\"%s\"}\n",
+	                      c.dlss ? "hlx_dlss_e" : "hlx_fsr4", c.fg ? "fsr3" : "off",
+	                      c.height == 1080 ? "performance" : c.height == 1296 ? "balanced" : "quality");
+	if (close(fd) == 0 && n > 0 && rename(tmp.c_str(), path) == 0) return true;
+	unlink(tmp.c_str());
+	return false;
+}
+// g_mutex serializes packet admission with both EOP callbacks. The worker
+// alone owns helper shutdown. Do not wait for Guest, Wine or GPU here.
+bool NativeTick(uint32_t height, uint64_t id) {
+	using namespace PssrLive;
+	std::lock_guard lock(g_pssr_live_mutex);
+	auto& tx = g_native_tx;
+	auto& g = GtaLiveRender::g;
+	const int st = g_dev.state.load(std::memory_order_acquire);
+	const int fg = g_fg.state.load();
+	const bool on = FrameGen() != FrameGenMode::Off;
+	if (tx.phase == Phase::Boot) tx.target = {height, g_upscaler.load() == int(UpscalerKind::HlxDlss), on};
+	const auto engine = GtaLiveRender::Engine(g.engine.load());
+	const int reply = g.replies.load() == g_native_replies ? 0 : engine == GtaLiveRender::Engine::TimedOut ? -2 :
+	                  engine == GtaLiveRender::Engine::Rejected ? -1 : engine == GtaLiveRender::Engine::Idle ? 1 : 0;
+	const bool retiring = g_hlx_retire.load();
+	const Input in {MonoSec(), height, NativeReady(height), !FgBusy(), on, fg == -1,
+	                (st == 0 || st == -1) && !retiring, g_hlx_healthy.load(), st == -1,
+	                st == -2 || fg == -2 || g_pssr_quarantined.load(), reply,
+	                st == 2 && !retiring && g_hlx.load() >= 0, id - 1, g_fg_pairs.load()};
+	const Phase before = tx.phase;
+	const Action a = tx.Step(in);
+	const auto target = tx.target;
+	if (a != Action::Frame && a != Action::Spatial) {
+		std::fprintf(stderr, "[pssr-live] id=%llu action=%s target=%s/%u/fg%u packet_h=%u pairs=%llu verified=%u rollback=%d reason=%s\n",
+		             (unsigned long long)id, ActionName(a), target.dlss ? "dlss" : "fsr4", target.height,
+		             unsigned(target.fg), height, (unsigned long long)in.pairs, tx.verified, tx.rollback, tx.reason);
+	}
+	switch (a) {
+	case Action::StopFg: SetFrameGen(FrameGenMode::Off); break;
+	case Action::StartFg: {
+		int failed = -1;
+		g_fg.state.compare_exchange_strong(failed, 0);
+		SetFrameGen(FrameGenMode::Fsr3);
+		break;
+	}
+	case Action::Retire:
+		if (st == 2) RequestHlxRetirement();
+		return false;
+	case Action::Resize:
+		g_native_replies = g.replies.load();
+		g.request_h.store(target.height, std::memory_order_release);
+		return false;
+	case Action::Spatial: return false;
+	case Action::Start:
+		g_upscaler.store(int(target.dlss ? UpscalerKind::HlxDlss : UpscalerKind::Hlx));
+		g_hlx_healthy.store(true);
+		g_hlx_good.store(0);
+		g_hlx_reset.store(true);
+		if (st == -1) {
+			g_server_state.store(0);
+			g_dev.state.store(0, std::memory_order_release);
+		}
+		break;
+	case Action::Commit: {
+		const Preset preset = height == 1080 ? Preset::Performance : height == 1296 ? Preset::Balanced : Preset::Quality;
+		g_preset.store(int(preset));
+		g_level.store(PresetLevelFor(preset, 2160));
+		g_live_note = tx.rollback ? tx.reason : "Verified GPU output and title post-processing.";
+		if (!tx.rollback && before != Phase::Boot && !SaveVerified(target)) g_live_note = "Applied. Could not save menu settings.";
+		break;
+	}
+	case Action::Rollback: return false;
+	case Action::Failed: g_live_note = tx.reason; break;
+	case Action::Frame: break;
+	}
+	return true;
+}
+} // namespace
+
+PssrLive::View PssrLive::Status() {
+	if (!Loader::GtaPssr::Live()) return {};
+	std::lock_guard lock(g_pssr_live_mutex);
+	const auto& t = g_native_tx;
+	const char* msg = g_live_note;
+	switch (t.phase) {
+	case Phase::Boot: msg = "Waiting for verified mode 5 frames and the title resize callbacks."; break;
+	case Phase::DrainFg: msg = "Draining frame generation."; break;
+	case Phase::DrainHelper: msg = "Retiring previous helper. Temporary spatial output."; break;
+	case Phase::Resize: msg = "Rebuilding title targets. Temporary spatial output."; break;
+	case Phase::Start: msg = "Starting Helix. Temporary spatial output."; break;
+	case Phase::Verify: msg = "Checking temporal output, title GPU completion and presentation."; break;
+	default: break;
+	}
+	if (t.rollback && t.Pending()) msg = "Restoring last verified settings.";
+	return {t.committed, true, t.phase == Phase::Idle && NativeReady(t.committed.height), msg};
+}
+bool PssrLive::Request(Choice next) {
+	if (!Loader::GtaPssr::Live()) return false;
+	std::lock_guard lock(g_pssr_live_mutex);
+	if (!NativeReady(g_native_tx.committed.height) || g_native_tx.phase != Phase::Idle) return false;
+	if (next.fg && (!PssrFrameGen() || !FgStrictHudless() || !LiveFrameGenOptIn())) {
+		g_live_note = "Fixed 2x needs native PSSR guides and strict HUD-less pairing.";
+		return false;
+	}
+	if (!next.dlss) {
+		const char* home = std::getenv("KYTY_HLX_HOME");
+		if (!home || access((std::string(home) + "/helper-khl2/hlx_server.exe.so").c_str(), R_OK)) {
+			g_live_note = "FSR 4 requires the separate KHL2 exposure helper.";
+			return false;
+		}
+	}
+	return g_native_tx.Request(next);
+}
+void PssrLive::Presented(uint64_t id, bool generated) {
+	if (!Loader::GtaPssr::Live()) return;
+	static std::atomic<uint64_t> parent {};
+	const uint64_t pending = parent.exchange(generated ? id : 0);
+	if (!generated && pending && pending == id) g_fg_pairs.fetch_add(1);
+}
+
 // ---- PSSR packets on the native path (upscaler/pssrBridge.h, KYTY_NATIVE_PSSR) ------------------------------------
 namespace {
 PssrBridge::Mode PssrMode() {
@@ -6373,6 +6525,9 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 		return "layout";
 	}
 	if (!TakeBoundaryLocked(s, false, out)) return "pack";
+	if (PssrVerify()) {
+		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_mode == int(FrameGenMode::Fsr3)}, s->live_camera, false, s->fg_set};
+	}
 	g_pssr.history = next;
 	g_pssr.context_generation = e.context_generation;
 	return nullptr;
@@ -6389,7 +6544,7 @@ void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx)
 		EmitDispatch(i < 4 ? out->before : out->inspect, kCodePack, table, plane, n, n, false);
 	};
 	sample(3, PssrBridge::Tex(r.exposure), 1);
-	if (!PssrSamples()) return;
+	if (!PssrSamples() && !PssrVerify()) return;
 	// Sample the scene every 32 pixels. A corner alone misses bright content.
 	EmitLumaPlane(PssrBridge::Tex(r.input), base + 6528, g_dev.control.va + base + 8192, kLumaW, kLumaH,
 	              kLumaW, kLumaH, 32, false, out->before);
@@ -6400,7 +6555,7 @@ void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx)
 	if (hlx) sample(5, g_dev.hlx[kOutput], 8);
 }
 
-void ReadPssrSamples(uint64_t id, bool hlx) {
+bool ReadPssrSamples(uint64_t id, bool hlx) {
 	const uint64_t slot = id % kSlots;
 	float planes[6][64][4];
 	std::memcpy(planes, g_dev.control.cpu + kControlSize + slot * kSampleStride, sizeof(planes));
@@ -6439,7 +6594,7 @@ void ReadPssrSamples(uint64_t id, bool hlx) {
 			for (const auto channel: pixel)
 				if (!std::isfinite(channel)) {
 					LogJson(R"({"event":"pssr_invalid_sample","id":%llu})", (unsigned long long)id);
-					return;
+					return false;
 				}
 	LogJson(R"({"event":"pssr_samples","id":%llu,"unpack":%d,"rgb_matches":%u,"nonzero":%u,)"
 	        R"("scene_peak":%.9g,"color":[%.9g,%.9g,%.9g],"peak":%.9g,"depth":%.9g,"motion":[%.9g,%.9g],)"
@@ -6447,6 +6602,7 @@ void ReadPssrSamples(uint64_t id, bool hlx) {
 	        (unsigned long long)id, unpack, equal, values, scene_peak, planes[0][0][0], planes[0][0][1], planes[0][0][2], peak,
 	        planes[1][0][0], planes[2][0][0], planes[2][0][1], x[0], x[1], x[2], x[3],
 	        planes[4][0][0], planes[4][0][1], planes[4][0][2]);
+	return unpack && equal == 192 && values > 0;
 }
 
 // A descriptor's shape for the log: no address (only whether it is present), nothing read from guest memory.
@@ -6476,7 +6632,7 @@ uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x) {
 		std::memcpy(g_pssr.projection, projection, sizeof(projection));
 		return 0;
 	}
-	if (!PssrSamples() || groups_x != 60 || CodeHash64(shader) != 0xd4ef2e03d45f2260ull) return 0;
+	if ((!PssrSamples() && !PssrVerify()) || groups_x != 60 || CodeHash64(shader) != 0xd4ef2e03d45f2260ull) return 0;
 	// This CS loads s8:23 at [s2:3], then image_sample_lz RGB through
 	// s16:23. Read exactly its second T#, before the table can be reused.
 	ShaderTextureResource view {};
@@ -6494,6 +6650,14 @@ uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x) {
 }
 
 void PssrConsumerComplete(uint64_t id, bool reached) {
+	if (PssrVerify()) {
+		std::lock_guard lock(g_mutex);
+		const auto& proof = g_proof[id % kSlots];
+		if (proof.id == id) {
+			std::lock_guard tx_lock(g_pssr_live_mutex);
+			g_native_tx.Observe(id, proof.choice, reached && proof.camera && proof.rgb);
+		}
+	}
 	LogJson(R"({"event":"pssr_consumer_eop","id":%llu,"reached":%d})", (unsigned long long)id, reached);
 }
 
@@ -6547,7 +6711,9 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 				reason = "busy";
 			} else {
 				const uint64_t id = ++g_sequence;
-				reason = PssrBridge::HlxContract(r, e, v) ? TryPssrHlx(seq, packet, id, r, e, out) : "contract";
+				if (PssrVerify()) g_fg_translated.store(0, std::memory_order_release);
+				if (PssrVerify() && !NativeTick(r.height, id)) reason = "live_transition";
+				else reason = PssrBridge::HlxContract(r, e, v) ? TryPssrHlx(seq, packet, id, r, e, out) : "contract";
 				hlx = reason == nullptr;
 				if (!hlx) {
 					t = kTables + slot * kTablesPerSlot * 64u;
@@ -6580,7 +6746,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	if (Loader::GtaPssr::Enabled() && (hlx || linear)) {
 		g_pssr.pending_reader = out->retire_id;
 		g_pssr.expected = PssrBridge::Tex(r.output);
-		if ((PssrSamples() || (hlx && PssrExposure())) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
+		if ((PssrSamples() || (hlx && (PssrExposure() || PssrVerify()))) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
 		out->dispatch_id = e.dispatch_id;
 		out->output_va = PssrBridge::Tex(r.output).Base40();
 		if (PssrSamples() || e.dispatch_id == 1) {
@@ -6784,6 +6950,7 @@ bool LiveLevelAllowed(int level) {
     return false;
 }
 bool LiveSessionAvailable() {
+    if (PssrVerify()) return false;
     // Live GTA FG can be suspended by the transaction; other titles must still have FG off.
     // Actual retirement is required in FgDrain before the Helix or title resources are touched.
     if (!LiveSwitchOptIn() || !RuntimeVerified() || Calibrating() ||
@@ -8045,6 +8212,7 @@ bool FgBusy() {
 // transition in flight or queued, and the title's reset executor idle. Live render / backend requests in turn need FG off
 // and its work drained (FgBusy), so the two never overlap.
 bool LiveFrameGenAvailable() {
+	if (PssrVerify()) return false; // routed through a complete PssrLive transaction
 	if (!LiveFrameGenOptIn() || !TitleSupported() || !RuntimeVerified() || g_auto.load() || Calibrating()) return false;
 	if (g_live_phase.load(std::memory_order_acquire) != LivePhase::Idle || LiveSwitchPending() >= 0 ||
 	    GtaLiveRender::g.request_h.load(std::memory_order_acquire) != 0) return false;
@@ -8555,7 +8723,15 @@ void OutputComplete(uint64_t id, bool reached) {
 		if (PssrSamples() || !reached) {
 			LogJson(R"({"event":"pssr_output_eop","id":%llu,"reached":%d,"hlx":%d})", (unsigned long long)id, reached, reader == id);
 		}
-		if (reached && PssrSamples() && g_dev.control.size > kControlSize) ReadPssrSamples(id, reader == id);
+		if (!reached && PssrVerify()) g_pssr_quarantined.store(true);
+		if (reached && (PssrSamples() || (PssrVerify() && reader == id)) && g_dev.control.size > kControlSize) {
+			const bool rgb = ReadPssrSamples(id, reader == id);
+			auto& proof = g_proof[id % kSlots];
+			if (PssrVerify() && proof.id == id) {
+				proof.rgb = rgb;
+				if (proof.guides >= 0) FgComplete(proof.guides, rgb);
+			}
+		}
 	}
 	if (reader == id && reached) reader = 0;
 	auto& spatial = g_pssr_spatial[id % kSlots];
@@ -8616,6 +8792,9 @@ bool CompositeShaderMatch(uint64_t) {
 bool TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary*, uint64_t*) {
 	return false;
 }
+PssrLive::View PssrLive::Status() { return {}; }
+bool PssrLive::Request(Choice) { return false; }
+void PssrLive::Presented(uint64_t, bool) {}
 void PreparePssr() {}
 uint64_t ObservePssrPass(uint64_t, uint64_t, uint32_t) { return 0; }
 void PssrConsumerComplete(uint64_t, bool) {}
