@@ -45,8 +45,9 @@ internal static class Verification
                 "KYTY_AMM_VA_BATCH", "KYTY_NATIVE_GPU_KEPT_REMAP", "KYTY_VBLANK_LEAD_MS", "KYTY_FLIP_RATE",
                 "KYTY_NATIVE_GPU_STREAM_SLICE_DW", "KYTY_NATIVE_GPU_STREAM_SLICE_WORK",
                 "KYTY_NATIVE_GPU_STREAM_SLICE_MS10", "KYTY_NATIVE_GPU_STREAM_YIELD", "KYTY_NATIVE_GPU_CTX_PRIORITY",
+                "KYTY_NATIVE_PSSR",
             ];
-            Check(KytyBridge.Options.Count == 142 &&
+            Check(KytyBridge.Options.Count == 143 &&
                   requiredNativeOptions.All(id => KytyBridge.Options.Any(o => o.Id == id)),
                 "Complete native settings manifest includes upscaling, memory, and opt-in stream controls");
             Check(KytyBridge.Build(eboot, game.TitleId).Environment["KYTYPS5_ARCHIVE_READER"] == "fast", "Fast archive reader is the default");
