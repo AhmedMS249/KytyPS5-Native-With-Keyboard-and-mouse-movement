@@ -144,11 +144,11 @@ Capturing 24 raw `1024x512` `mfsr2` input planes (`color RGBA16F`, `depth R32F`,
 
 | Variant | Static MAE (`520..531`) | Moving MAE (`800..811`) | Conclusion |
 | --- | ---: | ---: | --- |
-| **`as_sent (+mv, +J)`** | **0.043327** | **0.048707** | Strictly lowest error in both static and motion |
+| **`as_sent (+mv, +J)`** | **0.043327** | **0.048707** | Lowest moving error. Static half and flip-Y are slightly lower |
 | `zero_mv (0, +J)` | 0.043331 | 0.067036 | Confirms live MVs needed in motion |
 | `reverse_mv (-mv, +J)` | 0.044521 | 0.082627 | Confirms current->previous sign |
-| `flip_mv_x` / `flip_mv_y` | 0.044247 / 0.043255 | 0.083058 / 0.052729 | Confirms `+X` and `+Y` MV axes |
-| `half_mv` / `double_mv` | 0.043063 / 0.044307 | 0.055053 / 0.069648 | Confirms `1.0x` pixel scale (`mv_scale=[1,1]`) |
+| `flip_mv_x` / `flip_mv_y` | 0.044247 / 0.043255 | 0.083058 / 0.052729 | Supports `+X` and `+Y` in motion |
+| `half_mv` / `double_mv` | 0.043063 / 0.044307 | 0.055053 / 0.069648 | Supports `1.0x` pixel scale in motion (`mv_scale=[1,1]`) |
 | `no_jitter` / `opposite_J` | 0.050992 / 0.066736 | 0.054188 / 0.075534 | Confirms exact jitter sign and magnitude |
 | `flip_Jx` / `flip_Jy` | 0.059620 / 0.053576 | 0.067028 / 0.061918 | Confirms both jitter axes (`p[8]*-960`, `p[9]*+540`) |
 | `jitter_lag (-1)` / `jitter_lead (+1)` | 0.064904 / 0.065131 | 0.073956 / 0.075302 | Confirms exact same-frame jitter sync |
@@ -227,3 +227,7 @@ The local NGX headers referenced by earlier helper trees are gone: the `deps/nvn
 - `8b5f492d` clean (`dirty=False`) build `build/native/final-pssr-fg/kyty_emulator`: `fbe7f2db03e725fb61dfcb91a093fdf752e319a793a650c194d6bc601bff2a94`; all suites passed (`NativeGpuPssrBridgeTests` 161/161). The automated FG runs used the same source built from the uncommitted tree, `a51253b307e08ed61bd98d72efdb36ef3d0e290a2da64e1578bb5b70476af0ce` (`build/native/pssr-fg2`, staged in `common/AppDir-pssr-fg`).
 - Automated FG arms use `build/native/watch-pssr-fg.py` with arms `pssr-fg-dlss`, `pssr-fg-dlss-720`, `pssr-fg-dlss-w720` and `pssr-fg-off-dlss`. The cutoffs are identical to `watch-pssr.py`; only the FG assertion is relaxed, and only for these arms.
 - Manual FG arm (live DualSense, full trainer, no replay or trace, 720 guides/work, strict HUD-less, clean `fbe7f2db`): `python3 build/native/watch-manual-fg.py manual-pssr-fg-dlss 600`. Expect the watchdog to stop it near 1850 MiB once streaming grows. Use it for short visual checks of HUD ghosting and pacing, not endurance. Non-FG manual arms are unchanged.
+
+### Recheck of the motion evidence
+
+`python3 -B tools/live-render-ab/pssr_reproject.py build/native/runs/pssr-dlss-d3d12-20261214-104857` repeats the test with all valid textured pixels above a 0.04 gradient cutoff, 14-pixel margins and a 6-pixel motion bound. This sample differs from the original one. Static MAE over 753,240 pixels is 0.060694 as sent, 0.060331 half scale, 0.060587 flipped Y. In the pan (815,171 pixels), as sent gives 0.063372 against 0.071001 half scale, 0.069291 flipped Y, 0.104257 reversed, 0.073063 without jitter, 0.098298 with opposite jitter and 0.097174/0.098509 with a one-frame lag/lead. The horizontal depth to color edge correlation peaks at zero in both sequences. This supports retaining the title offsets, phase and guides. The result does not establish that the reconstruction looks smooth.
