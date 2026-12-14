@@ -260,7 +260,8 @@ void StepUpscaling(int item, int step) {
         } else if (item == UpItemUpscaler) next.dlss = !next.dlss;
         else if (item == UpItemFrameGen) next.fg = !next.fg;
         else return;
-        if (PssrLive::Request(next)) g_revision.fetch_add(1, std::memory_order_acq_rel);
+        (void)PssrLive::Request(next);
+        g_revision.fetch_add(1, std::memory_order_acq_rel);
         return;
     }
     if (item == UpItemRender) {
@@ -931,16 +932,28 @@ void DrawGameMenu(vk::Extent2D extent) {
         ImGui::TextUnformatted("Upscaling");
         if (auto view = PssrLive::Status(); view.enabled) {
             const auto c = view.choice;
-            row(UpItemUpscaler, "Upscaler", c.dlss ? "HLX DLSS Model E (D3D12)" : "HLX FSR 4 (Vulkan, title exposure)");
-            row(UpItemRender, "Render resolution", c.height == 1080 ? "Performance  1920 x 1080" :
-                c.height == 1296 ? "Balanced  2304 x 1296" : "Quality  2560 x 1440");
-            row(UpItemFrameGen, "Frame generation", c.fg ? "FSR 3 fixed 2x" : "Off");
+            const auto wrap = [&](const char* text) -> std::string {
+                return view.ready ? (std::string("< ") + text + " >") : std::string(text);
+            };
+            const std::string up_lbl = wrap(c.dlss ? "HLX DLSS Model E (HDR bridge)" : "HLX FSR 4 (KHL2 exposure)");
+            const std::string res_lbl = wrap(c.height == 1080 ? "Performance  1920 x 1080" :
+                                             c.height == 1296 ? "Balanced  2304 x 1296" : "Quality  2560 x 1440");
+            const std::string fg_lbl = wrap(c.fg ? "FSR 3 fixed 2x (720p)" : "Off");
+            row(UpItemUpscaler, view.ready ? "Upscaler (live)" : "Upscaler", up_lbl.c_str());
+            row(UpItemRender, view.ready ? "Render resolution (live)" : "Render resolution", res_lbl.c_str());
+            row(UpItemFrameGen, view.ready ? "Frame generation (live)" : "Frame generation", fg_lbl.c_str());
             row(UpItemBack, "Back", nullptr);
+            ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
-            ImGui::TextWrapped("Native PSSR to 3840 x 2160. The 728 MiB pool limits tested presets to 1440p.");
+            ImGui::TextWrapped("Session-only live PSSR -> 3840 x 2160. Pool caps presets at 1440p; FG uses 720p HUD-less planes.");
             ImGui::TextWrapped("%s", view.message);
-            ImGui::TextWrapped("%s", view.ready ? "Left / Right changes the selection live." :
-                               "Rows show the last confirmed settings. Changes are locked.");
+            if (const std::string fg_status = FrameGenStatus(); !fg_status.empty()) {
+                ImGui::TextWrapped("%s", fg_status.c_str());
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", view.ready ? "Left / Right: change live. Game TAA & output resolution: launcher (restart)." :
+                               "Rows show the last confirmed settings. Changes wait until verified.");
+            ImGui::PopStyleColor();
             ImGui::PopFont();
         } else if (!TitleSupported()) {
             ImGui::PushFont(nullptr, 16.0f * scale);

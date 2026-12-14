@@ -92,6 +92,41 @@ void TestExposureLayout() {
 	bad = l;
 	bad.exposure.offset = bad.r[5].offset;
 	Check(!bad.Valid(248), "exposure alias");
+	// KHL2 live resize sizes: 2304x1296 (Balanced) and 2560x1440 (Quality) -> 3840x2160 + 1x1 R32F exposure.
+	const auto make_khl2 = [](uint32_t rw, uint32_t rh) {
+		HlxWire::Layout k {};
+		k.magic = HlxWire::kSeven;
+		k.count = 7;
+		k.flags = 0x49;
+		auto align64k = [](uint64_t v) { return (v + 65535u) & ~uint64_t{65535u}; };
+		uint64_t off = 0;
+		auto add = [&](uint32_t w, uint32_t h, uint32_t stride, uint32_t fmt, uint32_t bpp) {
+			HlxWire::Region reg {off, w, h, stride, fmt, bpp, 0};
+			off = align64k(off + uint64_t(stride) * h * bpp);
+			return reg;
+		};
+		k.r[0] = add(rw, rh, rw, 71, 8);
+		k.r[1] = add(rw, rh, rw, 22, 4);
+		k.r[2] = add(rw, rh, rw, 29, 4);
+		k.r[3] = add(1, 1, 256, 1, 1);
+		k.r[4] = add(1, 1, 256, 1, 1);
+		k.r[5] = add(3840, 2160, 3840, 71, 8);
+		k.exposure = add(1, 1, 64, 22, 4);
+		k.total = off;
+		return k;
+	};
+	const auto k1296 = make_khl2(2304, 1296);
+	const auto k1440 = make_khl2(2560, 1440);
+	Check(k1296.Valid(248), "KHL2 Balanced 2304x1296");
+	Check(k1440.Valid(248), "KHL2 Quality 2560x1440");
+	auto mismatch = k1296;
+	mismatch.r[1].w = 1920;
+	mismatch.r[1].h = 1080;
+	Check(!mismatch.Valid(248), "KHL2 rejects mismatched depth dimensions");
+	const auto k1656 = make_khl2(2944, 1656);
+	Check(!k1656.Valid(248), "KHL2 rejects unsupported 1656p render size");
+	const auto k720 = make_khl2(1280, 720);
+	Check(!k720.Valid(248), "KHL2 rejects unsupported 720p render size");
 }
 
 void TestCapturedViews() {

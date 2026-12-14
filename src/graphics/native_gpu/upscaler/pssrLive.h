@@ -24,7 +24,28 @@ struct Input {
 	int resize_reply; // 0 pending, 1 engine acknowledged, -1 rejected, -2 unsafe timeout
 	bool helper_ready;
 	uint64_t last_id, pairs;
+	bool fg_mem_blocked = false;
 };
+// Real BC-250 memory and GTT guards for live PSSR frame generation (never inflated by swap).
+inline constexpr long kFgStartAvailMiB = 900;
+inline constexpr long kFgPauseAvailMiB = 512;
+inline constexpr long kFgStartGttMarginMiB = 1024;
+inline constexpr long kFgPauseGttMarginMiB = 768;
+inline constexpr double kFgStartMaxPsi = 5.0;
+inline constexpr double kFgPauseMaxPsi = 15.0;
+
+inline bool FgStartSafe(long avail_mib, long gtt_mib, long gtt_limit_mib, double stall_avg10, long need_mib) {
+	if (avail_mib < kFgStartAvailMiB) return false;
+	if (gtt_mib < 0 || gtt_limit_mib <= 0 || need_mib < 0) return false;
+	if (gtt_mib + need_mib > gtt_limit_mib - kFgStartGttMarginMiB) return false;
+	if (stall_avg10 >= kFgStartMaxPsi) return false;
+	return true;
+}
+inline bool FgKeepSafe(long avail_mib, long gtt_mib, long gtt_limit_mib) {
+	if (avail_mib >= 0 && avail_mib < kFgPauseAvailMiB) return false;
+	if (gtt_mib >= 0 && gtt_limit_mib > 0 && gtt_mib > gtt_limit_mib - kFgPauseGttMarginMiB) return false;
+	return true;
+}
 struct Transaction {
 	Choice committed, target;
 	Phase phase = Phase::Boot;
@@ -79,6 +100,7 @@ struct Transaction {
 		case Phase::Boot:
 		case Phase::Verify:
 			if (in.start_failed || !in.healthy) return Fail("Helix helper failed.");
+			if (in.fg_mem_blocked && target.fg) return Fail("Insufficient memory or GTT headroom for frame generation.");
 			if (in.fg_failed && target.fg) return Fail("Frame generation initialization failed.");
 			if (deadline && in.now > deadline) return Fail("Timed out verifying temporal output or presents.");
 			if (verified < 3 || (target.fg && in.pairs < pairs_at + 3)) return Action::Frame;
@@ -107,7 +129,7 @@ struct Transaction {
 			if (in.height != target.height) {
 				if (!in.title_ready) return Fail("Renderer or pool not ready.");
 				phase = Phase::Resize;
-				deadline = in.now + 10;
+				deadline = in.now + 25;
 				return Action::Resize;
 			}
 			break;
@@ -127,7 +149,7 @@ struct Transaction {
 		case Phase::Failed: break;
 		}
 		phase = Phase::Start;
-		deadline = in.now + 28;
+		deadline = in.now + 35;
 		return Action::Start;
 	}
 };

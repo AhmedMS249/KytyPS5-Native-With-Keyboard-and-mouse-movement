@@ -75,6 +75,39 @@ int main() {
 	Check(!t.verified, "duplicate cannot repair failed proof");
 	Prove(t, i, balanced);
 	Check(t.Step(i) == Action::Commit, "commit only verified dimensions");
+	// BC-250 FG memory/GTT start and keep guards.
+	Check(FgStartSafe(1600, 11400, 14336, 0.2, 284), "BC-250 healthy headroom allows FG start");
+	Check(!FgStartSafe(899, 11400, 14336, 0.2, 284), "low MemAvailable blocks FG start");
+	Check(!FgStartSafe(1600, 13050, 14336, 0.2, 284), "high GTT near ceiling blocks FG start");
+	Check(!FgStartSafe(1600, 11400, 14336, 5.5, 284), "high PSI blocks FG start");
+	Check(!FgStartSafe(-1, 11400, 14336, 0.0, 284) && !FgStartSafe(1600, -1, 14336, 0.0, 284), "missing telemetry blocks FG start");
+	Check(FgKeepSafe(600, 13400, 14336), "steady FG safe inside hysteresis band");
+	Check(!FgKeepSafe(500, 13400, 14336), "low MemAvailable pauses steady FG");
+	Check(!FgKeepSafe(1200, 13600, 14336), "GTT above keep ceiling pauses steady FG");
+	// 1296 -> 1440 reset takes >10s on BC-250; verify extended 25s resize deadline holds without timing out.
+	const Choice quality {1440, true, false};
+	Check(t.Request(quality) && t.Step(i) == Action::Retire, "begin 1440 resize");
+	i.stopped = true;
+	Check(t.Step(i) == Action::Resize, "enter resize");
+	i.now += 15.0;
+	i.resize_reply = 0;
+	Check(t.Step(i) == Action::Spatial && t.phase == Phase::Resize, "15s reset still within 25s deadline");
+	i.resize_reply = 1;
+	i.height = quality.height;
+	Check(t.Step(i) == Action::Start, "1440 resize completes after 15s");
+	i.stopped = false;
+	t.Step(i);
+	Prove(t, i, quality);
+	Check(t.Step(i) == Action::Commit && t.committed == quality, "commit 1440");
+	// Memory guard refusal during StartFg triggers immediate rollback instead of waiting for deadline.
+	const Choice quality_fg {1440, true, true};
+	Check(t.Request(quality_fg) && t.Step(i) == Action::StartFg, "request FG on 1440");
+	i.fg_mem_blocked = true;
+	Check(t.Step(i) == Action::Rollback && t.target == quality, "memory-blocked FG rolls back immediately");
+	i.fg_mem_blocked = false;
+	t.Step(i);
+	Prove(t, i, quality);
+	Check(t.Step(i) == Action::Commit && t.rollback && t.committed == quality, "restored after FG memory refusal");
 	t.Request(boot);
 	t.Step(i);
 	i.quarantine = true;

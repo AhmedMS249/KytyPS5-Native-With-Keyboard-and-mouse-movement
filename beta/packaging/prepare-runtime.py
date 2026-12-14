@@ -132,14 +132,22 @@ def initialize():
         (data / name).mkdir(parents=True, exist_ok=True)
     helper = data / 'upscalers/helper'
     sync_bundled_directory(bundle / 'upscalers/helper', helper)
+    helper_khl2_src = bundle / 'upscalers/helper-khl2'
+    helper_khl2 = data / 'upscalers/helper-khl2'
+    if helper_khl2_src.is_dir():
+        sync_bundled_directory(helper_khl2_src, helper_khl2)
     proton = Path(os.environ.get('KYTY_HLX_PROTON') or data / 'upscalers/proton')
     if (proton / 'bin/wine').is_file():
+        helper_dirs = [helper] + ([helper_khl2] if helper_khl2.is_dir() else [])
         for name, engine in (('d3d12.dll', 'vkd3d-proton'), ('d3d12core.dll', 'vkd3d-proton'), ('dxgi.dll', 'dxvk')):
             source = proton / 'lib/wine' / engine / 'x86_64-windows' / name
-            target = helper / name
-            if source.is_file() and not target.exists():
-                try: target.symlink_to(source.resolve())
-                except FileExistsError: pass
+            if source.is_file():
+                resolved = source.resolve()
+                for target_dir in helper_dirs:
+                    target = target_dir / name
+                    if not target.exists():
+                        try: target.symlink_to(resolved)
+                        except FileExistsError: pass
 
 
 HELIX_RELEASE = 'HelixSR-3.4.1'

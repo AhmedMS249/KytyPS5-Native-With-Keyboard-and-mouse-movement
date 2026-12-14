@@ -510,6 +510,8 @@ bool PssrTonemapBridgeWanted() {
 }
 std::array<std::atomic<bool>, kSlots> g_pssr_slot_tm {};
 bool PssrVerify() { return Loader::GtaPssr::Live(); }
+std::atomic<bool> g_pssr_verifying {true};
+bool PssrVerifying() { return PssrVerify() && g_pssr_verifying.load(std::memory_order_acquire); }
 bool PssrSamples() {
 	static const bool requested = [] {
 		const auto* opt = std::getenv("KYTY_PSSR_TRACE");
@@ -1137,7 +1139,7 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 	addr.sun_family = AF_UNIX;
 	std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
 	bool ok = false;
-	for (int i = 0, limit = Loader::GtaPssr::Live() ? 100 : 400; i < limit && !ok; i++) { // the server may still be starting (Wine, vkd3d, HLX context)
+	for (int i = 0, limit = Loader::GtaPssr::Live() ? 150 : 400; i < limit && !ok; i++) { // the server may still be starting (Wine, vkd3d, HLX context)
 		ok = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
 		if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
@@ -1145,7 +1147,7 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 		close(s);
 		return false;
 	}
-	timeval startup_timeout {Loader::GtaPssr::Live() ? 12 : 40, 0}; // layout and initial network creation can build cold pipelines
+	timeval startup_timeout {Loader::GtaPssr::Live() ? 20 : 40, 0}; // layout and initial network creation can build cold pipelines
 	if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &startup_timeout, sizeof(startup_timeout)) != 0) {
 		close(s);
 		return false;
@@ -1977,7 +1979,7 @@ uint32_t FgWorkingHeight() {
 }
 long FgGpuMiB() {
 	const uint32_t wh = FgWorkingHeight();
-	const long hl_mib = Prof().taa_hl_hash == 0 ? 0 : (wh == 1080 ? 35 : wh == 1296 ? 50 : wh == 1440 ? 60 : 135);
+	const long hl_mib = Prof().taa_hl_hash == 0 ? 0 : (wh == 720 ? 24 : wh == 1080 ? 35 : wh == 1296 ? 50 : wh == 1440 ? 60 : 135);
 	// Reserve conservatively for guide and interpolation allocations at higher render presets.
 	const uint32_t lines = std::min(FgGuideLimit(), Prof().taa_guide_lines);
 	const long extra = lines <= 720 ? 0 : (128L * lines * lines + 1080L * 1080L - 1) / (1080L * 1080L);
@@ -2088,10 +2090,16 @@ bool FgReady(const Snapshot& s) {
 		const uint32_t out_w = Prof().taa_hl_hash != 0 ? std::max(3840u, s.Field<uint32_t>(0x700)) : s.Field<uint32_t>(0x700);
 		const uint32_t out_h = Prof().taa_hl_hash != 0 ? std::max(2160u, s.Field<uint32_t>(0x704)) : s.Field<uint32_t>(0x704);
 		uint32_t       w = out_w, h = out_h;
-		const auto     level = LevelSize(g_level.load()); // (presets apply to 4K output only: see ApplyLevel)
-		if (w == 3840 && h == 2160 && level.first != 0) {
-			w = level.first;
-			h = level.second;
+		if (s.stage == kPssrStage && s.Field<uint32_t>(0x6f8) != 0 && s.Field<uint32_t>(0x6fc) != 0) {
+			// Size PSSR guide planes from the actual packet's render size (never stale g_level during live resize).
+			w = s.Field<uint32_t>(0x6f8);
+			h = s.Field<uint32_t>(0x6fc);
+		} else {
+			const auto level = LevelSize(g_level.load()); // (presets apply to 4K output only: see ApplyLevel)
+			if (w == 3840 && h == 2160 && level.first != 0) {
+				w = level.first;
+				h = level.second;
+			}
 		}
 		std::thread([w, h, out_w, out_h] { g_fg.state.store(FgInit(w, h, out_w, out_h) ? 2 : -1, std::memory_order_release); }).detach();
 	}
@@ -6418,6 +6426,7 @@ std::mutex g_pssr_live_mutex;
 PssrLive::Transaction g_native_tx;
 std::atomic<uint64_t> g_fg_pairs {};
 std::atomic<bool> g_pssr_quarantined {};
+std::atomic<bool> g_pssr_fg_mem_blocked {};
 uint64_t g_native_replies = 0;
 const char* g_live_note = "Waiting for native temporal output.";
 struct PssrProof {
@@ -6425,6 +6434,7 @@ struct PssrProof {
 	Choice choice;
 	bool camera, rgb;
 	int guides;
+	bool sampled;
 };
 std::array<PssrProof, kSlots> g_proof {}; // g_mutex
 bool NativeReady(uint32_t h) {
@@ -6433,24 +6443,21 @@ bool NativeReady(uint32_t h) {
 	       g.output_size.load() == ((3840u << 16) | 2160u) && g.request_h.load() == 0 &&
 	       (g.engine.load() == int(GtaLiveRender::Engine::Idle) || g.engine.load() == int(GtaLiveRender::Engine::Rejected));
 }
-bool SaveVerified(Choice c) {
-	const char* path = std::getenv("KYTY_MENU_SETTINGS");
-	if (!path || !*path) return false;
-	std::string tmp = std::string(path) + ".tmp.XXXXXX";
-	const int fd = mkstemp(tmp.data());
-	if (fd < 0) return false;
-	const int n = dprintf(fd, "{\"upscaler\":\"%s\",\"framegen\":\"%s\",\"upscale_preset\":\"%s\"}\n",
-	                      c.dlss ? "hlx_dlss_e" : "hlx_fsr4", c.fg ? "fsr3" : "off",
-	                      c.height == 1080 ? "performance" : c.height == 1296 ? "balanced" : "quality");
-	if (close(fd) == 0 && n > 0 && rename(tmp.c_str(), path) == 0) return true;
-	unlink(tmp.c_str());
-	return false;
-}
 bool RequestLocked(Choice next) {
 	if (!NativeReady(g_native_tx.committed.height) || g_native_tx.phase != PssrLive::Phase::Idle) return false;
 	if (next.fg && (!PssrFrameGen() || !FgStrictHudless() || !LiveFrameGenOptIn())) {
 		g_live_note = "Fixed 2x needs native PSSR guides and strict HUD-less pairing.";
 		return false;
+	}
+	if (next.fg && !g_native_tx.committed.fg) {
+		const auto ms = ReadMemState(true);
+		const long need = FgGpuMiB();
+		if (!PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
+			std::fprintf(stderr, "[pssr-live] fg request refused by memory guard avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n",
+			             ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
+			g_live_note = "Insufficient memory or GTT headroom for frame generation.";
+			return false;
+		}
 	}
 	if (!next.dlss) {
 		const char* home = std::getenv("KYTY_HLX_HOME");
@@ -6459,30 +6466,9 @@ bool RequestLocked(Choice next) {
 			return false;
 		}
 	}
-	return g_native_tx.Request(next);
-}
-// Only a complete, verified three-field choice is eligible. Always boot on
-// the launcher's safe profile and revalidate the saved choice as a request.
-void RestoreVerified() {
-	const char* path = std::getenv("KYTY_MENU_SETTINGS");
-	if (!path || !*path) return;
-	FILE* f = std::fopen(path, "rb");
-	if (!f) return;
-	char buf[1024];
-	const size_t n = std::fread(buf, 1, sizeof(buf), f);
-	std::fclose(f);
-	if (n == sizeof(buf)) return;
-	const auto j = nlohmann::json::parse(buf, buf + n, nullptr, false);
-	if (!j.is_object()) return;
-	const auto key = [&](const char* k) { return Profiles::JStr(Profiles::JGet(&j, k)); };
-	const auto up = key("upscaler"), fg = key("framegen"), preset = key("upscale_preset");
-	if (preset.empty()) return;
-	const uint32_t h = preset == "performance" ? 1080 : preset == "balanced" ? 1296 : preset == "quality" ? 1440 : 0;
-	if (!h || (up != "hlx_fsr4" && up != "hlx_dlss_e") || (fg != "off" && fg != "fsr3")) {
-		g_live_note = "Unsupported saved setting. Using the verified launch profile.";
-		return;
-	}
-	RequestLocked({h, up == "hlx_dlss_e", fg == "fsr3"});
+	if (!g_native_tx.Request(next)) return false;
+	g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
+	return true;
 }
 // g_mutex serializes packet admission with both EOP callbacks. The worker
 // alone owns helper shutdown. Do not wait for Guest, Wine or GPU here.
@@ -6502,12 +6488,15 @@ bool NativeTick(uint32_t height, uint64_t id) {
 	const int reply = g.replies.load() == g_native_replies ? 0 : engine == GtaLiveRender::Engine::TimedOut ? -2 :
 	                  engine == GtaLiveRender::Engine::Rejected ? -1 : engine == GtaLiveRender::Engine::Idle ? 1 : 0;
 	const bool retiring = g_hlx_retire.load();
+	const int want_backend = tx.target.dlss ? 1 : 0;
+	const bool helper_ready = st == 2 && !retiring && g_hlx.load() >= 0 && g_hlx_backend.load() == want_backend;
 	const Input in {MonoSec(), height, NativeReady(height), !FgBusy(), on, fg == -1,
 	                (st == 0 || st == -1) && !retiring, g_hlx_healthy.load(), st == -1,
 	                st == -2 || fg == -2 || g_pssr_quarantined.load(), reply,
-	                st == 2 && !retiring && g_hlx.load() >= 0, id - 1, g_fg_pairs.load()};
-	const Phase before = tx.phase;
+	                helper_ready, id - 1, g_fg_pairs.load(),
+	                g_pssr_fg_mem_blocked.load(std::memory_order_acquire)};
 	const Action a = tx.Step(in);
+	g_pssr_verifying.store(tx.phase == Phase::Boot || tx.phase == Phase::Verify, std::memory_order_release);
 	const auto target = tx.target;
 	if (a != Action::Frame && a != Action::Spatial) {
 		std::fprintf(stderr, "[pssr-live] id=%llu action=%s target=%s/%u/fg%u packet_h=%u pairs=%llu verified=%u rollback=%d reason=%s\n",
@@ -6515,8 +6504,20 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		             unsigned(target.fg), height, (unsigned long long)in.pairs, tx.verified, tx.rollback, tx.reason);
 	}
 	switch (a) {
-	case Action::StopFg: SetFrameGen(FrameGenMode::Off); break;
+	case Action::StopFg:
+		g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
+		SetFrameGen(FrameGenMode::Off);
+		break;
 	case Action::StartFg: {
+		const auto ms = ReadMemState(true);
+		const long need = FgGpuMiB();
+		if (!FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
+			std::fprintf(stderr, "[pssr-live] fg start blocked by memory guard avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n",
+			             ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
+			g_pssr_fg_mem_blocked.store(true, std::memory_order_release);
+			break;
+		}
+		g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
 		int failed = -1;
 		g_fg.state.compare_exchange_strong(failed, 0);
 		SetFrameGen(FrameGenMode::Fsr3);
@@ -6541,15 +6542,16 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		}
 		break;
 	case Action::Commit: {
+		// Session-only: never rewrite .menu.json so the next launch keeps the verified startup profile.
 		const Preset preset = height == 1080 ? Preset::Performance : height == 1296 ? Preset::Balanced : Preset::Quality;
 		g_preset.store(int(preset));
 		g_level.store(PresetLevelFor(preset, 2160));
-		g_live_note = tx.rollback ? "Change failed. Restored last verified settings." : "Verified GPU output and title post-processing.";
-		if (before == Phase::Boot) RestoreVerified();
-		else if (!tx.rollback && !SaveVerified(target)) g_live_note = "Applied. Could not save menu settings.";
+		g_live_note = tx.rollback ? "Change failed. Restored last verified settings." : "Verified GPU output and title post-processing (session only).";
 		break;
 	}
-	case Action::Rollback: return false;
+	case Action::Rollback:
+		g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
+		return false;
 	case Action::Failed: g_live_note = tx.reason; break;
 	case Action::Frame: break;
 	}
@@ -6695,7 +6697,8 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	}
 	if (!TakeBoundaryLocked(s, false, out)) return "pack";
 	if (PssrVerify()) {
-		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_mode == int(FrameGenMode::Fsr3)}, s->live_camera, false, s->fg_set};
+		const bool sampled = PssrSamples() || PssrVerifying();
+		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_mode == int(FrameGenMode::Fsr3)}, s->live_camera, false, s->fg_set, sampled};
 	}
 	g_pssr.history = next;
 	g_pssr.context_generation = e.context_generation;
@@ -6713,7 +6716,7 @@ void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx)
 		EmitDispatch(i < 4 ? out->before : out->inspect, kCodePack, table, plane, n, n, false);
 	};
 	sample(3, PssrBridge::Tex(r.exposure), 1);
-	if (!PssrSamples() && !PssrVerify()) return;
+	if (!PssrSamples() && !PssrVerifying()) return;
 	// Sample the scene every 32 pixels. A corner alone misses bright content.
 	EmitLumaPlane(PssrBridge::Tex(r.input), base + 6528, g_dev.control.va + base + 8192, kLumaW, kLumaH,
 	              kLumaW, kLumaH, 32, false, out->before);
@@ -6722,6 +6725,14 @@ void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx)
 	sample(2, PssrBridge::Tex(r.motion), 8);
 	sample(4, PssrBridge::Tex(r.output), 8);
 	if (hlx) sample(5, g_dev.hlx[kOutput], 8);
+}
+
+void CheckPssrExposureJump(uint64_t slot, float exp_x) {
+	if (!g_pssr_slot_tm[slot].load(std::memory_order_relaxed)) return;
+	if (!std::isfinite(exp_x) || exp_x <= 1e-6f || exp_x >= 1e6f) return;
+	static std::atomic<float> last_exp {0.0f};
+	const float prev = last_exp.exchange(exp_x, std::memory_order_relaxed);
+	if (prev > 1e-6f && (exp_x / prev > 6.0f || prev / exp_x > 6.0f)) g_hlx_reset.store(true);
 }
 
 bool ReadPssrSamples(uint64_t id, bool hlx) {
@@ -6743,11 +6754,7 @@ bool ReadPssrSamples(uint64_t id, bool hlx) {
 	const bool unpack = hlx && flag(kFlags) == 1 && flag(kFailFlags) == 0;
 	const auto* x = planes[3][0];
 	const bool tm_bridge = g_pssr_slot_tm[slot].load(std::memory_order_relaxed);
-	if (tm_bridge && std::isfinite(x[0]) && x[0] > 1e-6f && x[0] < 1e6f) {
-		static std::atomic<float> last_exp {0.0f};
-		const float prev = last_exp.exchange(x[0], std::memory_order_relaxed);
-		if (prev > 1e-6f && (x[0] / prev > 6.0f || prev / x[0] > 6.0f)) g_hlx_reset.store(true);
-	}
+	CheckPssrExposureJump(slot, x[0]);
 	unsigned equal = 0, values = 0;
 	float peak = 0;
 	for (unsigned i = 0; i < 64; ++i) {
@@ -6781,12 +6788,14 @@ bool ReadPssrSamples(uint64_t id, bool hlx) {
 					LogJson(R"({"event":"pssr_invalid_sample","id":%llu})", (unsigned long long)id);
 					return false;
 				}
-	LogJson(R"({"event":"pssr_samples","id":%llu,"unpack":%d,"rgb_matches":%u,"nonzero":%u,)"
-	        R"("scene_peak":%.9g,"color":[%.9g,%.9g,%.9g],"peak":%.9g,"depth":%.9g,"motion":[%.9g,%.9g],)"
-	        R"("exposure":[%.9g,%.9g,%.9g,%.9g],"guest":[%.9g,%.9g,%.9g]})",
-	        (unsigned long long)id, unpack, equal, values, scene_peak, planes[0][0][0], planes[0][0][1], planes[0][0][2], peak,
-	        planes[1][0][0], planes[2][0][0], planes[2][0][1], x[0], x[1], x[2], x[3],
-	        planes[4][0][0], planes[4][0][1], planes[4][0][2]);
+	if (PssrSamples()) {
+		LogJson(R"({"event":"pssr_samples","id":%llu,"unpack":%d,"rgb_matches":%u,"nonzero":%u,)"
+		        R"("scene_peak":%.9g,"color":[%.9g,%.9g,%.9g],"peak":%.9g,"depth":%.9g,"motion":[%.9g,%.9g],)"
+		        R"("exposure":[%.9g,%.9g,%.9g,%.9g],"guest":[%.9g,%.9g,%.9g]})",
+		        (unsigned long long)id, unpack, equal, values, scene_peak, planes[0][0][0], planes[0][0][1], planes[0][0][2], peak,
+		        planes[1][0][0], planes[2][0][0], planes[2][0][1], x[0], x[1], x[2], x[3],
+		        planes[4][0][0], planes[4][0][1], planes[4][0][2]);
+	}
 	return unpack && equal == 192 && values > 0;
 }
 
@@ -6817,7 +6826,7 @@ uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x) {
 		std::memcpy(g_pssr.projection, projection, sizeof(projection));
 		return 0;
 	}
-	if ((!PssrSamples() && !PssrVerify()) || groups_x != 60 || CodeHash64(shader) != 0xd4ef2e03d45f2260ull) return 0;
+	if ((!PssrSamples() && !PssrVerifying()) || groups_x != 60 || CodeHash64(shader) != 0xd4ef2e03d45f2260ull) return 0;
 	// This CS loads s8:23 at [s2:3], then image_sample_lz RGB through
 	// s16:23. Read exactly its second T#, before the table can be reused.
 	ShaderTextureResource view {};
@@ -6829,8 +6838,10 @@ uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x) {
 	    view.Width5() != 3839 || view.Height5() != 2159 || !Temporal::SingleView(view, 3840, 2160)) return 0;
 	const uint64_t id = g_pssr.pending_reader;
 	g_pssr.pending_reader = 0;
-	LogJson(R"({"event":"pssr_consumer","id":%llu,"hash":"0xd4ef2e03d45f2260","grid":[60,34,1],"output":"0x%llx","ud":2,"word":8})",
-	        (unsigned long long)id, (unsigned long long)view.Base40());
+	if (PssrSamples()) {
+		LogJson(R"({"event":"pssr_consumer","id":%llu,"hash":"0xd4ef2e03d45f2260","grid":[60,34,1],"output":"0x%llx","ud":2,"word":8})",
+		        (unsigned long long)id, (unsigned long long)view.Base40());
+	}
 	return id;
 }
 
@@ -6843,7 +6854,9 @@ void PssrConsumerComplete(uint64_t id, bool reached) {
 			g_native_tx.Observe(id, proof.choice, reached && proof.camera && proof.rgb);
 		}
 	}
-	LogJson(R"({"event":"pssr_consumer_eop","id":%llu,"reached":%d})", (unsigned long long)id, reached);
+	if (PssrSamples() || !reached) {
+		LogJson(R"({"event":"pssr_consumer_eop","id":%llu,"reached":%d})", (unsigned long long)id, reached);
+	}
 }
 
 // Do not allocate KFD memory on the translation thread. The staging
@@ -6931,7 +6944,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	if (Loader::GtaPssr::Enabled() && (hlx || linear)) {
 		g_pssr.pending_reader = out->retire_id;
 		g_pssr.expected = PssrBridge::Tex(r.output);
-		if ((PssrSamples() || (hlx && (PssrExposure() || PssrVerify() || PssrTonemapBridgeWanted()))) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
+		if ((PssrSamples() || (hlx && (PssrExposure() || PssrVerifying() || PssrTonemapBridgeWanted()))) && g_dev.control.size > kControlSize) SamplePssr(out, r, hlx);
 		if (hlx && g_stage_buf.cpu && StageCaptureWanted(out->retire_id)) {
 			const ShaderTextureResource src[5] = {PssrBridge::Tex(r.input), PssrBridge::Tex(r.depth), PssrBridge::Tex(r.motion),
 			                                      g_dev.hlx[kOutput], PssrBridge::Tex(r.output)};
@@ -8386,13 +8399,20 @@ void SetFrameGen(FrameGenMode m) {
 	const MemState ms = m == FrameGenMode::Off ? MemState {} : ReadMemState(true);
 	std::lock_guard lock(g_fg_mode_mutex);
 	g_fg_changes.fetch_add(1);
-	const bool     memory = ms.headroom >= 0 && ms.headroom < kFgResumeMiB;
+	const bool     pssr_mem = Loader::GtaPssr::Live() && m != FrameGenMode::Off &&
+	                          !PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, FgGpuMiB());
+	const bool     memory = (ms.headroom >= 0 && ms.headroom < kFgResumeMiB) || pssr_mem;
 	const bool     paused = m != FrameGenMode::Off && memory;
 	g_fg_paused           = paused;
 	g_framegen            = static_cast<int>(m);
 	if (paused) {
 		char why[256];
-		std::snprintf(why, sizeof(why), "Frame generation waits for memory: %ld MB free or swappable, %ld MB needed.", ms.headroom, kFgResumeMiB);
+		if (pssr_mem) {
+			std::snprintf(why, sizeof(why), "Frame generation waits for memory/GTT headroom: %ld MiB avail, %ld/%ld MiB GTT.",
+			              ms.available, ms.gpu, ms.gpu_limit);
+		} else {
+			std::snprintf(why, sizeof(why), "Frame generation waits for memory: %ld MB free or swappable, %ld MB needed.", ms.headroom, kFgResumeMiB);
+		}
 		SetFgStatus(why);
 	} else {
 		SetFgStatus("");
@@ -8449,7 +8469,12 @@ std::string LiveFrameGenStatus() {
 	const bool on = FrameGen() != FrameGenMode::Off;
 	if (on && st == -1) return "Frame generation could not allocate its guide buffers. Select On to retry.";
 	if (st == -2) return "FG memory release failed; restart required.";
-    if (on && (st == 0 || st == 1 || st == 3 || st == 4)) return "Frame generation: starting (1080p working buffers).";
+    if (on && (st == 0 || st == 1 || st == 3 || st == 4)) {
+		char buf[96];
+		const uint32_t wh = FgWorkingHeight();
+		std::snprintf(buf, sizeof(buf), "Frame generation: starting (%up working buffers).", wh ? wh : 1080u);
+		return buf;
+	}
 	if (!on && (st == 3 || st == 4)) return "Frame generation off: draining and releasing GPU memory.";
 	if (!on && st == 2) return "Frame generation off.";
 	return {};
@@ -8464,15 +8489,21 @@ void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wai
 	const bool hlx_starting = GetMode() == Mode::Hlx && g_hlx_healthy.load() && (g_dev.state.load() != 2 || g_hlx_retire.load() ||
 	                                                                               g_hlx_backend.load() < 0);
 	if (hlx_starting) g_fg_paused = true;
+	const bool pssr_live = Loader::GtaPssr::Live();
 	if (!g_fg_paused.load()) {
 		// (Running, its own GPU buffers are already in the total.)
-		stalled           = ms.stall > kFgStallPause ? stalled + 1 : 0;
-		const bool memory = ms.headroom < kFgPauseMiB || stalled >= kFgStallChecks;
+		const double stall_lim = pssr_live ? PssrLive::kFgPauseMaxPsi : kFgStallPause;
+		stalled           = ms.stall > stall_lim ? stalled + 1 : 0;
+		const bool pssr_guard = pssr_live && !PssrLive::FgKeepSafe(ms.available, ms.gpu, ms.gpu_limit);
+		const bool memory = ms.headroom < kFgPauseMiB || pssr_guard || stalled >= kFgStallChecks;
 		if (memory) { // at once: its buffers stand between a load spike and the OOM killer
 			high = 0;
 			g_fg_paused = true;
 			char why[256];
-			if (stalled >= kFgStallChecks) {
+			if (pssr_guard) {
+				std::snprintf(why, sizeof(why), "Frame generation paused for safety: %ld MiB avail, %ld/%ld MiB GTT. It resumes automatically.",
+				              ms.available, ms.gpu, ms.gpu_limit);
+			} else if (stalled >= kFgStallChecks) {
 				std::snprintf(why, sizeof(why), "Frame generation paused: the system is short of memory (%.0f%% of the time waiting). It resumes by itself.",
 				              ms.stall);
 			} else {
@@ -8484,7 +8515,9 @@ void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wai
 			        ms.swappable, ms.stall, ms.gpu);
 		}
 	} else {
-		const auto wait = FrameGenGuard::ResumeWait(hlx_starting, ms.headroom, ms.stall,
+		const bool pssr_wait_mem = pssr_live && !PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, FgGpuMiB());
+		const long eff_headroom  = pssr_wait_mem ? 0 : ms.headroom;
+		const auto wait = FrameGenGuard::ResumeWait(hlx_starting, eff_headroom, ms.stall,
 		                                               kFgResumeMiB, kFgStallResume, kFgResumeChecks, high);
 		if (wait == FrameGenGuard::Wait::None) {
 			high = 0;
@@ -8977,24 +9010,39 @@ void BoundarySubmitted(uint64_t id, int fence_fd) {
 
 void OutputComplete(uint64_t id, bool reached) {
 	std::lock_guard lock(g_mutex);
-	auto& reader = g_pssr_readers[id % kSlots];
+	const uint64_t slot = id % kSlots;
+	auto& reader = g_pssr_readers[slot];
 	if (Loader::GtaPssr::Enabled()) {
 		if (PssrSamples() || !reached) {
 			LogJson(R"({"event":"pssr_output_eop","id":%llu,"reached":%d,"hlx":%d})", (unsigned long long)id, reached, reader == id);
 		}
-		if (!reached && PssrVerify()) g_pssr_quarantined.store(true);
+		auto& proof = g_proof[slot];
+		if (!reached && PssrVerify()) {
+			g_pssr_quarantined.store(true);
+			if (proof.id == id && proof.guides >= 0) FgComplete(proof.guides, false);
+		}
 		if (reached && g_stage_buf.cpu && StageCaptureWanted(id)) SaveStagePart(id, 0, 5);
-		if (reached && (PssrSamples() || (PssrVerify() && reader == id)) && g_dev.control.size > kControlSize) {
+		const bool full_sample = PssrSamples() || (PssrVerify() && reader == id && proof.id == id && proof.sampled);
+		if (reached && full_sample && g_dev.control.size > kControlSize) {
 			const bool rgb = ReadPssrSamples(id, reader == id);
-			auto& proof = g_proof[id % kSlots];
 			if (PssrVerify() && proof.id == id) {
 				proof.rgb = rgb;
 				if (proof.guides >= 0) FgComplete(proof.guides, rgb);
 			}
+		} else if (reached && PssrVerify() && reader == id && g_dev.control.size > kControlSize) {
+			// Steady-state Phase::Idle: no 6-plane readback; preserve 1-float exposure jump check and FG guide release.
+			float exp_x = 0.0f;
+			std::memcpy(&exp_x, g_dev.control.cpu + kControlSize + slot * kSampleStride + 3072, sizeof(exp_x));
+			CheckPssrExposureJump(slot, exp_x);
+			const auto flag = [&](uint64_t off) {
+				return *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + off + slot * 4);
+			};
+			const bool unpack = flag(kFlags) == 1 && flag(kFailFlags) == 0;
+			if (proof.id == id && proof.guides >= 0) FgComplete(proof.guides, unpack);
 		}
 	}
 	if (reader == id && reached) reader = 0;
-	auto& spatial = g_pssr_spatial[id % kSlots];
+	auto& spatial = g_pssr_spatial[slot];
 	if (spatial == id && reached) spatial = 0;
 	// If the tracker was abandoned, quarantine the slot until process exit.
 	if (!reached) g_hlx_reset.store(true);

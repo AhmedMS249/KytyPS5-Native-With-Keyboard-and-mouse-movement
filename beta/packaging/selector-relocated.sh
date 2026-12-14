@@ -525,23 +525,43 @@ PYJITTER
         # the HDR tone-map bridge. "taa" keeps the v0.1.8 route: HelixSR through the TAA pass inputs. The PSSR route
         # needs what the loader's install gate checks (src/loader/gtaPssrInstall.h): HLX DLSS, Performance (1080p ->
         # 4K), no output override, the 12800 MiB budget, and native FG off or FSR 3 (fixed 2x on the PSSR route).
-        # Anything else keeps the TAA route for this launch. HLX FSR 4 stays on the TAA route: its PSSR exposure input
-        # needs a helper build this package does not ship.
+        # Anything else keeps the TAA route for this launch. In a live PSSR session, the PS menu switches fixed 2x FG
+        # (720p HUD-less), internal render size (1080/1296/1440), and HLX DLSS <-> HLX FSR 4 (via the separate KHL2
+        # exposure helper) for the running session without modifying saved launcher defaults.
         gta_inputs="${candidate_overrides[KYTY_NATIVE_PSSR]:-auto}"
         if [[ "$gta_inputs" == auto || "$gta_inputs" == hlx-hdr ]]; then
             if [[ "$up_kind" == hlx_dlss_e && "$up_preset" == performance && -z "$up_output" &&
                   "${KYTY_DIRECT_MEMORY_MB:-}" == 12800 && "$fg_mode" == off && ( "$up_fg" == off || "$up_fg" == fsr3 ) &&
                   "${candidate_overrides[KYTY_GTA_TEMPORAL]:-0}" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
-                # The install gate refuses live render; live resize stays a TAA-route feature.
+                # Live PSSR graphics changes use PssrLive (KYTY_PSSR_LIVE=1), never TAA live render (KYTY_GTA_LIVE_RENDER).
+                pssr_live=0
+                if [[ "$gta_live_requested" == 1 && "$runtime_backend" == dmoraza &&
+                      "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json ]]; then
+                    pssr_live=1
+                fi
                 gta_live=0 gta_pssr=1
-                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY
+                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY KYTY_FRAMEGEN_TIMING
                 export KYTY_NATIVE_PSSR=hlx-hdr KYTY_GTA_PSSR_BASE=hlx-hdr KYTY_HLX_MEMORY_GUARD=1
                 export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
+                if [[ "$pssr_live" == 1 ]]; then
+                    # Validated PSSR live transaction: 720p working and guide planes, HUD-less pairs only, ready for
+                    # live Off <-> FSR 3 toggles without allocating FG memory while FG is off.
+                    export KYTY_PSSR_LIVE=1 KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_LIVE=1
+                    export KYTY_FRAMEGEN_WORKING_HEIGHT=720 KYTY_FRAMEGEN_GUIDE_HEIGHT=720
+                    export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
+                    export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
+                    export KYTY_FRAMEGEN_RGBA8_HUD_GUARD=1
+                else
+                    unset KYTY_PSSR_LIVE
+                    if [[ "$up_fg" == fsr3 ]]; then
+                        # The tested PSSR FG configuration: 720p working and guide planes, HUD-less pairs only.
+                        export KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_WORKING_HEIGHT=720 KYTY_FRAMEGEN_GUIDE_HEIGHT=720
+                        export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1
+                    else
+                        unset KYTY_PSSR_FRAMEGEN KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT
+                    fi
+                fi
                 if [[ "$up_fg" == fsr3 ]]; then
-                    # The tested PSSR FG configuration: 720p working and guide planes, HUD-less pairs only.
-                    unset KYTY_FRAMEGEN_TIMING
-                    export KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_WORKING_HEIGHT=720 KYTY_FRAMEGEN_GUIDE_HEIGHT=720
-                    export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1
                     echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K) with FSR 3 frame generation. "GTA VI HelixSR inputs = taa" selects the TAA inputs.' >&2
                 else
                     echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K). "GTA VI HelixSR inputs = taa" selects the TAA inputs.' >&2
@@ -727,7 +747,7 @@ if [[ -n "$hlx_unavailable" ]]; then
     export KYTY_UPSCALER=game
     unset KYTY_RENDER_PRESET_PATCH
     if [[ -n "$gta_profile" ]]; then
-        unset KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_NATIVE_PSSR KYTY_GTA_PSSR_BASE KYTY_PSSR_FRAMEGEN
+        unset KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT KYTY_NATIVE_PSSR KYTY_GTA_PSSR_BASE KYTY_PSSR_FRAMEGEN KYTY_PSSR_LIVE KYTY_FRAMEGEN_LIVE
         export KYTY_FRAMEGEN=off
     fi
 fi
@@ -1034,7 +1054,7 @@ fi
 # Report the delivered settings for launcher diagnostics. Driver activation is logged by the core.
 while IFS= read -r name; do
     case "$name" in
-        KYTY_AMM_*|KYTY_DMEM_WINMAP*|KYTY_APR_*|KYTY_THREAD_LAYOUT|KYTY_GUEST_CPU_THREADS|KYTY_SYNC_FASTPATH|KYTY_NATIVE_GPU_TRANSLATE_FAST|KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD|KYTY_NATIVE_GPU_PICK_CURSOR|KYTY_NATIVE_GPU_VA*|KYTY_NATIVE_GPU_PRESPLIT_EXACT|KYTY_NATIVE_GPU_STREAM_VM_RENEW|KYTY_NATIVE_GPU_VM_*|KYTY_FRAMEGEN_*|KYTYPS5_NO_SWAP|KYTY_VRR_ANCHOR|KYTY_PRESENT_DIRECT_DETILE|KYTY_FG_VRR_EARLY_REAL|KYTY_FLIP_SUBMIT_DEPTH|KYTY_VBLANK_LEAD_MS|KYTY_VRR|KYTY_GTA_LIVE_INPLACE|KYTY_GTA_IMAGE_PROBE|KYTY_GTA_TEMPORAL|KYTY_HLX_COLOR_TRANSFER|KYTY_NATIVE_PSSR)
+        KYTY_AMM_*|KYTY_DMEM_WINMAP*|KYTY_APR_*|KYTY_THREAD_LAYOUT|KYTY_GUEST_CPU_THREADS|KYTY_SYNC_FASTPATH|KYTY_NATIVE_GPU_TRANSLATE_FAST|KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD|KYTY_NATIVE_GPU_PICK_CURSOR|KYTY_NATIVE_GPU_VA*|KYTY_NATIVE_GPU_PRESPLIT_EXACT|KYTY_NATIVE_GPU_STREAM_VM_RENEW|KYTY_NATIVE_GPU_VM_*|KYTY_FRAMEGEN_*|KYTYPS5_NO_SWAP|KYTY_VRR_ANCHOR|KYTY_PRESENT_DIRECT_DETILE|KYTY_FG_VRR_EARLY_REAL|KYTY_FLIP_SUBMIT_DEPTH|KYTY_VBLANK_LEAD_MS|KYTY_VRR|KYTY_GTA_LIVE_INPLACE|KYTY_GTA_IMAGE_PROBE|KYTY_GTA_TEMPORAL|KYTY_HLX_COLOR_TRANSFER|KYTY_NATIVE_PSSR|KYTY_PSSR_LIVE|KYTY_PSSR_FRAMEGEN)
             printf '[runtime effective] %s=%s\n' "$name" "${!name}" >&2 ;;
     esac
 done < <(compgen -e)

@@ -28,20 +28,23 @@ struct Layout {
 		if (bytes != Bytes()) return false;
 		if (magic == kSix) return count == 6;
 		if (magic != kSeven || count != 7 || flags != 0x49 || pad) return false;
-		// First KHL2 profile is deliberately closed: no automatic exposure,
-		// masks, early submission, arbitrary strides or aliased regions.
+		// Closed KHL2 FSR4 exposure profile for the three verified GTA VI PSSR render sizes
+		// (1080p/1296p/1440p -> 4K): no auto exposure, masks, early submission, arbitrary strides or aliases.
+		const uint32_t rw = r[0].w, rh = r[0].h;
+		const bool     size_ok = (rw == 1920 && rh == 1080) || (rw == 2304 && rh == 1296) || (rw == 2560 && rh == 1440);
+		if (!size_ok) return false;
 		constexpr uint32_t fmt[] = {71, 22, 29, 1, 1, 71, 22};
 		constexpr uint32_t bpp[] = {8, 4, 4, 1, 1, 8, 4};
 		uint64_t           at    = 0;
 		for (unsigned i = 0; i < 7; ++i) {
 			const auto&    t     = At(i);
-			const uint32_t w     = i < 3 ? 1920 : i == 5 ? 3840 : 1;
-			const uint32_t h     = i < 3 ? 1080 : i == 5 ? 2160 : 1;
+			const uint32_t w     = i < 3 ? rw : i == 5 ? 3840 : 1;
+			const uint32_t h     = i < 3 ? rh : i == 5 ? 2160 : 1;
 			const uint32_t pitch = ((w * bpp[i] + 255u) & ~255u) / bpp[i];
 			if (t.w != w || t.h != h || t.format != fmt[i] || t.bpp != bpp[i] || t.pitch != pitch ||
 			    t.offset != at || t.pad)
 				return false;
-			at = (at + pitch * h * bpp[i] + 65535) & ~uint64_t(65535);
+			at = (at + static_cast<uint64_t>(pitch) * h * bpp[i] + 65535) & ~uint64_t(65535);
 		}
 		return total == at;
 	}
