@@ -20,7 +20,9 @@
 #include "libs/agc.h"
 #include "libs/controller.h"
 #include "libs/libs.h"
+#include "loader/keroseneProbe.h"
 #include "loader/systemContent.h"
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1150,8 +1152,39 @@ void StartControlSocket() {
 				} else if (line == "cpshadow") {
 					DemandedCpShadowCheck().store(true);
 					std::snprintf(reply, sizeof(reply), "ok comparing the CP shadow with the CPU copy when the gfx ring is next idle (cpshadow_N.txt)\n");
+				} else if (line == "trainer status") {
+					const int st = Loader::KeroseneProbe::Status();
+					const int res = Loader::KeroseneProbe::Result();
+					const int tm = Loader::KeroseneProbe::State(KK::ReadTime);
+					const int frz = Loader::KeroseneProbe::State(KK::Freeze);
+					std::snprintf(reply, sizeof(reply), "status=%d result=%d time=%d freeze=%d\n", st, res, tm, frz);
+				} else if (char key[32]; std::sscanf(line.c_str(), "menu key %31s", key) == 1) {
+					SDL_Keycode kc = SDLK_UNKNOWN;
+					SDL_Scancode sc = SDL_SCANCODE_UNKNOWN;
+					if (std::strcmp(key, "f10") == 0) { kc = SDLK_F10; sc = SDL_SCANCODE_F10; }
+					else if (std::strcmp(key, "up") == 0) { kc = SDLK_UP; sc = SDL_SCANCODE_UP; }
+					else if (std::strcmp(key, "down") == 0) { kc = SDLK_DOWN; sc = SDL_SCANCODE_DOWN; }
+					else if (std::strcmp(key, "left") == 0) { kc = SDLK_LEFT; sc = SDL_SCANCODE_LEFT; }
+					else if (std::strcmp(key, "right") == 0) { kc = SDLK_RIGHT; sc = SDL_SCANCODE_RIGHT; }
+					else if (std::strcmp(key, "return") == 0) { kc = SDLK_RETURN; sc = SDL_SCANCODE_RETURN; }
+					else if (std::strcmp(key, "escape") == 0) { kc = SDLK_ESCAPE; sc = SDL_SCANCODE_ESCAPE; }
+					if (kc == SDLK_UNKNOWN) {
+						std::snprintf(reply, sizeof(reply), "unknown key %s\n", key);
+					} else {
+						SDL_Event ev {};
+						ev.type = SDL_EVENT_KEY_DOWN;
+						ev.key.key = kc;
+						ev.key.scancode = sc;
+						ev.key.down = true;
+						SDL_PushEvent(&ev);
+						std::this_thread::sleep_for(std::chrono::milliseconds(40));
+						ev.type = SDL_EVENT_KEY_UP;
+						ev.key.down = false;
+						SDL_PushEvent(&ev);
+						std::snprintf(reply, sizeof(reply), "ok menu key %s\n", key);
+					}
 				} else {
-					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, pad play FILE [ELAPSED], ping\n");
+					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, pad play FILE [ELAPSED], trainer status, menu key KEY, ping\n");
 				}
 				::send(c, reply, std::strlen(reply), MSG_NOSIGNAL);
 				line.clear();

@@ -30,11 +30,19 @@ def verify(root, save=None):
             raise ValueError(f'duplicate {kind} {key}')
         records[kind][key] = event
 
+    helper_info = dict(routes=[], queues=[], dlss_inits=[], dlss_creates=[], dlss_frames=0, dlss_errors=0)
+    trainer_info = dict(install=None, bindings=None, actions=[])
     with (root / 'game.log').open(errors='replace') as f:
         for line in f:
             if line.startswith('{"event":"mfsr2_dispatch"'):
                 src = json.loads(line)
                 index('mfsr2_dispatch', src['source'], src)
+            elif 'Kerosene probe: runtime identity checks ' in line:
+                trainer_info['bindings'] = line.strip()
+            elif 'Kerosene probe: install result ' in line:
+                trainer_info['install'] = line.strip()
+            elif 'Offline trainer action ' in line:
+                trainer_info['actions'].append(line.strip())
     with (root / 'upscaler-events.jsonl').open() as f:
         for line in f:
             e = json.loads(line)
@@ -46,6 +54,20 @@ def verify(root, save=None):
                         if s.startswith('HLX_FFX id='):
                             data = dict(x.split('=', 1) for x in s.split()[1:] if '=' in x)
                             index('api', int(data['id']), data)
+                        elif s.startswith('HLX_SERVER DLSS E route:'):
+                            helper_info['routes'].append(s.strip())
+                        elif s.startswith('HLX_SERVER queue '):
+                            helper_info['queues'].append(s.strip())
+                        elif s.startswith(('HLX_DLSS init ', 'HLX_DLSS_VK init ')):
+                            helper_info['dlss_inits'].append(s.strip())
+                        elif s.startswith(('HLX_DLSS create ', 'HLX_DLSS_VK create ')):
+                            helper_info['dlss_creates'].append(s.strip())
+                        elif s.startswith('HLX_SERVER frame ') and 'backend=dlss_e_' in s:
+                            data = dict(x.split('=', 1) for x in s.split()[2:] if '=' in x)
+                            if data.get('status') == '0' and data.get('dispatch') == '0':
+                                helper_info['dlss_frames'] += 1
+                            else:
+                                helper_info['dlss_errors'] += 1
             if kind == 'temporal_done' and e['route'] != 'pssr':
                 raise ValueError('mixed temporal routes')
             if kind == 'pssr_packet':
@@ -127,6 +149,12 @@ def verify(root, save=None):
         watch = list(csv.DictReader(f))
     out = dict(title=len(rows), packets=counts['pssr_packet'], success=len(completed), verified_rgb=len(written),
                camera=len(cameras), consumer_eop=len(consumed), api=len(records['api']),
+               backends=Counter(row['temporal_done']['backend'] for row in completed),
+               exposure_bound=sum(1 for row in completed if row['pssr_pack_eop']['exposure_bound']),
+               exposure_unbound=sum(1 for row in completed if not row['pssr_pack_eop']['exposure_bound']),
+               auto_exposure=sum(1 for row in completed if row['pssr_pack_eop'].get('auto_exposure')),
+               helper=helper_info,
+               trainer=trainer_info,
                first_last_use=[consumed[k]['source'] for k in (0, -1)] if consumed else [],
                actions=Counter(p['reason'] for p in records['pssr_packet'].values()),
                min_available=min(int(x['available_MiB']) for x in watch), max_gtt=max(int(x['gtt_MiB']) for x in watch),
@@ -144,8 +172,17 @@ if __name__ == '__main__':
     parser.add_argument('run', type=Path)
     parser.add_argument('--joined', type=Path)
     parser.add_argument('--require-use', action='store_true')
+    parser.add_argument('--require-backend', choices=('fsr4', 'dlss'))
     args = parser.parse_args()
     report = verify(args.run, args.joined)
     print(json.dumps(report, indent=2))
     if args.require_use and not report['consumer_eop']:
         raise SystemExit('No matching GPU-completed title consumer')
+    if args.require_backend == 'dlss':
+        if not report['backends'].get(1) or report['backends'].get(0):
+            raise SystemExit(f"Expected DLSS backend only, got {dict(report['backends'])}")
+        if not report['helper']['dlss_creates'] or not report['helper']['dlss_frames'] or report['helper']['dlss_errors']:
+            raise SystemExit(f"Missing or failed DLSS helper confirmation: {report['helper']}")
+    elif args.require_backend == 'fsr4':
+        if not report['backends'].get(0) or report['backends'].get(1):
+            raise SystemExit(f"Expected FSR4 backend only, got {dict(report['backends'])}")

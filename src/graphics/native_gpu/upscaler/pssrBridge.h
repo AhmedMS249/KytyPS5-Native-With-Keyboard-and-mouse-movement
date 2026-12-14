@@ -221,12 +221,12 @@ inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const 
 	return true;
 }
 
-inline uint32_t HlxFlags(const Pssr::Request& r) {
+inline uint32_t HlxFlags(const Pssr::Request& r, bool auto_exposure_fallback = false) {
 	// Explicit KHL2 exposure is mutually exclusive with automatic exposure.
-	// Preserve the supplied pre-exposure
-	// separately and request auto exposure only when the title requested it.
+	// Preserve the supplied pre-exposure separately and request auto exposure
+	// only when the title requested it or an explicit KHL1 fallback asks for it.
 	return Temporal::kDynamic | Temporal::kHdr | Temporal::kInverted |
-	       ((r.flags & Pssr::kAutoExposure) ? Temporal::kAutoExposure : 0u);
+	       (((r.flags & Pssr::kAutoExposure) || auto_exposure_fallback) ? Temporal::kAutoExposure : 0u);
 }
 
 // The probe's log policy: the first kFirst packets, then one in kEvery, and any packet whose kind changed.

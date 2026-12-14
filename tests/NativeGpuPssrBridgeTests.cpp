@@ -285,6 +285,7 @@ void TestHlxContract() {
 	Packet p = Gta1080();
 	Check(ParseMode("hlx-hdr") == Mode::HlxHdr, "explicit HDR choice");
 	Check(usable(p) && HlxFlags(p.r) == 0x49, "HDR, inverted, dynamic, finite, no implicit auto exposure");
+	Check(HlxFlags(p.r, true) == 0x69, "explicit KHL1 auto-exposure fallback sets 0x20");
 	p.r.flags |= Pssr::kReset | Pssr::kAutoExposure;
 	p.e.title_flags |= Pssr::kAutoExposure;
 	Check(usable(p) && HlxFlags(p.r) == 0x69, "auto exposure requested, reset is per frame");

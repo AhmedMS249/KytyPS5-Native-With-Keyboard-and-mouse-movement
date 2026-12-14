@@ -471,6 +471,13 @@ bool PssrExposure() {
 	}();
 	return requested && Loader::GtaPssr::Enabled();
 }
+bool PssrAutoExposureFallback() {
+	static const bool requested = [] {
+		const auto* opt = std::getenv("KYTY_PSSR_AUTO_EXPOSURE");
+		return opt && std::strcmp(opt, "1") == 0;
+	}();
+	return requested && Loader::GtaPssr::Enabled() && !PssrExposure();
+}
 bool PssrSamples() {
 	static const bool requested = [] {
 		const auto* opt = std::getenv("KYTY_PSSR_TRACE");
@@ -1109,7 +1116,10 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 		g_hlx_reset.store(true);
 	}
 	LogJson("{\"event\":\"hlx_startup\",\"phase\":\"textures_imported\"}");
-	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\"}", l.flags);
+	LogJson("{\"event\":\"hlx_connected\",\"flags\":\"0x%x\",\"protocol\":\"%s\",\"backend\":\"%s\",\"exposure\":%d}",
+	        l.flags, exposure ? "khl2" : "khl1",
+	        backend == UpscalerKind::HlxDlss ? "hlx_dlss_e" : backend == UpscalerKind::HlxFull ? "hlx_fsr4_full" : "hlx_fsr4",
+	        exposure ? 1 : 0);
 	if (backend == UpscalerKind::Hlx) {
 		HlxTierStart(); // (HLX FSR 4 only: DLSS has no tiers; a DLSS helper switched live to FSR 4 arms in HlxTierNote)
 	}
@@ -3172,9 +3182,10 @@ void Worker() {
 			continue;
 		}
 		if (s->stage == kPssrStage && Loader::GtaPssr::Enabled()) {
-			LogJson(R"({"event":"pssr_pack_eop","id":%llu,"source":%llu,"formats":[%u,%u,%u],"exposure_bound":%d})",
+			LogJson(R"({"event":"pssr_pack_eop","id":%llu,"source":%llu,"formats":[%u,%u,%u],"exposure_bound":%d,"auto_exposure":%d})",
 			        (unsigned long long)s->id, (unsigned long long)s->source_id, g_dev.region[kColor].format,
-			        g_dev.region[kDepth].format, g_dev.region[kMotion].format, s->res[kExposure].present);
+			        g_dev.region[kDepth].format, g_dev.region[kMotion].format, s->res[kExposure].present,
+			        (g_layout_flags.load(std::memory_order_relaxed) & Temporal::kAutoExposure) ? 1 : 0);
 			if (s->res[kExposure].present) {
 				// The scalar mapping was measured on replicated RGBA. Validate the actual
 				// same-frame source after the pack EOP before letting FSR consume X.
@@ -6282,7 +6293,7 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	s->source_id = e.dispatch_id ? e.dispatch_id : seq;
 	s->packet = packet;
 	s->stage = kPssrStage;
-	s->pssr_flags = PssrBridge::HlxFlags(r);
+	s->pssr_flags = PssrBridge::HlxFlags(r, PssrAutoExposureFallback());
 	s->res[kColor] = {0, PssrBridge::Tex(r.input), true};
 	s->res[kDepth] = {0, PssrBridge::Tex(r.depth), true};
 	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};
