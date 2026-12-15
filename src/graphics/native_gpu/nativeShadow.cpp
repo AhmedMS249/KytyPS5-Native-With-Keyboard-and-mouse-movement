@@ -8,6 +8,7 @@
 #include "graphics/native_gpu/nativeCompletion.h"
 #include "graphics/native_gpu/nativeJobsAhead.h"
 #include "graphics/native_gpu/nativePm4.h"
+#include "graphics/native_gpu/nativeStreamFlush.h"
 #include "graphics/native_gpu/nativeSubmit.h" // KYTY_GEM_BACKING_SUPPORTED + NativeSubmitter
 #include "graphics/native_gpu/nativeWatch.h"
 #include "graphics/native_gpu/shaderPatcher.h"
@@ -4367,7 +4368,7 @@ public:
 	// GPU, or the chain is older than `max_s`.
 	bool StreamCloseWanted(double max_s) {
 		std::lock_guard<std::mutex> lock(m_mutex);
-		return m_stream != StreamState::Off && (m_stream_hold || NowSecShadow() - m_stream_head_t > max_s);
+		return m_stream != StreamState::Off && (m_stream_hold || NowSecShadow() - m_stream_head_t > (m_stream_max_s > 0.0 ? std::min(max_s, m_stream_max_s) : max_s));
 	}
 	void EndOpenStream() {
 #if KYTY_GEM_BACKING_SUPPORTED
@@ -6017,35 +6018,23 @@ private:
 			return v && v[0] == '1';
 		}();
 		const bool changed = renew_on_remap && m_gem->VaChanges() != m_stream_head_generation;
-		// KYTY_HLX_EARLY_RELEASE (SetGfxInFence): a part appended to the open chain would run without the kernel's wait for
-		// the HLX helper's job; end the chain and send it as a CS, which waits.
-		if (changed || required_va > m_stream_head_va || m_gem->ListedHandlesGen() != m_stream_handles_gen || m_submitter->GfxInFencePending(SlotTarget(0).ring)) {
+		// Retain the fork's fresh-CS synchronization on stale VA and helper fences.
+		const bool closing = m_stream_final || m_disabled || m_end_at_boundary;
+		const bool aged = m_stream_max_s > 0.0 && NowSecShadow() - m_stream_head_t > m_stream_max_s;
+		const auto action = DecideStreamContFlush({batch.empty(), closing, aged,
+		    m_submitter->GfxInFencePending(SlotTarget(0).ring), changed || required_va > m_stream_head_va,
+		    m_gem->ListedHandlesGen() != m_stream_handles_gen});
+		if (action == StreamContAction::Skip) return;
+		if (action != StreamContAction::EmitClosingChunk && action != StreamContAction::NormalChunk) {
 			PublishStreamLocked(m_stream_pending, 0, 0);
-			m_stream       = StreamState::Off;
+			m_stream = StreamState::Off;
 			m_cp_stream_on = false;
 			m_stream_breaks++;
+			if (action == StreamContAction::BreakAge) m_stream_age_breaks++;
 			SubmitBufferLocked(batch, 0);
 			return;
 		}
-		// KYTY_NATIVE_GPU_STREAM_MAX_MS: amdgpu times the head's CS, not the progress inside it, so a legal long stream
-		// (a level load chained chunk after chunk) would be reset as a hang. Past the bound the chain ends here, at a chunk
-		// boundary, as before a blocking slot wait (SetBeforeBlockingWait), and this chunk goes as a CS of its own with
-		// its resume in front (CpShadowBatch::Front); the DCB's later chunks follow as CSs, the next DCB streams again.
-		if (m_stream_max_s > 0.0 && !m_stream_final && NowSecShadow() - m_stream_head_t > m_stream_max_s) {
-			PublishStreamLocked(m_stream_pending, 0, 0);
-			m_stream       = StreamState::Off;
-			m_cp_stream_on = false;
-			m_stream_breaks++;
-			if (m_stream_age_breaks++ < 4) {
-				std::fprintf(stderr, "native shadow: stream head older than %.0f ms (KYTY_NATIVE_GPU_STREAM_MAX_MS): chain ended at chunk %u, "
-				                     "the rest goes as CSs\n",
-				             m_stream_max_s * 1e3, m_stream_pending);
-			}
-			SubmitBufferLocked(batch, 0);
-			return;
-		}
-		// A buffer created since the head CS is not in its BO list: end the chain there.
-		const bool end = m_stream_final || m_disabled || m_end_at_boundary;
+		const bool end = closing || action == StreamContAction::EmitClosingChunk;
 		std::vector<uint32_t> ib;
 		AppendStreamDoneLocked(ib, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
 		const size_t done_dw = ib.size();
@@ -6080,6 +6069,7 @@ private:
 			// which the ring runs after the head's. CP shadowing's front for a CS is SubmitBufferLocked's.
 			PublishStreamLocked(m_stream_pending, 0, 0);
 			m_stream = StreamState::Off;
+			m_cp_stream_on = false;
 			batch.assign(ib.begin(), ib.begin() + static_cast<std::ptrdiff_t>(done_dw));
 			batch.insert(batch.end(), ib.begin() + static_cast<std::ptrdiff_t>(content_from), ib.begin() + static_cast<std::ptrdiff_t>(content));
 			m_stream_fallbacks++;
@@ -8827,9 +8817,9 @@ private:
 			} else if (p0_poll != 0) {
 				m_rewind_rest->p0_invalid = p0_poll;
 			}
-			bool round_work = false;
+
 			while (!m_round.empty()) {
-				round_work = true;
+	
 				// Out of the deque first: TranslateComputeAhead takes jobs from the middle of it.
 				Job job = std::move(m_round.front());
 				m_round.pop_front();
@@ -8930,7 +8920,8 @@ private:
 			}
 			// A streamed DCB's chain must end even when the last pump added nothing: the CP waits for it. A chain kept
 			// open on a REWIND (KYTY_NATIVE_GPU_REWIND_STREAM) gets no empty chunk on every look at the REWIND.
-			if (Shadow::Instance().StreamActive() && (round_work || Shadow::Instance().StreamFinalPending() || !m_rewind_rest)) {
+			if (Shadow::Instance().StreamActive() && (Shadow::Instance().StreamFinalPending() || !m_rewind_rest)) {
+				if (!m_rewind_rest) Shadow::Instance().StreamFinal();
 				Shadow::Instance().FlushBatch();
 				m_batch++;
 				m_last_cs.store(Shadow::Instance().TakeLastSeq(), std::memory_order_release);
@@ -9435,7 +9426,7 @@ private:
 			// (what a whole DCB's preamble holds) gave the first draws of a chunk the targets and formats of
 			// its last ones, and GT7's first chunked frame hung with vertex waves stuck exporting.
 			// In a stream the chunks after the first carry on in the same IB: no preamble at all.
-			const bool continues = (c > 0 || cont_stream) && stream && !slice_head && Shadow::Instance().StreamActive();
+			const bool continues = (c > 0 || cont_stream) && stream && !slice_head && Shadow::Instance().StreamContActive();
 			slice_head           = false;
 			if (!agr) {
 				Shadow::Instance().SetPreambleFromStart(true);
