@@ -61,7 +61,7 @@ class HelixImageSelectorTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.select({PSSR: bad}), {})
 
-    def select_gta(self, options):
+    def select_gta(self, options, cpus=None, profile_name="PPSA38500-01.002.001-f32c890c6adf.tested.json"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             script = shutil.copy(Path(__file__).with_name("selector-relocated.sh"), root)
@@ -70,7 +70,7 @@ class HelixImageSelectorTest(unittest.TestCase):
             gta_bin.write_text("#!/bin/sh\nexit 0\n")
             gta_bin.chmod(0o700)
             (root / "tools/upscaler-scan").mkdir(parents=True)
-            profile = root / "PPSA38500-01.002.001-f32c890c6adf.tested.json"
+            profile = root / profile_name
             profile.write_text('{"capabilities":{"upscaler":{"state":"available"},"frame_generation":{"state":"available"}},"runtime":{"adapter":"taa_static_v1"}}')
             (root / "tools/upscaler-scan/kyty-upscaler-scan").write_text(f'import sys\nprint("{profile}")\n')
             (root / "prepare-runtime.py").write_text(
@@ -98,10 +98,51 @@ class HelixImageSelectorTest(unittest.TestCase):
                        KYTY_EMULATOR_SELECTOR_DRY_RUN="1", KYTYPS5_ZSWAP_SHRINKER="auto",
                        KYTY_NATIVE_UPSCALER_BUILD="1", KYTY_UPSCALER="hlx_dlss_e",
                        KYTY_UPSCALE_PRESET="performance")
+            if cpus is not None:
+                nproc = root / "nproc"
+                nproc.write_text(f"#!/bin/sh\necho {cpus}\n")
+                nproc.chmod(0o700)
+                env["PATH"] = str(root) + os.pathsep + env["PATH"]
             env.update(options)
             result = subprocess.run(["bash", script, "--game", "/fake/gta"], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines()) if k.startswith("KYTY_")}
+
+    def test_audit_arms(self):
+        fast = "KYTY_NATIVE_GPU_TRANSLATE_FAST"
+        ahead = "KYTY_NATIVE_GPU_LABEL_AHEAD"
+        layout = "KYTY_THREAD_LAYOUT"
+        audio = "KYTY_GUEST_CPU_THREADS"
+        blocked = ("KYTY_PRESENT_DIRECT_DETILE", "KYTY_AMM_WINMAP", "KYTY_DMEM_WINMAP")
+        # Hostile inherited settings must be gone even on retry / safe launch.
+        audit = dict.fromkeys(blocked, "1")
+        audit.update(KYTYPS5_UPSTREAM_AUDIT="1", KYTY_DMEM_WINMAP_RANGES="0x10000+0x20000", KYTY_AMM_WINMAP_BATCH="1")
+        for arm in ({}, {fast: "1"}, {ahead: "1"}, {layout: "1"}, {fast: "0", ahead: "0", layout: "host"},
+                    {fast: "1", ahead: "1", layout: "1"}, {layout: "0", audio: "AjmWorker"},
+                    {fast: "01", ahead: "1 "}, {fast: "1", ahead: "1", "KYTYPS5_SAFE_LAUNCH": "1"}):
+            with self.subTest(arm=arm):
+                got = self.select_gta({**audit, **arm}, cpus=16)
+                for key in blocked:
+                    self.assertEqual(got.get(key), "0")
+                self.assertNotIn("KYTY_AMM_WINMAP_BATCH", got)
+                self.assertNotIn("KYTY_DMEM_WINMAP_RANGES", got)
+                for key in (fast, ahead):
+                    value = arm.get(key)
+                    self.assertEqual(got.get(key), value if value in ("0", "1") and "KYTYPS5_SAFE_LAUNCH" not in arm else None)
+                if "KYTYPS5_SAFE_LAUNCH" not in arm:
+                    self.assertEqual(got.get(layout), arm.get(layout, "host"))
+                    self.assertEqual(got.get(audio), arm.get(audio, ""))
+        small = self.select_gta({"KYTYPS5_UPSTREAM_AUDIT": "1"}, cpus=12)
+        for key in (fast, ahead, layout, audio):
+            self.assertNotIn(key, small)
+        self.assertEqual(self.select_gta({layout: "1", audio: "AjmWorker"}, cpus=12).get(audio), "AjmWorker")
+
+    def test_live_profile_is_executable_specific(self):
+        for profile in ("PPSA38500-01.002.001-4a8b2d1dc72d.tested.json", "PPSA38500-01.002.002-f32c890c6adf.tested.json"):
+            with self.subTest(profile=profile):
+                got = self.select_gta({"KYTYPS5_UPSTREAM_AUDIT": "1"}, profile_name=profile)
+                for key in ("KYTY_PSSR_LIVE", "KYTY_GTA_LIVE_RENDER", "KYTY_FRAMEGEN_LIVE"):
+                    self.assertNotIn(key, got)
 
     def test_gta_temporal_defaults_and_overrides(self):
         base = self.select_gta({})
