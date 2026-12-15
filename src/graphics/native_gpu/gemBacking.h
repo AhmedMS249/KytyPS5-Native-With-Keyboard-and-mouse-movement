@@ -652,6 +652,9 @@ public:
 		for (auto& r: m_retired) {
 			CloseBo(r.second);
 		}
+		for (auto& g: m_retired_grace) {
+			CloseBo(g.bo);
+		}
 		CloseBo(m_tlb_bo);
 		if (m_kfd_fd >= 0) {
 			::close(m_kfd_fd);
@@ -2429,7 +2432,7 @@ public:
 			return;
 		}
 		DrainRetiredUnlocked(m_last_flushed_va_changes.load(std::memory_order_acquire));
-		m_has_retired.store(!m_retired.empty(), std::memory_order_release);
+		m_has_retired.store(!m_retired.empty() || !m_retired_grace.empty(), std::memory_order_release);
 	}
 
 	// KFD queues reach the VM through the KFD VMIDs' TLBs, which a render-node GEM_VA change does not
@@ -4037,11 +4040,24 @@ private:
 	}
 
 	void DrainRetiredUnlocked(uint64_t flushed_changes) const {
+		// Optional grace for flushed retirements; preserve the monotonic flush watermark.
+		static const Common::Live::Int release_grace("KYTY_NATIVE_GPU_RELEASE_GRACE_MS", 0);
+		const int64_t grace_ms = std::clamp<int64_t>(release_grace.Get(), 0, 3600000);
+		int64_t now_ms = 0;
+		if (grace_ms > 0 || !m_retired_grace.empty()) {
+			timespec now_ts {};
+			clock_gettime(CLOCK_MONOTONIC, &now_ts);
+			now_ms = int64_t(now_ts.tv_sec) * 1000 + now_ts.tv_nsec / 1000000;
+		}
 		std::erase_if(m_retired, [&](auto& r) {
-			if (r.first > flushed_changes) {
-				return false;
-			}
-			CloseBo(r.second);
+			if (r.first > flushed_changes) return false;
+			if (grace_ms > 0) m_retired_grace.push_back({now_ms + grace_ms, r.second});
+			else CloseBo(r.second);
+			return true;
+		});
+		std::erase_if(m_retired_grace, [&](auto& g) {
+			if (g.deadline_ms > now_ms) return false;
+			CloseBo(g.bo);
 			return true;
 		});
 	}
@@ -5252,6 +5268,8 @@ private:
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	mutable std::atomic<uint64_t> m_last_flushed_va_changes {0}; // highest VaChanges confirmed flushed on KFD
 	mutable std::vector<std::pair<uint64_t, Bo>> m_retired; // (VaChanges when moved off, buffer): ReleaseRetired
+	struct RetiredGrace { int64_t deadline_ms; Bo bo; };
+	mutable std::vector<RetiredGrace> m_retired_grace;
 	mutable std::atomic<bool>     m_has_retired {false};    // lock-free check for pending m_retired entries
 	std::atomic<bool>             m_kfd_queues_used {false}; // SetKfdQueuesUsed
 	mutable uint64_t              m_kfd_va_next = 0x600000000000ull; // private VAs of the KFD allocations
