@@ -16,3 +16,4 @@ so these are starting values the player can change in the game's settings.
 | PPSA38500.json | Grand Theft Auto VI 01.002.001 | HLX FSR 4, Performance preset, 4K output, FSR 3 frame generation, FIFO, native ray tracing |
 
 December 15: the five upstream board-1 switches (PICK_CURSOR, SYNC_FASTPATH, APR_ONE_POLLER, AMPR_CROSS_WAKE, CTX_PRIORITY=low) are included for PPSA38500; existing fork upscaler/presentation choices are retained.
+Regional PPSA01547/PPSA29660 profiles restored with upstream streaming defaults and the fork's DLSS/FG selection.
