@@ -26,6 +26,8 @@ static std::atomic<unsigned>  gem_close_calls {0};
 static std::atomic<uint64_t>  query_point {0};
 static unsigned gfx_flushes = 0, kfd_flushes = 0;
 static bool missing_live_flush = false;
+static int vm_flush_errno = 0;
+static unsigned vm_flush_calls = 0;
 
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
 	va_list args;
@@ -45,6 +47,8 @@ extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
 	} else if (request == DRM_IOCTL_AMDGPU_VM) {
 		auto& vm = *static_cast<union drm_amdgpu_vm*>(argument);
 		if (vm.in.op == GemBacking::kVmOpBc250Flush) {
+			++vm_flush_calls;
+			if (vm_flush_errno) { errno = vm_flush_errno; return -1; }
 			if (missing_live_flush) {
 				errno = EINVAL;
 				return -1;
@@ -469,6 +473,23 @@ int main(int argc, char** argv) {
 	    },
 	    "kept-window repair failure fails closed");
 
+	{
+		auto g = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+		vm_flush_calls = 0;
+		vm_flush_errno = ETIMEDOUT;
+		Check(g->LiveVmFlush(8) == -ETIMEDOUT && g->LiveVmFlush(8) == -ETIMEDOUT && vm_flush_calls == 2, "transient timeout retries");
+		vm_flush_errno = 0;
+		Check(g->LiveVmFlush(8) == 0 && vm_flush_calls == 3, "successful retry");
+		vm_flush_errno = EOPNOTSUPP;
+		Check(g->LiveVmFlush(8) == -EOPNOTSUPP && g->LiveVmFlush(8) == -EOPNOTSUPP && vm_flush_calls == 4, "unsupported flush latches after success");
+		for (int err: {EINVAL, ENOTTY, EOPNOTSUPP}) {
+			auto unsupported = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+			vm_flush_errno = err;
+			unsigned before = vm_flush_calls;
+			Check(unsupported->LiveVmFlush(8) == -EOPNOTSUPP && unsupported->LiveVmFlush(8) == -EOPNOTSUPP && vm_flush_calls == before + 1, "unsupported initial flush latches");
+		}
+		vm_flush_errno = 0;
+	}
 	::munmap(reservation, 0x400000);
 	std::puts("NativeGpuMappingSyncTests: passed (VA_DEFER=0/1, timeouts, rejections, aliases, fail-closed)");
 }

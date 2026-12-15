@@ -2393,14 +2393,15 @@ public:
 		const int r = Ioctl(DRM_IOCTL_AMDGPU_VM, &vm);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		const auto ns = static_cast<uint64_t>(std::max<int64_t>(0, (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
-		if (r == -EINVAL && m_live_flush.load(std::memory_order_relaxed) == 0) {
-			m_live_flush.store(-1, std::memory_order_relaxed);
-			std::fprintf(stderr, "GemBacking: the kernel has no AMDGPU_VM_OP_BC250_FLUSH (live VM flush)\n");
+		if (r == -EOPNOTSUPP || ((r == -EINVAL || r == -ENOTTY) && m_live_flush.load(std::memory_order_relaxed) == 0)) {
+			if (m_live_flush.exchange(-1, std::memory_order_relaxed) >= 0)
+				std::fprintf(stderr, "GemBacking: live VM flush unavailable (%s)\n", std::strerror(-r));
 			return -EOPNOTSUPP;
 		}
 		const uint64_t flags = r == 0 ? vm.out.flags : 0;
 		if (r == 0) {
-			if (m_live_flush.exchange(1, std::memory_order_relaxed) == 0) {
+			int unknown = 0;
+			if (m_live_flush.compare_exchange_strong(unknown, 1, std::memory_order_relaxed)) {
 				std::fprintf(stderr, "GemBacking: live VM flush on (AMDGPU_VM_OP_BC250_FLUSH): gfx VMIDs 0x%04llx, KFD VMIDs 0x%04llx, %s, %.1f us\n",
 				             static_cast<unsigned long long>(flags & 0xffffu), static_cast<unsigned long long>((flags >> 16u) & 0xffffu),
 				             (flags & kVmFlushOutCredited) != 0 ? "credited" : "not credited", static_cast<double>(ns) / 1e3);
