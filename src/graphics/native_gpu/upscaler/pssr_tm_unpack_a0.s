@@ -24,18 +24,25 @@
   s_mov_b32 s18, 0x49742400                 // 1e6f
   s_mov_b32 s19, 0x477fe000                 // 65504.0f
   s_mov_b32 s40, 0x3f7f9db2                 // 0.9985f
+  s_mov_b64 s[22:23], exec
+  s_ff1_i32_b64 s16, exec
   s_waitcnt lgkmcnt(0)
+  s_lshl_b64 exec, 1, s16
   image_load v3, v[8:9], s[32:39] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
-  image_load v[4:7], v[1:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+  s_mov_b64 exec, s[22:23]
+  image_load v[4:6], v[1:2], s[8:15] dmask:0x7 dim:SQ_RSRC_IMG_2D unorm
   s_waitcnt vmcnt(0)
+  s_lshl_b64 exec, 1, s16
   v_cmp_lt_f32 vcc, s17, v3
   v_cmp_gt_f32 s[20:21], s18, v3
   s_and_b64 vcc, vcc, s[20:21]
   v_cndmask_b32 v3, 1.0, v3, vcc
-  // inv_exp = 1.0 / exp (rcp + 1 Newton-Raphson step)
+  // inv_exp = 1.0 / exp (rcp + 1 Newton-Raphson step), computed once per wave
   v_rcp_f32 v10, v3
   v_fma_f32 v11, -v3, v10, 2.0
   v_mul_f32 v3, v10, v11
+  v_readfirstlane_b32 s16, v3
+  s_mov_b64 exec, s[22:23]
 .irp i, 0, 1, 2
   v_max_f32 v10, 0, v[4+\i]
   v_min_f32 v10, s40, v10                   // y = clamp(y, 0, 0.9985)
@@ -45,7 +52,7 @@
   v_fma_f32 v13, -v11, v12, 2.0
   v_mul_f32 v12, v12, v13                   // 1 / (1 - y^2)
   v_mul_f32 v10, v10, v12                   // u = y^2 / (1 - y^2)
-  v_mul_f32 v10, v10, v3                    // c = u / exp
+  v_mul_f32 v10, s16, v10                   // c = u / exp
   v_max_f32 v10, 0, v10
   v_min_f32 v[4+\i], s19, v10
 .endr

@@ -110,12 +110,16 @@
 
   // --- Bit 1: Reversible exposed perceptual Reinhard+sqrt compression ---
   // u = max(0, c * exp), y = sqrt(min(0.999, u / (1 + u))). Preserves alpha.
+  // Load 1x1 src_exp once on the first active lane and broadcast to an SGPR.
   s_load_dwordx8 s[16:23], s[0:1], 0x60
   v_mov_b32 v8, 0
   v_mov_b32 v9, 0
   s_mov_b32 s40, 0x358637bd                 // 1e-6f
   s_mov_b32 s41, 0x49742400                 // 1e6f
   s_mov_b32 s42, 0x3f7fbe77                 // 0.999f
+  s_mov_b64 s[34:35], exec
+  s_ff1_i32_b64 s43, exec
+  s_lshl_b64 exec, 1, s43
   s_waitcnt lgkmcnt(0)
   image_load v3, v[8:9], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
   s_waitcnt vmcnt(0)
@@ -123,8 +127,10 @@
   v_cmp_gt_f32 s[36:37], s41, v3
   s_and_b64 vcc, vcc, s[36:37]
   v_cndmask_b32 v3, 1.0, v3, vcc            // safe exposure
+  v_readfirstlane_b32 s43, v3
+  s_mov_b64 exec, s[34:35]
 .irp i, 0, 1, 2
-  v_mul_f32 v10, v[4+\i], v3
+  v_mul_f32 v10, s43, v[4+\i]
   v_max_f32 v10, 0, v10                     // u = max(0, c * exp)
   v_add_f32 v11, 1.0, v10                   // denom = 1 + u
   v_rcp_f32 v12, v11

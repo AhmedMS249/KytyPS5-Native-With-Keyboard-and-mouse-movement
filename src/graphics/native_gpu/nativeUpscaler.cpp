@@ -1181,7 +1181,10 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 	if (pssr_flags) l.flags = pssr_flags;
 	g_layout_flags.store(l.flags, std::memory_order_release);
 	// An older helper ignores these and sends no note.
-	l.pad = pssr_flags ? 0u : (EarlyReleaseWanted() || EarlyStartOn() ? kLayoutWantSubmitted : 0u) | (EarlyStartOn() ? kLayoutEarlyStart : 0u);
+	// Stage-5 composite routes never early-release (Wait for Done + staging copy), so only request
+	// Submitted notices there when EarlyStart needs the one-time ready handshake.
+	const bool early_release_usable = EarlyReleaseWanted() && !(CompositeRouteWanted() && Prof().taa_composite_table);
+	l.pad = pssr_flags ? 0u : (early_release_usable || EarlyStartOn() ? kLayoutWantSubmitted : 0u) | (EarlyStartOn() ? kLayoutEarlyStart : 0u);
 	for (unsigned k = 0; k < l.count; k++) {
 		const auto& r = g_dev.region[kHlxOrder[k]];
 		(k == 6 ? l.exposure : l.r[k]) = {r.offset, r.w, r.h, r.pitch, r.format, r.bpp, 0};
@@ -2355,7 +2358,7 @@ void EmitCalLuma(const ShaderTextureResource& t, uint64_t table_off, uint64_t of
 }
 // Returns true only if this dispatch also writes both HLX inputs.
 bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std::vector<uint32_t>& ib,
-            bool for_composite = false) {
+            bool for_composite = false, bool allow_hlx_fuse = false) {
 	if (compute_ring) g_fg_compute_emits.store(true, std::memory_order_relaxed); // (no live retire: not drained by gfx flips)
 	const auto& d = s.res[kDepth];
 	const auto& m = s.res[kMotion];
@@ -2449,18 +2452,22 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		return false;
 	}
 	const uint64_t depth_off = static_cast<uint64_t>(g_fg.planes) * k * g_fg.plane_bytes, motion_off = depth_off + g_fg.plane_bytes;
-	// Table (two slots): depth T#, motion T#, then a V# over each plane (4-byte elements, untyped stores).
+	// Table (two slots, or three when fused outside kEarlyTables): depth T#, motion T#, two FG V#s,
+	// plus two HLX destination T#s at +0x80 when hlx_fg_guides.s fuses both consumers into one dispatch.
 	const uint64_t t = for_composite ? kEarlyTables + slot * kEarlyStride : kTables + (slot * kTablesPerSlot + table) * 64u;
-	if (!for_composite) table += 2;
 	static const bool share = [] {
 		const char* v = std::getenv("KYTY_HLX_FUSED_GUIDES");
 		return !v || v[0] != '0';
 	}();
 	const auto& hd = g_dev.region[kDepth];
 	const auto& hm = g_dev.region[kMotion];
-	const bool fused = for_composite && share && Prof().taa_composite_table &&
-	                   FrameGenGuard::CanShareGuides(factor, Prof().taa_depth_linear, w, h, s.dims[kColor][0], s.dims[kColor][1],
+	const bool mirror_x = Prof().taa_display_mirror_x && !for_composite && s.stage != 5 && s.stage != kPssrStage;
+	const bool depth_linear = s.stage != kPssrStage && Prof().taa_depth_linear;
+	const bool can_fuse_route = for_composite ? Prof().taa_composite_table : (allow_hlx_fuse && !mirror_x && table + 3u <= kTablesPerSlot);
+	const bool fused = share && can_fuse_route &&
+	                   FrameGenGuard::CanShareGuides(factor, depth_linear, w, h, s.dims[kColor][0], s.dims[kColor][1],
 	                                                 hd.w, hd.h, hd.format, hm.w, hm.h, hm.format);
+	if (!for_composite) table += fused ? 3u : 2u;
 	{
 		auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + t);
 		for (unsigned i = 0; i < 8; i++) {
@@ -2476,9 +2483,9 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 			p[16 + v * 4 + 3] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | ((fmts[v] & 0x7fu) << 12u) | (1u << 24u);
 		}
 		p[24] = w - 1u;
-		p[25] = Prof().taa_display_mirror_x && !for_composite && s.stage != 5 ? 1u : 0u;
+		p[25] = mirror_x ? 1u : 0u;
 		p[26] = FgDepthFlags() & 1u;
-		p[27] = Prof().taa_depth_linear ? 1u : 0u; // fg_guides.s converts linear view depth
+		p[27] = depth_linear ? 1u : 0u; // fg_guides.s converts linear view depth
 	}
 	// Fused kernel consumes two destination T#s immediately after the FG table.
 	if (fused) WriteCopyTable(t + 128, g_dev.hlx[kDepth], g_dev.hlx[kMotion]);
@@ -3475,6 +3482,7 @@ void Worker() {
 				float x[4];
 				std::memcpy(x, g_dev.control.cpu + kControlSize + (w.id % kSlots) * kSampleStride + 3072, sizeof(x));
 				if (!std::isfinite(x[0]) || x[0] <= 0 || x[1] != x[0] || x[2] != x[0] || x[3] != x[0]) {
+					if (prepared_id == s->id) cancel_prepared();
 					LogJson(R"({"event":"fallback","invocation":%llu,"why":"exposure_value"})", (unsigned long long)w.id);
 					g_hlx_reset.store(true);
 					Release(*s, false);
@@ -5659,8 +5667,13 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 	const uint64_t off = g_fg.hl_base + k * g_fg.hl_bytes;
 	const uint64_t tab = kHudlessTables + k * 128u;
 	{
+		// Fast bit-exact raw 32_UINT copy when 1:1 already-encoded uncompressed RGBA8_UNORM with XYZW swizzle.
+		const bool raw_rgba8 = !downsample && encoded && Prof().taa_hl_rgba8 && !t.MetaCompress() && !t.WriteCompress() &&
+		                       static_cast<uint32_t>(t.Format()) == 56u &&
+		                       (t.fields[3] & 0xfffu) == (4u | (5u << 3u) | (6u << 6u) | (7u << 9u));
 		auto* p = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab);
 		for (unsigned i = 0; i < 8; i++) p[i] = t.fields[i];
+		if (raw_rgba8) p[1] = (t.fields[1] & ~(0x1ffu << 20u)) | (20u << 20u); // 8_8_8_8_UNORM -> 32_UINT
 		const uint64_t base = g_fg.buf.va + off;
 		p[8]  = static_cast<uint32_t>(base);
 		p[9]  = (static_cast<uint32_t>(base >> 32u) & 0xffffu) | (4u << 16u); // STRIDE 4
@@ -5669,7 +5682,7 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 		p[12] = mirror_x ? 1u : 0u;
 		p[13] = encoded ? 1u : 0u;
 		p[14] = Prof().taa_hl_rgba8 ? 1u : 0u; // (fg_hudless.s: an 8_8_8_8 display)
-		p[15] = downsample ? 1u : 0u;
+		p[15] = raw_rgba8 ? 2u : (downsample ? 1u : 0u);
 		// Bilinear clamp-to-edge S# (+0x40) and {1/w, 1/h} (+0x50) for direct working-height downsampling.
 		const auto clamp  = static_cast<uint32_t>(Prospero::SamplerClampMode::kClampLastTexel);
 		const auto linear = static_cast<uint32_t>(Prospero::SamplerFilter::kBilinear);
@@ -8069,8 +8082,14 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 	out->after.clear();
 	out->skip_dispatch = false;
 	unsigned table = 0;
+	bool     fg_fused_hlx = false;
 	if (fg && s->fg_set < 0) {
-		FgEmit(*s, slot, table, compute_ring, out->before);
+		// On PSSR mode 5 (where guides_only discards out->before on any HLX rejection), pre-verify HLX
+		// input/output fit so hlx_fg_guides.s can fuse FG guides + HLX depth/motion copies into 1 dispatch.
+		const bool pssr_hlx_ready =
+		    pssr && upscale && mode == Mode::Hlx && fits(kColor) && fits(kDepth) && fits(kMotion) && fits(kOutput) &&
+		    (!s->res[kExposure].present || fits(kExposure));
+		fg_fused_hlx = FgEmit(*s, slot, table, compute_ring, out->before, false, pssr_hlx_ready);
 	}
 	// Frame generation's guide copies alone: no gate (the title's FSR3 output stays as it is), only the EOP.
 	auto guides_only = [&]() {
@@ -8144,6 +8163,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		g_last_render = (s->dims[kColor][0] << 16u) | (s->dims[kColor][1] & 0xffffu);
 		g_last_output = (s->dims[kOutput][0] << 16u) | (s->dims[kOutput][1] & 0xffffu);
 		for (unsigned i: {kColor, kDepth, kMotion, kReactive, kComposition}) {
+			if (fg_fused_hlx && (i == kDepth || i == kMotion)) continue; // already written by hlx_fg_guides.s
 			const uint64_t t = kTables + (slot * kTablesPerSlot + table++) * 64u;
 			if (!pssr && (i == kDepth || i == kMotion || i == kReactive) && s->res[i].present && s->res[i].t.Base40() == g_dev.hlx[i].Base40()) continue; // (early guides)
 			if (synthetic_mask(i)) { // cleared once per extent: HLX never writes to its mask inputs
@@ -8267,7 +8287,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		}
 		g_inflight[s->id] = s;
 		StartWorker();
-		if (!pssr && HlxPrerecordWanted()) {
+		if (HlxPrerecordWanted()) {
 			std::lock_guard wg(g_work_mutex);
 			g_work.push_back({s->id, true, true});
 			g_work_cv.notify_one();

@@ -3,6 +3,7 @@
 // log policy. The generic fixture exercises the legacy output restriction.
 // TestCapturedViews covers the observed GTA mfsr2 shapes independently.
 #include "loader/gtaPssr.h"
+#include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/hlxLayout.h"
 #include "graphics/native_gpu/upscaler/pssrBridge.h"
 
@@ -486,6 +487,27 @@ void TestPerceptualBridge() {
 	Check(std::isfinite(hi) && hi <= 65504.0f && hi > 0.0f, "inverse clamps overshoot safely within finite FP16");
 }
 
+void TestPssrGuideFusion() {
+	namespace G = NativeUpscaler::FrameGenGuard;
+	// PSSR mode 5 uses raw device depth (linear=false, format=22) and motion (format=29):
+	// factor=1 render-res guides fuse FG + HLX depth/motion into one hlx_fg_guides.s dispatch.
+	Check(G::CanShareGuides(1, false, 1920, 1080, 1920, 1080, 1920, 1080, 22, 1920, 1080, 29),
+	      "PSSR 1080p factor-1 guides fuse with HLX");
+	Check(G::CanShareGuides(1, false, 2304, 1296, 2304, 1296, 2560, 1440, 22, 2560, 1440, 29),
+	      "PSSR 1296p dynamic render inside 1440p pool fuses with HLX");
+	Check(G::CanShareGuides(1, false, 2560, 1440, 2560, 1440, 2560, 1440, 22, 2560, 1440, 29),
+	      "PSSR 1440p factor-1 guides fuse with HLX");
+	// Refusals: downsampled guides, linear depth conversion, undersized HLX pool, or wrong formats.
+	Check(!G::CanShareGuides(2, false, 2560, 1440, 2560, 1440, 2560, 1440, 22, 2560, 1440, 29),
+	      "downsampled guides never fuse");
+	Check(!G::CanShareGuides(1, true, 1920, 1080, 1920, 1080, 1920, 1080, 22, 1920, 1080, 29),
+	      "linearized depth conversion never fuses");
+	Check(!G::CanShareGuides(1, false, 1920, 1080, 1920, 1080, 1280, 720, 22, 1920, 1080, 29),
+	      "undersized HLX depth region refuses fusion");
+	Check(!G::CanShareGuides(1, false, 1920, 1080, 1920, 1080, 1920, 1080, 22, 1920, 1080, 71),
+	      "non-RG16F motion format refuses fusion");
+}
+
 } // namespace
 
 int main() {
@@ -497,6 +519,7 @@ int main() {
 	TestHlxContract();
 	TestModeAndLogGate();
 	TestPerceptualBridge();
+	TestPssrGuideFusion();
 	std::printf("NativeGpuPssrBridgeTests: %d checks passed\n", g_checks);
 	return 0;
 }
