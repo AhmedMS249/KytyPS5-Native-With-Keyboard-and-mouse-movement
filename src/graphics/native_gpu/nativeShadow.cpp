@@ -5993,6 +5993,7 @@ private:
 			// Snapshot before submission: a concurrent mapping change must
 			// cause renewal, not be mistaken for part of the submitted head.
 			m_stream_head_generation = m_gem->VaChanges();
+			m_stream_handles_gen = m_gem->ListedHandlesGen();
 			SubmitBufferLocked(batch, 0, true); // it chains on: the job ends where the stream does
 			if (m_disabled || m_last_seq == before) {
 				m_stream = StreamState::Off; // the CS never ran: no CP waits for the trampoline
@@ -6001,7 +6002,6 @@ private:
 			m_stream_head_seq = m_last_seq;
 			m_stream_head_va  = (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire);
 			NoteStream('H', n, m_last_seq, 0);
-			m_stream_handles  = m_gem->CreatedHandles().size();
 			m_stream_pending  = n;
 			m_stream          = StreamState::Cont;
 			m_stream_head_t   = NowSecShadow();
@@ -6019,7 +6019,7 @@ private:
 		const bool changed = renew_on_remap && m_gem->VaChanges() != m_stream_head_generation;
 		// KYTY_HLX_EARLY_RELEASE (SetGfxInFence): a part appended to the open chain would run without the kernel's wait for
 		// the HLX helper's job; end the chain and send it as a CS, which waits.
-		if (changed || required_va > m_stream_head_va || m_submitter->GfxInFencePending(SlotTarget(0).ring)) {
+		if (changed || required_va > m_stream_head_va || m_gem->ListedHandlesGen() != m_stream_handles_gen || m_submitter->GfxInFencePending(SlotTarget(0).ring)) {
 			PublishStreamLocked(m_stream_pending, 0, 0);
 			m_stream       = StreamState::Off;
 			m_cp_stream_on = false;
@@ -6045,7 +6045,7 @@ private:
 			return;
 		}
 		// A buffer created since the head CS is not in its BO list: end the chain there.
-		const bool end = m_stream_final || m_disabled || m_gem->CreatedHandles().size() != m_stream_handles || m_end_at_boundary;
+		const bool end = m_stream_final || m_disabled || m_end_at_boundary;
 		std::vector<uint32_t> ib;
 		AppendStreamDoneLocked(ib, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
 		const size_t done_dw = ib.size();
@@ -7812,7 +7812,7 @@ private:
 	uint64_t    m_stream_head_generation = 0;
 	std::atomic<uint64_t> m_jobs_va_all {0};
 	std::atomic<uint64_t> m_jobs_va_gfx {0};
-	size_t      m_stream_handles    = 0;
+	uint64_t    m_stream_handles_gen = 0;
 	uint64_t    m_stream_chunks     = 0;
 	uint64_t    m_stream_fallbacks  = 0;
 	double      m_stream_wait_s     = 0.0;    // spent waiting for the CP to free a trampoline

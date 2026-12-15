@@ -320,12 +320,18 @@ int main(int argc, char** argv) {
 	          gem->IsGpuWritable(base + 0x5000),
 	      "unbound hole and surviving tails");
 
+	const auto listed_before_0 = gem->ListedHandlesGen();
 	Check(gem->BindExternal(base + 0x2000, 0x3000, true), "external bind");
+	Check(gem->ListedHandlesGen() > listed_before_0, "listed handle mutation advances generation");
 	Check(gem->IsGpuWritable(base + 0x3000) && !gem->IsBacked(base + 0x3000), "external query");
+	const auto listed_before_1 = gem->ListedHandlesGen();
 	Check(gem->UnbindExternal(base + 0x3000, 0x1000), "external partial unbind");
+	Check(gem->ListedHandlesGen() > listed_before_1, "listed handle mutation advances generation");
 	Check(gem->IsGpuWritable(base + 0x2000) && !gem->IsGpuMapped(base + 0x3000) && gem->IsGpuWritable(base + 0x4000),
 	      "external surviving tails");
+	const auto listed_before_2 = gem->ListedHandlesGen();
 	Check(gem->BindExternal(base + 0x2000, 0x1000, false), "external protection replacement");
+	Check(gem->ListedHandlesGen() > listed_before_2, "listed handle mutation advances generation");
 	Check(gem->IsGpuMapped(base + 0x2000) && !gem->IsGpuWritable(base + 0x2000), "external read-only protection");
 
 	// 6. Contended ReleaseRetired drains cleanly without leaking BOs, and KFD flush failure stays fail-closed

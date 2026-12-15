@@ -2108,9 +2108,11 @@ public:
 			return false;
 		}
 		MarkVaStale();
+		const bool was_listed = !block.bo.always_valid;
 		RetireBoUnlocked(block.bo);
 		block.resident = false;
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		if (was_listed) m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(0, std::memory_order_release);
 		}
@@ -2512,6 +2514,7 @@ public:
 	// the old range, and that work may be waiting for the very submission asking here: My First Gran
 	// Turismo deadlocked so), the last list is returned. A block promoted meanwhile is listed by the
 	// next submission; always-valid blocks are never listed.
+	[[nodiscard]] uint64_t ListedHandlesGen() const { return m_listed_handles_gen.load(std::memory_order_acquire); }
 	[[nodiscard]] std::vector<uint32_t> CreatedHandles(bool* fresh = nullptr) const {
 		// #67: optional generation cache. Fresh callers still take m_lock.
 		static const bool cache = [] { const char* v=std::getenv("KYTY_NATIVE_GPU_HANDLES_CACHE"); return v && v[0]=='1'; }();
@@ -2758,6 +2761,7 @@ public:
 		MarkVaStale(); // KFD queues may hold translations to the block buffers: flushed before the next KFD submission
 		m_carves[b] = Carve {bo, size, true};
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 		m_carved_bytes += size;
 		uint64_t usable = 0;
 		uint64_t used   = 0;
@@ -4650,9 +4654,11 @@ private:
 		if (from_cpu != nullptr) {
 			MarkVaStale(); // the GPU mappings moved from a buffer the GPU used
 			TimedMunmap(from_cpu, block.size);
+			const bool old_listed = !block.bo.always_valid;
 			RetireBoUnlocked(block.bo);
 			block.bo = bo;
 			m_handles_gen.fetch_add(1, std::memory_order_release);
+			if (old_listed || !bo.always_valid) m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 			if (!Common::QuietPlay()) std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
 			return true;
 		}
@@ -4661,6 +4667,7 @@ private:
 		block.bo       = bo;
 		block.resident = true;
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		if (!bo.always_valid) m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(1, std::memory_order_release);
 		}
@@ -4803,6 +4810,7 @@ private:
 		}
 		m_external.emplace(vaddr, External {vaddr + size, u.handle, gpu_write});
 		m_handles_gen.fetch_add(1, std::memory_order_release);
+		if (u.handle != 0) m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 		pending.push_back({vaddr, vaddr + size, gpu_write});
 		return true;
 	}
@@ -5132,9 +5140,11 @@ private:
 				// CloseExternal frees the entire old buffer, including any surviving tails.
 				// Invalidate it before that operation; publish re-registered tails with the caller.
 				m_mapping_index.Erase(GpuMappingIndex::Kind::External, it->first, it->second.end);
+				const bool was_listed = it->second.handle != 0;
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
 				m_handles_gen.fetch_add(1, std::memory_order_release);
+				if (was_listed) m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 			} else {
 				++it;
 			}
@@ -5260,6 +5270,7 @@ private:
 	mutable std::mutex            m_handles_mutex;       // m_last_handles
 	mutable std::vector<uint32_t> m_last_handles;        // CreatedHandles' last list
 	mutable std::atomic<uint64_t> m_handles_gen {1};
+	mutable std::atomic<uint64_t> m_listed_handles_gen {0};
 	mutable uint64_t m_last_handles_gen = 0; // m_handles_mutex
 	mutable std::atomic<int>      m_live_flush {0};      // AMDGPU_VM_OP_BC250_FLUSH: 0 unknown, 1 on, -1 absent
 	mutable std::atomic<uint32_t> m_lf_errors_logged {0};
