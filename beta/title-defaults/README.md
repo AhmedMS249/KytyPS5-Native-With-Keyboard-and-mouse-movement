@@ -8,6 +8,7 @@ so these are starting values the player can change in the game's settings.
 | PPSA26344.json | Ghost of Yōtei 02.002.000 | HLX FSR 4, Quality preset, 4K output, FSR 3 frame generation |
 | PPSA21567.json | ASTRO BOT 01.018.000 (EU) | HLX FSR 4, Quality preset (1440p -> 4K), frame generation off |
 | PPSA07631.json | SAROS | `KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP=1` and `KYTY_NATIVE_GPU_ATOMIC_ALIGN=auto` (mode 1 and kernel alignment with shader fallback, both off elsewhere) |
+| PPSA01317.json | Gran Turismo 7 | Upstream shader arena, sample adjustment, AvPlayer threads and stock-kernel chunk defaults |
 | PPSA05684.json | Upstream-tested title | `KYTY_GUEST_MUTEX_FAST=1` (fast guest mutex opt-in; FIFO handoff elsewhere) |
 | PPSA01341.json | Demon's Souls 01.007.000 | Scream assertion recovery on; KYTY_DIRECT_MEMORY_SHRINK_MB=1536 |
 | PPSA01342.json | Demon's Souls (EU) | KYTY_DIRECT_MEMORY_SHRINK_MB=1536 |
