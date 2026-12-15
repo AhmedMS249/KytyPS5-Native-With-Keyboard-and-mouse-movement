@@ -222,6 +222,9 @@
 
 
 layout (set = 0, binding = 1000) uniform sampler s_LinearClamp;
+// Kyty: sampler 1 (binding 1001) is the static FFX_FILTER_TYPE_MINMAGMIP_LINEAR + CLAMP sampler
+// declared by ffx_frameinterpolation.cpp (sampler 0 at binding 1000 is POINT).
+layout (set = 0, binding = 1001) uniform sampler s_KytyLinearClamp;
 
   ///////////////////////////////////////////////
  // declare SRVs and SRV accessors
@@ -422,13 +425,23 @@ layout (set = 0, binding = 1000) uniform sampler s_LinearClamp;
 #ifdef FFX_FRAMEINTERPOLATION_BIND_SRV_PRESENT_BACKBUFFER
     layout (set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_SRV_PRESENT_BACKBUFFER)  uniform texture2D  r_present_backbuffer;
 
-    FfxFloat32x4 LoadPresentBackbuffer(FFX_PARAMETER_IN FfxInt32x2 iPxInput)
-    {
-        return texelFetch(r_present_backbuffer, iPxInput, 0);
-    }
     FfxFloat32x4 SamplePresentBackbuffer(FFX_PARAMETER_IN FfxFloat32x2 fUv)
     {
         return textureLod(sampler2D(r_present_backbuffer, s_LinearClamp), fUv, 0.0);
+    }
+    FfxFloat32x4 LoadPresentBackbuffer(FFX_PARAMETER_IN FfxInt32x2 iPxInput)
+    {
+        if (textureSize(r_present_backbuffer, 0) == DisplaySize())
+            return texelFetch(r_present_backbuffer, iPxInput, 0);
+        // Kyty: when working-resolution FG runs with strict HUD-less, sample the full-resolution
+        // composite directly via hardware bilinear filtering (binding 1001 = LINEAR, matching vkCmdBlitImage),
+        // and quantize to the backbuffer's UNORM grid (8-bit RGBA8 or 10-bit A2B10G10R10) so HUD
+        // static-content detection matches working_current without allocating or blitting working_current.
+        const FfxFloat32x2 fUv = (FfxFloat32x2(iPxInput) + 0.5f) / FfxFloat32x2(DisplaySize());
+        FfxFloat32x4 c = textureLod(sampler2D(r_present_backbuffer, s_KytyLinearClamp), fUv, 0.0);
+        const FfxFloat32 levels = (GetDispatchFlags() & (1u << 20u)) != 0u ? 255.0f : 1023.0f;
+        c.rgb = roundEven(c.rgb * levels) / levels;
+        return c;
     }
 #endif
 

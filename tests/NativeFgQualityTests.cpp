@@ -32,11 +32,11 @@ constexpr Bytes  kFull1080 = Estimate(MakePlan(3840, 2160, 2160, 1920, 1080, kPr
 } // namespace
 static_assert(kFull1080.native_guides == 99876864 && kFull1080.native_hudless == 199360512);
 static_assert(kFull1080.fi_render == 48955392 && kFull1080.fi_shared == 26542080 && kFull1080.fi_display == 32505856);
-static_assert(kFull1080.optical_flow == 9699328 && kFull1080.images == 93388800 && kFull1080.generated == 66846720);
-static_assert(kFull1080.Total() == 577175552 && NeedMiB(kFull1080) == 807 && NeedMiB(kFull1080, true) == 522);
-static_assert(NeedMiB(Estimate(MakePlan(3840, 2160, 2160, 2560, 1440, kProfileLines), kDefault)) == 949);
-static_assert(NeedMiB(Estimate(MakePlan(3840, 2160, 1440, 1920, 1080, kProfileLines), kDefault)) == 623);
-static_assert(NeedMiB(Estimate(MakePlan(3840, 2160, 1440, 2560, 1440, kProfileLines), kDefault)) == 765);
+static_assert(kFull1080.optical_flow == 9699328 && kFull1080.images == 84541440 && kFull1080.generated == 66846720);
+static_assert(kFull1080.Total() == 568328192 && NeedMiB(kFull1080) == 798 && NeedMiB(kFull1080, true) == 513);
+static_assert(NeedMiB(Estimate(MakePlan(3840, 2160, 2160, 2560, 1440, kProfileLines), kDefault)) == 941);
+static_assert(NeedMiB(Estimate(MakePlan(3840, 2160, 1440, 1920, 1080, kProfileLines), kDefault)) == 604);
+static_assert(NeedMiB(Estimate(MakePlan(3840, 2160, 1440, 2560, 1440, kProfileLines), kDefault)) == 746);
 int main() {
 	// ---- Resolution matrix ----
 	Check(Valid(2160, 2160) && Valid(2160, 1440), "4K output offers 2160 and 1440");
@@ -113,15 +113,20 @@ int main() {
 	Check(!MatchesSource(1920, 1080, 1440) && !MatchesSource(3440, 1440, 1440), "no undersized or wrong-aspect source");
 	const auto logical = MakePlan(2560, 1440, 1440, 1280, 720, kProfileLines);
 	const auto physical = MakePlan(2560, 1440, 1440, 1280, 720, kProfileLines, 2160);
-	Check(Estimate(physical).images == Estimate(logical).images + ImageBytes(2560, 1440, 4), "4K composite needs a working copy even at full 1440");
+	Check(Estimate(physical).images == Estimate(logical).images,
+	      "strict fixed 2x HUD-less skips working_current even on a 4K composite");
+	Params non_ext = k;
+	non_ext.external = false;
+	Check(Estimate(physical, non_ext).images == Estimate(logical, non_ext).images + ImageBytes(2560, 1440, 4),
+	      "non-external working mode still accounts for working_current");
 	// Full output, 1080 render: every component, summed by hand from the SDK resource table.
 	const Bytes b = Estimate(full1080, k);
 	Check(GuidePlaneBytes(full1080) == 8323072 && HudlessSlotBytes(full1080) == 33226752, "4K plane and HUD-less slot");
 	Check(b.native_guides == 99876864 && b.native_hudless == 199360512, "4K native guide buffer");
 	Check(b.fi_render == 48955392 && b.fi_shared == 26542080 && b.fi_display == 23658496 + 8847360, "FSR 3.1 FI resources");
 	Check(b.optical_flow == 9699328, "optical flow resources");
-	Check(b.images == 93388800 && b.generated == 66846720, "Kyty images and generated frames");
-	Check(b.Total() == 577175552 && NeedMiB(b) == 807 && NeedMiB(b, true) == 522, "full 4K need");
+	Check(b.images == 84541440 && b.generated == 66846720, "Kyty images and generated frames");
+	Check(b.Total() == 568328192 && NeedMiB(b) == 798 && NeedMiB(b, true) == 513, "full 4K need");
 	// SDK history copy instead of the alternating HUD-less images: one display-sized texture each way.
 	Params sdk = k;
 	sdk.external = false;
@@ -129,9 +134,9 @@ int main() {
 	Check(c.fi_display == b.fi_display + ImageBytes(3840, 2160, 4) && c.images + ImageBytes(3840, 2160, 4) == b.images &&
 	          c.Total() == b.Total(), "external history moves memory, does not add any");
 	// The other configurations: what the guard will ask for.
-	Check(NeedMiB(Estimate(full1440, k)) == 949, "full 4K at 1440 render");
-	Check(NeedMiB(Estimate(q1440_1080, k)) == 623, "1440 FG at 1080 render");
-	Check(NeedMiB(Estimate(q1440_1440, k)) == 765, "1440 FG at 1440 render");
+	Check(NeedMiB(Estimate(full1440, k)) == 941, "full 4K at 1440 render");
+	Check(NeedMiB(Estimate(q1440_1080, k)) == 604, "1440 FG at 1080 render");
+	Check(NeedMiB(Estimate(q1440_1440, k)) == 746, "1440 FG at 1440 render");
 	Check(Estimate(q1440_1080, k).Total() < b.Total() && Estimate(full1080, k).Total() < Estimate(full1296, k).Total() &&
 	          Estimate(full1296, k).Total() < Estimate(full1440, k).Total(), "sizes grow with FG height and render size");
 	Params mv = k;
@@ -144,10 +149,10 @@ int main() {
 	using PssrLive::FgKeepSafe;
 	Check(!FgKeepSafe(-1, 12000, 14336) && !FgKeepSafe(1600, -1, 14336), "missing live telemetry fails closed");
 	using PssrLive::FgStartSafe;
-	Check(FgStartSafe(1750, 11200, 14336, 0.2, 807), "full 4K fits a typical FG-off BC-250 GTA session");
-	Check(!FgStartSafe(1400, 11200, 14336, 0.2, 807), "but not where it would leave less than the pause floor + hysteresis");
-	Check(FgStartSafe(1400, 11200, 14336, 0.2, 623), "where 1440 FG still fits");
-	Check(!FgStartSafe(1750, 12400, 14336, 0.2, 949), "GTT ceiling refuses full 4K at 1440 render");
+	Check(FgStartSafe(1750, 11200, 14336, 0.2, 798), "full 4K fits a typical FG-off BC-250 GTA session");
+	Check(!FgStartSafe(1400, 11200, 14336, 0.2, 798), "but not where it would leave less than the pause floor + hysteresis");
+	Check(FgStartSafe(1400, 11200, 14336, 0.2, 604), "where 1440 FG still fits");
+	Check(!FgStartSafe(1750, 12400, 14336, 0.2, 941), "GTT ceiling refuses full 4K at 1440 render");
 	Check(!FgStartSafe(1600, 11400, 14336, 0.2, 961), "start never leaves MemAvailable under 640 MiB");
 	Check(FgStartSafe(1600, 11400, 14336, 0.2, 960), "exactly 640 MiB left is accepted");
 

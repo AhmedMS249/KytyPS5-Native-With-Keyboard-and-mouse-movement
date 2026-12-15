@@ -200,11 +200,12 @@ constexpr Bytes Estimate(const Plan& p, const Params& k = {}) {
 	uint64_t       vectors = 0;
 	for (uint32_t l = 0, w = vw, h = vh; l < 7; l++, w = (w + 1) / 2, h = (h + 1) / 2) vectors += ImageBytes(w, h, 4);
 	b.optical_flow = 2 * ImageBytes(fw, fh, 1, 7) + 2 * vectors + ImageBytes(vw, vh, 4) + 4 * 0x10000;
-	// Kyty's images: depth (R32F) and motion (RG16F) at the guide size, the optical flow colour, the HUD-less images,
-	// the working copy of the real frame, the motion-vector check's images.
-	b.images = ImageBytes(gw, gh, 4) * 2 + ImageBytes(fw, fh, k.backbuffer_bpp) +
+	// Kyty's images: depth (R32F) and motion (RG16F) at the guide size, the HUD-less images, the working copy of
+	// the real frame (skipped in fixed 2x strict HUD-less where INPAINTING samples the full composite directly),
+	// and the motion-vector check's images. Optical flow samples HUD-less/real directly (no flow_color image).
+	b.images = ImageBytes(gw, gh, 4) * 2 +
 	           (k.hudless ? ImageBytes(dw, dh, k.backbuffer_bpp) * (k.external ? 2 : 1) : 0) +
-	           (p.working ? ImageBytes(dw, dh, k.backbuffer_bpp) : 0) +
+	           (p.working && !(k.hudless && k.external) ? ImageBytes(dw, dh, k.backbuffer_bpp) : 0) +
 	           (k.mv_check ? 2 * ImageBytes(gw, gh, k.backbuffer_bpp) + ImageBytes(gw, gh, 1) + ImageBytes(gw, gh, 4) : 0);
 	b.generated = ImageBytes(dw, dh, k.backbuffer_bpp) * k.generated;
 	return b;
