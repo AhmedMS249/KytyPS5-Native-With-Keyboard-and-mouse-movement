@@ -76,6 +76,18 @@ if(BUILD_TESTING)
 	add_dependencies(kyty_tests native_gpu_pm4_translator_tests)
 endif()
 
+# Real PM4 translator with synthetic HLX boundaries. No GPU or helper process.
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	add_executable(native_gpu_hlx_packet_tests EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/NativeGpuHlxPacketTests.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
+	)
+	target_include_directories(native_gpu_hlx_packet_tests PRIVATE ${inc_headers})
+	target_compile_definitions(native_gpu_hlx_packet_tests PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
+	add_test(NAME native_gpu_hlx_packet COMMAND $<TARGET_FILE:native_gpu_hlx_packet_tests>)
+	add_dependencies(kyty_tests native_gpu_hlx_packet_tests)
+endif()
+
 # The translator's cost on a synthetic flip (tests/NativeGpuPm4TranslateBench.cpp): a benchmark, built on request only.
 # --compare checks KYTY_NATIVE_GPU_TRANSLATE_FAST against the switched-off translator on the same buffers.
 add_executable(native_gpu_pm4_translate_bench EXCLUDE_FROM_ALL

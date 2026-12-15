@@ -10137,6 +10137,9 @@ private:
 			case TrackerPoint::Kind::PssrConsumer:
 				NativeUpscaler::PssrConsumerComplete(p.addr, m_native && !Shadow::Instance().EffectsCancelled() && Shadow::Instance().Reached(e.seq, e.slot));
 				break;
+			case TrackerPoint::Kind::HlxUse:
+				NativeUpscaler::ImportComplete(p.addr, m_native && !Shadow::Instance().EffectsCancelled() && Shadow::Instance().Reached(e.seq, e.slot));
+				break;
 			case TrackerPoint::Kind::UpscalerOutput:
 				NativeUpscaler::OutputComplete(p.addr, m_native && !Shadow::Instance().EffectsCancelled() && Shadow::Instance().Reached(e.seq, e.slot));
 				break;

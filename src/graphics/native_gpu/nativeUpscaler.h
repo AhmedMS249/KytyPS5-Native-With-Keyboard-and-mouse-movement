@@ -33,6 +33,8 @@ struct Boundary {
 	std::vector<uint32_t> inspect; // optional typed readback after the output barrier
 	uint32_t              dispatch_id = 0; // selective PSML source for pass capture
 	uint64_t              output_va = 0;
+	uint64_t              use = 0; // exact imported resource use, held through the last consumer
+	uint64_t              success_flag = 0; // composite only, written before opening the gate
 	uint64_t              retire_id = 0; // track the last read of a shared PSSR output
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
 };
@@ -150,6 +152,16 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).
 void GpuComplete(uint64_t id, bool reached);
 void OutputComplete(uint64_t id, bool reached);
+void ImportComplete(uint64_t token, bool reached);
+
+// Graphics COND_EXEC over a self-contained sequence. The draw itself always
+// runs. When Done fails it still sees the original title descriptors.
+inline void AppendOnSuccess(std::vector<uint32_t>& ib, uint64_t flag, const std::vector<uint32_t>& commands) {
+	if (!flag || commands.empty() || commands.size() > 0x3fffu) return;
+	ib.insert(ib.end(), {0xc0032200u, static_cast<uint32_t>(flag), static_cast<uint32_t>(flag >> 32u),
+	                     0u, static_cast<uint32_t>(commands.size())});
+	ib.insert(ib.end(), commands.begin(), commands.end());
+}
 // KYTY_HLX_EARLY_START=1: the boundary's job was submitted; `fence_fd` (a sync_file of that job, or -1; taken) lets the
 // HLX helper's job start on the GPU when the title's work up to the boundary has ended, without a CPU round trip.
 bool EarlyStartWanted();
@@ -244,7 +256,7 @@ bool FgHudlessShaderMatch(uint64_t shader);
 // when it is the profile's UI composite, the dispatch saving this frame's HUD-less scene into `ib` (it writes the
 // compute SH registers kTouchedSh; the caller puts the title's back, after a barrier that writes GL2 back). True when
 // emitted.
-bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vector<uint32_t>& ib);
+bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vector<uint32_t>& ib, uint64_t& writer);
 // Exact raster HUD-less frame: the original composite draws once with transparent UI, its display pixels are
 // copied on GPU, then the original draw runs with its UI restored. Translator supplies producer/consumer barriers.
 bool FgHudlessReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);

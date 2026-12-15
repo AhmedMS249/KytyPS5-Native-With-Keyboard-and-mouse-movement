@@ -177,6 +177,15 @@ int main() {
 	j.fg_idle = true;
 	j.fg_lines_live = 0;
 	Check(u.Step(j) == Action::Retire, "retire previous backend");
+	{
+		auto stalled = u;
+		auto delayed = j;
+		delayed.stopped = false;
+		delayed.now += 10.1;
+		Check(stalled.Step(delayed) == Action::Spatial, "no restart after ten seconds without proof");
+		delayed.now += 2;
+		Check(stalled.Step(delayed) == Action::Failed && !stalled.Request(q_full), "timeout fails closed");
+	}
 	j.stopped = true;
 	Check(u.Step(j) == Action::Start, "new backend starts after retirement");
 	j.stopped = false;

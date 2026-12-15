@@ -1,3 +1,4 @@
+#include "graphics/native_gpu/upscaler/hlxLifetime.h"
 // Live render-size changes under Helix (upscaler/liveResizeGuard.h): reuse across a resize, the jitter predictor's
 // generations, the in-place decision for GTA VI's live presets, and the per-size evidence counters. Pure, so it runs
 // everywhere. Sizes are GTA VI's live presets at its 4K output (LevelSize: 3840 - 128 L, 2160 - 72 L):
@@ -24,6 +25,21 @@ void Check(bool value, const char* message) {
 
 // ---- reuse ----------------------------------------------------------------------------------------------------------
 void TestReuse() {
+	using namespace NativeUpscaler::HlxLifetime;
+	Admission now {9, true, true, true, false};
+	Arm arm {31, 9};
+	Check(!Arm {}.Matches(now, 0, 4, 4) && !arm.Matches(now, 32, 4, 4), "unarmed or different capture");
+	Check(!arm.Matches(now, 31, 4, 5) && !Arm {31, 8}.Matches(now, 31, 4, 4), "render or import generation changed");
+	for (const Admission bad: {Admission {9, false, true, true, false}, Admission {9, true, false, true, false},
+	                           Admission {9, true, true, false, false}, Admission {9, true, true, true, true}}) {
+		Check(!arm.Matches(bad, 31, 4, 4), "helper lost between capture and composite");
+	}
+	Check(arm.Matches(now, 31, 4, 4), "exact capture");
+	arm = {};
+	Check(!arm.Matches(now, 31, 4, 4), "second take refused for either kind");
+	Check(!HelperJob(4, 4, 0, 0, false, 0) && !HelperJob(4, 4, 0, 4, true, 128), "guides and stand-in refused");
+	Check(!HelperJob(4, 3, 64, 4, true, 128) && !HelperJob(4, 4, 64, 3, true, 128), "job and gate reference match");
+	Check(!HelperJob(4, 4, 64, 4, true, 0) && HelperJob(4, 4, 64, 4, true, 128), "success flag required");
 	const Stamp s {7, 100.0, true};
 	Check(Reusable(s, 7, 100.2, 0.5), "same generation, recent: reused");
 	Check(!Reusable(s, 8, 100.2, 0.5), "another generation (a resize in between): never reused, however recent");

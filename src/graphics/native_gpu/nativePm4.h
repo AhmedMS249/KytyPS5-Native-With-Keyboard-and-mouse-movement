@@ -743,6 +743,7 @@ struct TrackerPoint {
 		PssrHudless, // same-frame scene copy before HUD
 		PssrStageBlit, // opt-in diagnostic capture of post-tonemap and pre-UI display stages
 		PssrConsumer, // title post-processing sampled the PSSR output
+		HlxUse, // early writes, unpack/history or final composite draw
 		UpscalerOutput, // last GPU read of the imported image, after the gated unpack
 		UpscalerBoundary, // experimental native upscaler: the inserted pack has run (NativeUpscaler::GpuComplete, `addr` = id)
 	};

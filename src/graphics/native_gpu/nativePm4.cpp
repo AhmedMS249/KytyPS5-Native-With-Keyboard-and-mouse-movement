@@ -4997,36 +4997,6 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			stats.pfp_syncs_emitted++;
 		}
 	};
-#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
-	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
-	hudless_hook = [&]() {
-		if (!NativeUpscaler::FgHudlessWanted()) {
-			return;
-		}
-		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
-		uint32_t       ud[16] {};
-		uint32_t       have = 0;
-		for (uint32_t i = 0; i < 16; i++) {
-			if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { // SPI_SHADER_USER_DATA_PS_*
-				ud[i] = *v;
-				have |= 1u << i;
-			}
-		}
-		std::vector<uint32_t> ins;
-		if (!NativeUpscaler::FgHudlessDraw(ps, ud, have, ins)) {
-			return;
-		}
-		body.insert(body.end(), ins.begin(), ins.end());
-		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
-		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
-		emit_barrier_raw(true);
-		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
-			const uint32_t* v = sh.Find(off);
-			EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
-		}
-	};
-#endif
 	// The barrier as a whole between the wrap's two packets; the ME's wait on our fence gets its PFP_SYNC_ME before
 	// the "on" whatever the guest's engine was (a barrier has drained the pipe already, so it costs little).
 	auto emit_barrier = [&](bool pfp) {
@@ -6004,6 +5974,49 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		return std::nullopt;
 	};
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
+	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
+	hudless_hook = [&]() {
+		if (!labels || cond.active || !NativeUpscaler::FgHudlessWanted()) {
+			return;
+		}
+		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
+		uint32_t       ud[16] {};
+		uint32_t       have = 0;
+		for (uint32_t i = 0; i < 16; i++) {
+			if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { // SPI_SHADER_USER_DATA_PS_*
+				ud[i] = *v;
+				have |= 1u << i;
+			}
+		}
+		std::vector<uint32_t> ins;
+		uint64_t writer = 0;
+		if (!NativeUpscaler::FgHudlessDraw(ps, ud, have, ins, writer)) {
+			return;
+		}
+		body.insert(body.end(), ins.begin(), ins.end());
+		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
+		emit_barrier_raw(true);
+		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+			const uint32_t* v = sh.Find(off);
+			EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+		}
+		if (writer) {
+			TrackerPoint p;
+			p.kind = TrackerPoint::Kind::PssrHudless;
+			p.addr = writer;
+			tracker_point(std::move(p));
+			flush_points();
+		}
+	};
+	auto finish_import = [&](uint64_t token) {
+		TrackerPoint p;
+		p.kind = TrackerPoint::Kind::HlxUse;
+		p.addr = token;
+		tracker_point(std::move(p));
+		flush_points();
+	};
 	auto emit_upscaler_boundary = [&](const NativeUpscaler::Boundary& upscaler) {
 		// Drain the accumulate waves and make every producer's writes visible to the pack's image loads.
 		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
@@ -6047,6 +6060,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
 		}
+		// A composite still has a sampling draw after this boundary.
+		if (upscaler.use && !upscaler.success_flag) finish_import(upscaler.use);
 		if (upscaler.retire_id) {
 			TrackerPoint p;
 			p.kind = TrackerPoint::Kind::UpscalerOutput;
@@ -7798,7 +7813,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				log_draw(op, body_count >= 1 ? bptr[0] : 0, 0, false);
 				bool skipped = skip_draw();
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				uint64_t composite_ud = 0;
+				uint64_t composite_ud = 0, composite_use = 0;
 				uint32_t composite_user = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
@@ -7826,7 +7841,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 				}
 
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
+				if (!skipped && labels && !cond.active && !(header & 1u) && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
 				    NativeUpscaler::CompositeDrawCount(bptr[0]) && NativeUpscaler::CompositeShaderMatch(raster_ps)) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
@@ -7842,8 +7857,11 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						}
 						emit_upscaler_boundary(composite);
 						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, GTA VI 2)
-						EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
-						EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
+						composite_use = composite.use;
+						std::vector<uint32_t> redirect;
+						EmitSet(redirect, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
+						EmitSet(redirect, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
+						NativeUpscaler::AppendOnSuccess(body, composite.success_flag, redirect);
 					}
 				}
 #endif
@@ -7946,7 +7964,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						flush_points();
 					}
 				}
-				if (composite_ud != 0) {
+				if (composite_use) {
+					finish_import(composite_use); // EOP after the last raster sample, including the HUD copy
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
 					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);
 				}

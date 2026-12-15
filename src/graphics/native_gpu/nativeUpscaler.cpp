@@ -11,6 +11,7 @@
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/hlxDescriptors.h"
 #include "graphics/native_gpu/upscaler/hlxLayout.h"
+#include "graphics/native_gpu/upscaler/hlxLifetime.h"
 #include "graphics/native_gpu/upscaler/hlxSkipNote.h"
 #include "graphics/native_gpu/upscaler/liveResizeGuard.h"
 #include "graphics/native_gpu/upscaler/pssrBridge.h"
@@ -132,7 +133,7 @@ struct Snapshot {
 	uint64_t                   id = 0, params = 0, packet = 0, shader = 0;
 	uint32_t                   stage = 0;
 	uint64_t                   source_id = 0; // title invocation, before the final composite takes its own ID
-	uint64_t                   generation = 0;
+	uint64_t                   generation = 0, import_generation = 0;
 	uint32_t                   pssr_flags = 0;
 	uint32_t                   capture = 0;
 	bool                       predicted = false, reused = false, early_guides = false, filtered = false, live_camera = false;
@@ -774,11 +775,15 @@ bool EarlyReleaseWanted() {
 // vkd3d pools and the networks keep it), a switch to the title's FSR3 or an HLX failure stops it: it never holds
 // two networks, and nothing when HLX is not in use.
 pid_t                 g_hlx_pid = 0;
-struct HlxImport { uint64_t handle; bool mapped; };
-std::vector<HlxImport> g_hlx_imports; // includes a partial import until startup rollback
+HlxLifetime::Uses<kSlots> g_import_uses; // g_mutex, separate from PSSR output and consumer proof
+std::vector<HlxLifetime::Import> g_hlx_imports; // includes a partial import until startup rollback
 std::atomic<int>      g_hlx_backend {-1};         // the network the running helper serves (-1: none yet)
 std::atomic<bool>     g_hlx_retire {false};       // stop the helper once no HLX frame is in flight
-std::atomic<double>   g_hlx_last_release {0.0};   // when the last HLX boundary was released (its unpack follows)
+HlxLifetime::Admission AdmissionLocked() {
+	return {g_import_uses.Generation(), g_dev.state.load(std::memory_order_acquire) == 2,
+	        g_hlx.load() >= 0, g_hlx_healthy.load(), g_hlx_retire.load()};
+}
+void DropCompositeLocked();
 std::atomic<int64_t>  g_hlx_spawn_time {0};       // when SpawnHlxServer started the running helper (time(), 0: not by us)
 
 // HLX FSR 4's running shader set when HelixSR's skip list made it leave out one it tries first (HlxSkip::Note, e.g.
@@ -953,7 +958,7 @@ bool ImportTexture(int fd, uint64_t va, uint64_t size, uint32_t format, uint32_t
 	m.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
 	m.n_devices            = 1;
 	const int mapped = ioctl(kfd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &m);
-	g_hlx_imports.push_back({a.handle, m.n_success == 1});
+	g_hlx_imports.push_back({a.handle, m.n_success == 1, size});
 	if (mapped != 0 || m.n_success != 1) {
 		LogJson("{\"event\":\"error\",\"what\":\"kfd map imported\",\"errno\":%d}", errno);
 		return false;
@@ -1227,7 +1232,8 @@ bool ConnectHlx(uint64_t total, UpscalerKind backend, bool warm_dlss, uint32_t p
 		if (fd >= 0) close(fd); // KFD holds its own reference
 	}
 	if (!got) {
-		close(s);
+		// Keep the socket for peer confirmation on partial import rollback.
+		g_hlx = s;
 		return false;
 	}
 	timeval tv {0, 500000}; // a frame the server cannot finish in 0.5 s keeps the title's FSR3 output
@@ -2072,7 +2078,7 @@ struct FgState {
 	uint32_t                                    hl_w = 0, hl_h = 0;         // stored HUD-less capacity (working size when downsampled)
 	uint32_t                                    hl_src_w = 0, hl_src_h = 0; // expected source display size
 	std::array<std::atomic<uint64_t>, kFgSets>  hl_id {};
-	std::array<uint64_t, kFgSets> hud_writer {}; // g_fg.mutex. Independent of guide completion.
+	std::array<uint64_t, kFgSets> early_writer {}, hud_writer {}; // g_fg.mutex. Independent of guide completion.
 	std::array<uint32_t, kFgSets>               hl_fw {}, hl_fh {};
 	std::atomic<unsigned>                       hl_next {0};
 	std::atomic<uint64_t>                       hl_last {0}; // the boundary of the last composite saved
@@ -2270,7 +2276,7 @@ void FgRetireFinish() {
 		std::lock_guard f(g_fg.mutex);
 		for (unsigned k = 0; k < kFgSets; k++) {
 			const int s = g_fg.set[k].load(std::memory_order_acquire);
-			if (s == 1 || s == 3 || g_fg.hud_writer[k]) return; // a copy still queued on the GPU, or held by the presenter: retry on a later flip
+			if (s == 1 || s == 3 || g_fg.early_writer[k] || g_fg.hud_writer[k]) return; // a copy still queued on the GPU, or held by the presenter: retry on a later flip
 		}
 		if (!g_fg.state.compare_exchange_strong(st, 4, std::memory_order_acq_rel)) return;
 		FgDropEarlySetLocked();
@@ -2404,7 +2410,7 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	std::lock_guard reserve(g_fg.mutex);
 	for (int i = 0; i < kFgSets && k < 0; i++) {
 		int expect = 0;
-		if (!g_fg.hud_writer[i] && g_fg.set[i].compare_exchange_strong(expect, 1)) k = i;
+		if (!g_fg.early_writer[i] && !g_fg.hud_writer[i] && g_fg.set[i].compare_exchange_strong(expect, 1)) k = i;
 	}
 	if (k < 0) { // all busy: the oldest complete set the presenter has not taken, never the newest one (its flip
 		         // may not have come yet: taking it would leave that flip without guides)
@@ -2413,7 +2419,7 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		int      complete = 0;
 		{
 			for (int i = 0; i < kFgSets; i++) {
-				if (g_fg.set[i].load() == 2 && !g_fg.hud_writer[i]) {
+				if (g_fg.set[i].load() == 2 && !g_fg.early_writer[i] && !g_fg.hud_writer[i]) {
 					complete++;
 					if (g_fg.frame[i].seq < oldest) {
 						oldest = g_fg.frame[i].seq;
@@ -2537,7 +2543,7 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		g_cal_planes[k]    = cp;
 	}
 	s.fg_set = k;
-	if (!for_composite) {
+	if (!for_composite && s.stage != 5) {
 		g_fg_translated.store(s.id, std::memory_order_release);
 	}
 	return fused;
@@ -3049,7 +3055,6 @@ void FgComplete(int k, bool reached) {
 }
 
 void Release(const Snapshot& s, bool run_unpack) {
-	g_hlx_last_release.store(MonoSec());
 	const uint32_t slot = static_cast<uint32_t>(s.id % kSlots);
 	auto* flag = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kFlags + slot * 4u);
 	*flag      = run_unpack ? 1u : 0u;
@@ -3073,7 +3078,7 @@ void EarlyReleaseOff(const char* why, int err) {
 }
 bool EarlyRelease(const Snapshot& s) {
 	if (s.stage == kPssrStage || s.capture) return false;
-	if (!g_early_ok.load(std::memory_order_relaxed) || g_hlx_out_fd < 0) {
+	if (s.stage == 5 || !g_early_ok.load(std::memory_order_relaxed) || g_hlx_out_fd < 0) {
 		return false;
 	}
 	if (s.compute_ring) {
@@ -3135,11 +3140,14 @@ void TeardownHlx(bool failed_start = false) {
 		g_hlx = -1;
 	}
 	bool clean = true;
-	g_dev.region = {};
-	g_dev.staging_need = 0;
 	g_start_ok.store(false);
-	g_dev.hlx = {};
-	g_dev.cleared_dims = {};
+	{
+		std::lock_guard g(g_mutex);
+		g_dev.region = {};
+		g_dev.staging_need = 0;
+		g_dev.hlx = {};
+		g_dev.cleared_dims = {};
+	}
 	// The helper exits once its socket closes; its Wine process tree goes with it. Wait (5 s at most) so the next
 	// helper never overlaps it.
 	const double t0 = MonoSec();
@@ -3148,7 +3156,8 @@ void TeardownHlx(bool failed_start = false) {
 			int        status = 0;
 			const auto r      = waitpid(g_hlx_pid, &status, WNOHANG);
 			if (r < 0 && errno == EINTR) continue;
-			if (r == g_hlx_pid || r < 0) break;
+			if (r == g_hlx_pid) break;
+			if (r < 0) { clean = false; break; }
 			if (MonoSec() - t0 > 5.0) {
 				kill(g_hlx_pid, SIGKILL);
 				// Never block a retirement on a stuck process. Retain all
@@ -3178,47 +3187,29 @@ void TeardownHlx(bool failed_start = false) {
 			std::fprintf(stderr, "[Helix] Helper exit unconfirmed. Restart required.\n");
 		}
 	}
-	for (bool alive = peer < 0; alive && clean;) { // older kernels or failed startup
-		alive = false;
-		if (DIR* d = opendir("/proc")) {
-			while (dirent* e = readdir(d)) {
-				char path[64], comm[32] {};
-				std::snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
-				if (FILE* f = std::fopen(path, "r")) {
-					alive = alive || (std::fgets(comm, sizeof(comm), f) != nullptr && std::strncmp(comm, "hlx_server", 10) == 0);
-					std::fclose(f);
-				}
-			}
-			closedir(d);
-		} else clean = false;
-		if (alive) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			if (MonoSec() - t0 >= 5.0) clean = false;
-		}
-	}
+	// A process-name scan cannot prove exit of the connected Wine peer.
+	if (peer < 0 && !g_hlx_imports.empty()) clean = false;
 	auto*    gem = Libs::LibKernel::Memory::GetGemBacking();
 	uint32_t gpu = gem != nullptr ? gem->KfdGpuId() : 0;
 	// Drain all imports even if one fails. Never reuse a VA with an uncertain mapping.
-	if (clean) std::erase_if(g_hlx_imports, [&](HlxImport& resource) {
-		if (resource.mapped) {
-			kfd_ioctl_unmap_memory_from_gpu_args um {};
-			um.handle = resource.handle;
-			um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
-			um.n_devices = 1;
-			int rc;
-			do { rc = ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um); }
-			while (rc < 0 && errno == EINTR && um.n_success == 0);
-			if (um.n_success != 1) return false;
-			resource.mapped = false;
-		}
+	clean = HlxLifetime::ReleaseImports(g_hlx_imports, clean, [&](uint64_t handle) {
+		kfd_ioctl_unmap_memory_from_gpu_args um {};
+		um.handle = handle;
+		um.device_ids_array_ptr = reinterpret_cast<uintptr_t>(&gpu);
+		um.n_devices = 1;
+		int rc;
+		do { rc = ioctl(KfdFd(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &um); }
+		while (rc < 0 && errno == EINTR && um.n_success == 0);
+		return rc == 0 && um.n_success == 1;
+	}, [&](uint64_t handle) {
 		kfd_ioctl_free_memory_of_gpu_args fr {};
-		fr.handle = resource.handle;
+		fr.handle = handle;
 		int rc;
 		do { rc = ioctl(KfdFd(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr); } while (rc < 0 && errno == EINTR);
 		return rc == 0;
 	});
-	clean = clean && g_hlx_imports.empty();
 	if (!clean) {
+		if (FrameGen() != FrameGenMode::Off) SetFrameGen(FrameGenMode::Off);
 		g_hlx_healthy.store(false);
 		std::fprintf(stderr, "[Helix] Failed to release %zu KFD imports. Restart required.\n", g_hlx_imports.size());
 	}
@@ -3234,21 +3225,41 @@ void TeardownHlx(bool failed_start = false) {
 	LogJson("{\"event\":\"hlx_stopped\",\"ms\":%.0f,\"available_mib_before\":%ld,\"available_mib_after\":%ld}", (MonoSec() - t0) * 1e3,
 	        before, MemAvailableMiB());
 }
-// From the worker, between frames: a requested stop happens once no HLX boundary is in flight and the last one's
-// unpack (it reads the shared output right after its release) has long run.
+// Only the worker tears down a published generation. Admission stays closed
+// while waiting for exact EOPs and during the blocking peer/driver operations.
 void MaybeRetireHlx() {
-	if (!g_hlx_retire.load() || g_dev.state.load(std::memory_order_acquire) != 2) {
-		if (g_hlx_retire.load() && g_dev.state.load() != 1) g_hlx_retire.store(false); // nothing running
-		return;
-	}
+	if (!g_hlx_retire.load()) return;
+	static double started = 0, report = 0;
 	{
 		std::lock_guard g(g_mutex);
-		for (auto reader: g_pssr_readers) if (reader) return;
-		for (const auto& [id, snap]: g_inflight) {
-			if (snap->gated) return;
+		const int state = g_dev.state.load(std::memory_order_acquire);
+		if (state != 2) {
+			if (state != 1) g_hlx_retire.store(false);
+			return;
 		}
+		DropCompositeLocked();
+		const double now = MonoSec();
+		if (!started) started = now;
+		unsigned pending = g_import_uses.Count();
+		for (auto reader: g_pssr_readers) pending += reader != 0;
+		for (const auto& [id, snap]: g_inflight) pending += snap->gated;
+		if (!pending || now >= report) {
+			uint64_t bytes = 0;
+			for (const auto& resource: g_hlx_imports) bytes += resource.bytes;
+			LogJson(R"({"event":"hlx_drain","generation":%llu,"pending":%u,"bytes":%llu,"oldest_use_ms":%.0f,"drain_ms":%.0f,"reason":"%s"})",
+			        (unsigned long long)g_import_uses.Generation(), pending, (unsigned long long)bytes,
+			        g_import_uses.Oldest(now) * 1000, (now - started) * 1000, pending ? "waiting" : "complete");
+			report = now + 10;
+		}
+		if (pending) {
+			// A stalled drain can suppress FG, never authorize a free.
+			if (now - started > 10 && FrameGen() != FrameGenMode::Off) SetFrameGen(FrameGenMode::Off);
+			return;
+		}
+		started = report = 0;
+		// Mark the device unavailable before dropping the producer lock.
+		g_dev.state.store(1, std::memory_order_release);
 	}
-	if (!Loader::GtaPssr::Live() && MonoSec() - g_hlx_last_release.load() < 1.0) return;
 	TeardownHlx();
 }
 
@@ -3429,7 +3440,7 @@ void Worker() {
 			s = it->second;
 			g_inflight.erase(it);
 		}
-		if (s->fg_set >= 0 && !(s->stage == kPssrStage && PssrVerify())) {
+		if (s->fg_set >= 0 && s->stage != 5 && !(s->stage == kPssrStage && PssrVerify())) {
 			FgComplete(s->fg_set, w.reached);
 		}
 		if (!s->gated) {
@@ -3443,9 +3454,9 @@ void Worker() {
 			continue;
 		}
 		const Mode mode = GetMode();
-		if (!w.reached) {
+		if (!w.reached || (s->stage == 5 && (!g_hlx_healthy.load() || mode != Mode::Hlx))) {
 			if (prepared_id == s->id) cancel_prepared();
-			if (StrictTemporal() || s->stage == kPssrStage) g_hlx_reset.store(true);
+			if (StrictTemporal() || s->stage == kPssrStage || s->stage == 5) g_hlx_reset.store(true);
 			LogJson("{\"event\":\"fallback\",\"invocation\":%llu,\"why\":\"boundary_not_reached\"}", static_cast<unsigned long long>(w.id));
 			if (!s->released_early) Release(*s, false); // (released early: its rest is on the GPU already)
 			continue;
@@ -3653,6 +3664,7 @@ void Worker() {
 					g_up_note = std::string(UpscalerName(static_cast<UpscalerKind>(g_upscaler.load()))) +
 					            " stopped: the system ran out of memory. Game FSR3 is running; select it again to retry.";
 				}
+				g_hlx_reset.store(true);
 				g_hlx_healthy.store(false); // FSR3 runs again from the next invocation on
 				g_hlx_good.store(0);
 				RequestHlxRetirement();  // and the helper's memory goes
@@ -5097,7 +5109,15 @@ bool EarlyGuidesWanted() {
 	}();
 	return v;
 }
-uint64_t                  g_composite_armed = 0; // the TAA invocation the composite route replaced (its composite takes it), under g_mutex
+HlxLifetime::Arm g_arm; // under g_mutex
+void DropCompositeLocked() {
+	// The separate writer token still prevents reuse until the early EOP.
+	if (g_early_fg_set >= 0) FgComplete(g_early_fg_set, false);
+	FgDropEarlySetLocked();
+	g_arm = {};
+	g_composite_taa.reset();
+	g_early_guides = g_early_mask = 0;
+}
 std::atomic<bool>         g_composite_kept_taa {false}; // true when the armed TAA invocation kept the title's TAA running
 uint64_t                  g_deferred_taa_sequence = 0;
 // KYTY_UPSCALER_COMPOSITE_KEEP_TAA=1 (table_bicubic_v1): the title's TAA keeps running and cleans its own noise (dithered
@@ -5526,9 +5546,9 @@ bool FgHudlessWanted() {
 	return g_fg.hl_bytes != 0 && g_fg.state.load(std::memory_order_relaxed) == 2 && FgWanted();
 }
 namespace {
-bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32_t>& ib, bool mirror_x, bool encoded = false);
+bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32_t>& ib, bool mirror_x, bool encoded = false, bool composite = false);
 }
-bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vector<uint32_t>& ib) {
+bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vector<uint32_t>& ib, uint64_t& writer) {
 	const TitleProfile& P = Prof();
 	static const bool capture_native_hudless = [] {
         const char* value = std::getenv("KYTY_FRAMEGEN_NATIVE_TAA_HUDLESS");
@@ -5551,7 +5571,9 @@ bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vecto
 		}
 		return false;
 	}
-	return EmitHudless(t, id, ib, P.taa_display_mirror_x, native_hudless && P.taa_composite_ldr);
+	if (!EmitHudless(t, id, ib, P.taa_display_mirror_x, native_hudless && P.taa_composite_ldr, native_hudless)) return false;
+	if (native_hudless) writer = id;
+	return true;
 }
 bool FgHudlessReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib) {
 	const auto& P = Prof();
@@ -5604,7 +5626,7 @@ bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile
 }
 
 namespace {
-bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32_t>& ib, bool mirror_x, bool encoded) {
+bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32_t>& ib, bool mirror_x, bool encoded, bool composite) {
 	if (!FgHudlessWanted() || id == 0 || g_fg.hl_last.load(std::memory_order_relaxed) == id) return false;
 	const uint32_t sw = t.Width5() + 1u, sh = t.Height5() + 1u;
 	uint32_t w = sw, h = sh;
@@ -5618,12 +5640,13 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 	if (FgStrictHudless() && (w != g_fg.hl_w || h != g_fg.hl_h)) return false;
     std::unique_lock<std::mutex> owner(g_fg.mutex, std::defer_lock);
     unsigned k = 0;
-    if (Prof().taa_hl_rgba8) {
+    if (Prof().taa_hl_rgba8 || composite) {
         owner.lock();
+        if (!FgHudlessWanted() || g_fg.hl_last.load() == id) return false;
         bool found = false;
         for (unsigned i = 0; i < g_fg.set.size(); ++i) {
             const int state = g_fg.set[i].load(std::memory_order_acquire);
-            if ((state == 1 || state == 2) && g_fg.frame[i].seq == id) {
+            if ((state == 1 || state == 2) && !g_fg.hud_writer[i] && g_fg.frame[i].seq == id) {
                 k = i; found = true; break;
             }
         }
@@ -5675,7 +5698,7 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 	ib.push_back(1u | (1u << 2u) | (1u << 6u));
 	g_fg.hl_fw[k] = w;
 	g_fg.hl_fh[k] = h;
-	if (PssrVerify() && owner.owns_lock()) g_fg.hud_writer[k] = id;
+	if ((PssrVerify() || composite) && owner.owns_lock()) g_fg.hud_writer[k] = id;
 	g_fg.hl_id[k].store(id, std::memory_order_release);
 	g_fg.hl_last.store(id, std::memory_order_relaxed);
 	static std::atomic<unsigned> logged {0};
@@ -5990,6 +6013,11 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			}
 		}
 		return;
+	}
+	// A missed draw must not borrow the previous frame if this capture fails.
+	if (CompositeRouteWanted()) {
+		std::lock_guard guard(g_mutex);
+		DropCompositeLocked();
 	}
 	g_taa_diag[compute_ring ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 	TaaDiagLog();
@@ -6325,10 +6353,11 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	NoteInvocation(s);
 	std::shared_ptr<Snapshot> capture;
 	if (CompositeRouteWanted() && rw == s.res[kOutput].t.Width5() + 1u && rh == s.res[kOutput].t.Height5() + 1u) {
+		s.import_generation = g_import_uses.Generation();
 		g_composite_taa = std::make_shared<Snapshot>(s);
-		// The table composite consumes exactly one armed TAA. Share its capture
+		// Each composite consumes exactly one armed TAA. Share its capture
 		// until the TAA boundary takes it out of the pending queue.
-		if (P.taa_composite_table) capture = g_composite_taa;
+		capture = g_composite_taa;
 	}
 	// (diagnostic) The depth input's values at two moments of play: device depth lies in [0, 1], linear depth does not.
 	if (!Common::QuietPlay() && (s.id == 2000 || s.id == 3000) && s.res[kDepth].present && static_cast<uint32_t>(s.res[kDepth].t.Format()) == 13u) {
@@ -6492,7 +6521,9 @@ bool DeviceReady(const Snapshot& s) {
 		g_dev.state.store(1, std::memory_order_release);
 		std::thread([copy = s] {
 			if (InitDevice(copy)) {
-				g_dev.state.store(2, std::memory_order_release);
+				std::lock_guard lock(g_mutex);
+				const bool ready = g_hlx < 0 || g_import_uses.Open();
+				g_dev.state.store(ready ? 2 : -2, std::memory_order_release);
 			} else if (g_server_state.load() == -1) {
 				TeardownHlx(true);
 			} else {
@@ -7525,7 +7556,7 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
     if (request<0) {
         if (phase!=LivePhase::Failed) return false;
         // Keep native TAA while previously translated composite work finishes, then switch the settings to Game.
-        if (GetMode()==Mode::Hlx && g_dev.state.load()!=1 && g_composite_armed==0 && g_inflight.empty() &&
+        if (GetMode()==Mode::Hlx && g_dev.state.load()!=1 && g_arm.id==0 && g_inflight.empty() &&
             eop-phase_eop>=60 && now-phase_time>=2.0) {
             auto settings=CurrentSettings();
             settings.upscaler=UpscalerKind::Game;
@@ -7578,7 +7609,7 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
     };
     auto start=[&] {
         if (g_dev.state.load(std::memory_order_acquire)!=0 || g_hlx_retire.load() ||
-            !g_inflight.empty() || g_composite_armed!=0 || GetMode()!=Mode::Off) {
+            !g_inflight.empty() || g_arm.id!=0 || GetMode()!=Mode::Off) {
             finish(false,"start_not_idle");return;
         }
         // Do not rely on an optional environment memory guard for live starts.
@@ -7639,14 +7670,14 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
                         LiveGuard::InPlaceName(verdict),in.cur_w,in.cur_h,in.new_w,in.new_h,in.color.w,in.color.h,in.depth.w,in.depth.h,
                         in.motion.w,in.motion.h,in.reactive.w,in.reactive.h,in.output.w,in.output.h,in.layout_flags);
             }
-            if (verdict==LiveGuard::InPlace::Ok && g_composite_armed==0) {
+            if (verdict==LiveGuard::InPlace::Ok && g_arm.id==0) {
                 g_live_inplace.store(true);
                 resize_adapter=nullptr;confirm_frames=0;
                 transition(LivePhase::Resize,"title_resize_inplace");
                 return true;
             }
         }
-        if (g_dev.state.load()==2 && g_hlx_good.load()>0 && !g_hlx_retire.load() && g_composite_armed==0) {
+        if (g_dev.state.load()==2 && g_hlx_good.load()>0 && !g_hlx_retire.load() && g_arm.id==0) {
             transition(LivePhase::Drain,"drain_old");
             return true;
         }
@@ -7669,7 +7700,7 @@ bool LiveSwitchTick(const Snapshot& s, bool compute_ring) {
     case LivePhase::Drain:
         if (now-phase_time>30.0) {finish(false,"drain_timeout");return true;}
         if (frames>=60 && eop-phase_eop>=60 && now-phase_time>=2.0 &&
-            g_composite_armed==0 && g_inflight.empty()) {
+            g_arm.id==0 && g_inflight.empty()) {
             RequestHlxRetirement();
             transition(LivePhase::Retire,"retire_helper");
         }
@@ -7827,7 +7858,8 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		// (Only while HLX can take the frame at the composite: a stopped or failed helper gives the title its TAA back, and so
 		// does a render size other than the preset's, which the composite would refuse: a startup patch that did not apply.)
 		const auto level = LevelSize(g_level.load());
-		if (StrictTemporal() && (compute_ring || !EarlyGuidesWanted() || s->generation != g_render_generation.load())) return false;
+		if (s != g_composite_taa || !s->id || s->generation != g_render_generation.load() ||
+		    (StrictTemporal() && (compute_ring || !EarlyGuidesWanted()))) return false;
 		if (w != o.Width5() + 1u || h != o.Height5() + 1u || w != level.first || h != level.second || !RuntimeVerified() ||
 		    !g_hlx_healthy.load() || g_hlx_retire.load() || !DeviceReady(*s)) {
 			static std::atomic<unsigned> told {0};
@@ -7852,6 +7884,8 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 			}
 		}
 		const uint32_t slot = static_cast<uint32_t>(s->id % kSlots);
+		const auto now = AdmissionLocked();
+		if (!now.Allows(s->import_generation) || !g_import_uses.Available(s->id, true)) return false;
 		const uint64_t tab = kPassthroughTables + slot * 128u;
 		static_assert(kPassthroughTables + kSlots * 128u <= kControlSize);
 		WriteCopyTable(tab, c, o);
@@ -7859,7 +7893,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		uint32_t bits = 0;
 		std::memcpy(&bits, &exposure, sizeof(bits));
 		*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab + 64) = bits;
-		g_composite_armed = s->id; // (this frame's composite reconstructs with exactly these inputs)
+		g_arm = {s->id, now.generation}; // (this frame's composite reconstructs with exactly these inputs)
 		ProbeRoute(LiveGuard::Route::Armed, w, h);
 		// Early guides: depth and motion vectors are copied here, where the title's TAA reads them. By the final composite
 		// GTA VI has reused their memory for other targets; the composite points HLX and frame generation at these copies.
@@ -7868,12 +7902,6 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		early.reserve(192);
 		g_early_guides = 0;
 		g_early_mask = 0;
-		if (g_early_fg_set >= 0) { // previous TAA never reached TakeComposite: free its unused guide set
-			int expect = 1;
-			g_fg.set[g_early_fg_set].compare_exchange_strong(expect, 0);
-			g_early_fg_set = -1;
-			g_early_fg_id  = 0;
-		}
 		if (EarlyGuidesWanted() && s->res[kDepth].present && s->res[kMotion].present && g_dev.region[kDepth].bytes != 0 &&
 		    g_dev.region[kMotion].bytes != 0) {
 			const uint64_t base = kEarlyTables + slot * kEarlyStride;
@@ -7927,6 +7955,14 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		}
 		const bool keep_taa = CompositeKeepsTaa() || s->keep_taa;
 		g_composite_kept_taa.store(keep_taa, std::memory_order_relaxed);
+		if (!early.empty() || !keep_taa) {
+			out->use = g_import_uses.Reserve(s->id, true, g_early_fg_set, MonoSec());
+			if (!out->use) { DropCompositeLocked(); return false; }
+			if (g_early_fg_set >= 0) {
+				std::lock_guard f(g_fg.mutex);
+				g_fg.early_writer[g_early_fg_set] = out->use;
+			}
+		}
 		if (keep_taa) { // the title's TAA runs; the composite upscales its result
 			if (early.empty()) return false;
 			out->id            = 0;
@@ -7961,6 +7997,11 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 	                     : calibrating || !OutputsDecided() || mode == Mode::Off ? false
 	                     : mode == Mode::Hlx                                    ? Decide(*s)
 	                                                                            : (DeviceReady(*s) && ActiveWindow());
+	// A composite has no guides-only or stand-in success. Reject it before
+	// queuing anything or releasing a previously emitted early producer.
+	if (s->stage == 5 && (!upscale || mode != Mode::Hlx)) return false;
+	if (upscale && mode == Mode::Hlx && !AdmissionLocked().Allows(g_import_uses.Generation())) return false;
+	if (!pssr && !g_import_uses.Available(s->id, false)) return false;
 	if (!upscale && !pssr && PoolBlocksFsr3()) {
 		// FSR3's working memory is released (or moving back): its accumulate pass must not run. Nothing is inserted
 		// but the pass's removal (and the guide copies when frame generation wants them).
@@ -8033,6 +8074,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 	}
 	// Frame generation's guide copies alone: no gate (the title's FSR3 output stays as it is), only the EOP.
 	auto guides_only = [&]() {
+		if (s->stage == 5) return false;
 		if (s->fg_set < 0) {
 			return false;
 		}
@@ -8091,6 +8133,14 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		           : !fits(kOutput)) {
 			return guides_only();
 		}
+		if (!pssr && s->stage != 5) {
+			const auto now = AdmissionLocked();
+			if (!now.Allows(now.generation)) return guides_only();
+			out->use = g_import_uses.Reserve(s->id, false, -1, MonoSec());
+			if (!out->use) return guides_only();
+		}
+		// A wrapped gate reference must not match an old release in this slot.
+		std::atomic_ref<uint32_t>(g_gates[slot]).store(~out->gate_ref, std::memory_order_release);
 		g_last_render = (s->dims[kColor][0] << 16u) | (s->dims[kColor][1] & 0xffffu);
 		g_last_output = (s->dims[kOutput][0] << 16u) | (s->dims[kOutput][1] & 0xffffu);
 		for (unsigned i: {kColor, kDepth, kMotion, kReactive, kComposition}) {
@@ -8155,16 +8205,11 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 					s->capture |= 1u << k;
 				}
 			}
-			// The final composite samples HLX's 4K image directly. No copy back
-			// into the render-sized TAA image, and no second spatial upscale.
+			// TakeComposite commits this job only after validating its gate,
+			// generation and sampling draw. Until then nothing is queued.
 			out->skip_dispatch = true;
-			g_inflight[s->id] = s;
-			StartWorker();
-			if (!s->capture && HlxPrerecordWanted()) {
-				std::lock_guard wg(g_work_mutex);
-				g_work.push_back({s->id, true, true});
-				g_work_cv.notify_one();
-			}
+			out->success_flag = g_dev.control.va + kFlags + slot * 4u;
+			*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + kFlags + slot * 4u) = 0u;
 			return true;
 		}
 		const uint64_t t          = kTables + (slot * kTablesPerSlot + table) * 64u;
@@ -8300,14 +8345,32 @@ bool CompositeShaderMatch(uint64_t ps) {
             return false;
         }
     }
-    return ready && !g_hlx_retire.load();
+    return ready && g_hlx_healthy.load() && !g_hlx_retire.load() && g_hlx.load() >= 0;
 }
 
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have,
                    Boundary* out, uint64_t* replacement_ud) {
 	const TitleProfile& P  = Prof();
 	const uint32_t      cu = P.taa_composite_table ? P.taa_composite_ud : 0u; // the user data pair the composite reads through
-	if (!CompositeShaderMatch(ps) || cu + 1u >= 16u || ((ud_have >> cu) & 3u) != 3u) return false;
+	if (!CompositeShaderMatch(ps)) return false;
+	HlxLifetime::Arm arm;
+	{
+		std::lock_guard lock(g_mutex);
+		arm = g_arm;
+		if (!g_composite_taa || !arm.Matches(AdmissionLocked(), g_composite_taa->id, g_composite_taa->generation,
+		                                   g_render_generation.load())) return false;
+	}
+	// Read guest descriptors outside the producer lock. A rejected draw can
+	// discard only its own capture, even if a newer TAA arrived meanwhile.
+	struct Pending {
+		uint64_t id;
+		~Pending() {
+			if (!id) return;
+			std::lock_guard lock(g_mutex);
+			if (g_arm.id == id) DropCompositeLocked();
+		}
+	} pending {arm.id};
+	if (cu >= 15u || ((ud_have >> cu) & 3u) != 3u) return false;
 	auto reject = [](const char* why, float a, float b, uint32_t w, uint32_t h) {
 		static std::atomic<unsigned> noted {0};
 		if (noted.fetch_add(1) < 4) LogJson("{\"event\":\"composite_rejected\",\"why\":\"%s\",\"value\":[%.6g,%.6g],\"scene\":[%u,%u]}", why, a, b, w, h);
@@ -8326,6 +8389,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		// replaced must not lose its HLX frame to a busy lock (it would show the jittered scene): the last good reads
 		// stand in, while recent (the scene image and the constants' layout stay; only the dither's slice moves).
 		static std::mutex cache_mutex;
+		static uint64_t cache_imports = 0;
 		static LiveGuard::Stamp cache_stamp; // (one render generation only: a resize changes the scene image and constants)
 		static ShaderTextureResource cache_scene {};
 		static uint64_t   cache_scene_at = 0;
@@ -8342,18 +8406,14 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		std::lock_guard lock(cache_mutex);
 		const uint64_t generation = g_render_generation.load(std::memory_order_acquire);
 		if (ok) {
+			cache_imports = arm.imports;
 			cache_stamp    = {generation, MonoSec(), true};
 			cache_scene    = scene;
 			cache_scene_at = scene_at;
 			std::memcpy(cache_table, table_words, sizeof(cache_table));
 			std::memcpy(cache_consts, globals, sizeof(cache_consts));
 		} else {
-			bool armed = false;
-			{
-				std::lock_guard g(g_mutex);
-				armed = g_composite_armed != 0;
-			}
-			if (!armed || !LiveGuard::Reusable(cache_stamp, generation, MonoSec(), 0.5)) return false;
+			if (cache_imports != arm.imports || !LiveGuard::Reusable(cache_stamp, generation, MonoSec(), 0.5)) return false;
 			scene    = cache_scene;
 			scene_at = cache_scene_at;
 			std::memcpy(table_words, cache_table, sizeof(table_words));
@@ -8379,19 +8439,16 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	}
 	float dimensions[2] {};
 	std::memcpy(dimensions, globals, sizeof(dimensions));
-	if (std::fabs(dimensions[0] - width) > 0.1f || std::fabs(dimensions[1] - height) > 0.1f) return reject("source dimensions", dimensions[0], dimensions[1], width, height);
+	if (!std::isfinite(dimensions[0]) || !std::isfinite(dimensions[1]) || std::fabs(dimensions[0] - width) > 0.1f || std::fabs(dimensions[1] - height) > 0.1f) return reject("source dimensions", dimensions[0], dimensions[1], width, height);
+	std::unique_lock lock(g_mutex);
+	if (!g_composite_taa || !Enabled() || !CompositeRouteWanted() || g_arm.id != arm.id ||
+	    !arm.Matches(AdmissionLocked(), g_composite_taa->id, g_composite_taa->generation, g_render_generation.load()) ||
+	    (P.taa_composite_hash_hdr && g_layout_hdr.load() != g_composite_seen.load()) ||
+	    LevelSize(g_level.load()) != std::pair {width, height} || !g_dev.control.cpu || !g_dev.control.va) return false;
+	const auto taa_id = arm.id;
+	const auto snapshot = g_composite_taa;
 	uint64_t frame_id;
 	{
-		std::lock_guard lock(g_mutex);
-		if (!g_composite_taa || !Enabled()) return false;
-		// Only the composite of a frame whose TAA the route replaced: a frame that kept the title's TAA (its capture
-		// failed, or the route was not ready) shows the title's own image, never HLX over another frame's inputs.
-		if (P.taa_composite_table && (g_composite_armed == 0 || g_composite_taa->id != g_composite_armed)) return false;
-		g_composite_armed = 0;
-		const auto taa_id = g_composite_taa->id;
-		// Other composites can reuse a capture. The single-use table route
-		// transfers it to the worker without allocating or copying it again.
-		auto snapshot = P.taa_composite_table ? std::move(g_composite_taa) : std::make_shared<Snapshot>(*g_composite_taa);
 		auto& frame = *snapshot;
 		frame.fg_set = -1; // adopt only a still-reserved set for this exact TAA
 		if (g_early_guides != 0 && g_early_guides == taa_id) { // the TAA pass's copies, not the reused memory
@@ -8418,7 +8475,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
                                  static_cast<unsigned long long>(cleared));
             }
         }
-		if (StrictTemporal() && (!frame.early_guides || frame.generation != g_render_generation.load())) return false;
+		if (StrictTemporal() && !frame.early_guides) return false;
 		if (frame.Field<uint32_t>(0x6f8) != width || frame.Field<uint32_t>(0x6fc) != height) return false;
 		frame.id = ++g_sequence;
 		frame.stage = 5;
@@ -8459,9 +8516,34 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 				SetField<float>(frame, 0x720, 0.1f);
 			}
 		}
+		// Build privately. The worker must not see PREP or an inflight entry
+		// until the entire composite has passed validation.
+		const bool adopt = g_early_fg_set >= 0 && g_early_fg_id == taa_id;
+		if (adopt) {
+			std::lock_guard f(g_fg.mutex);
+			if (g_fg.set[g_early_fg_set].load() != 1 || g_fg.frame[g_early_fg_set].seq != taa_id) return false;
+			frame.fg_set = g_early_fg_set;
+		}
+		frame_id = frame.id;
+		Boundary job;
+		const bool built = TakeBoundaryLocked(snapshot, false, &job);
+		if (!built || !HlxLifetime::HelperJob(frame_id, job.id, job.gate, job.gate_ref, frame.gated, job.success_flag) ||
+		    !arm.Matches(AdmissionLocked(), taa_id, frame.generation, g_render_generation.load()) ||
+		    !CompositeRouteWanted() || (P.taa_composite_hash_hdr && g_layout_hdr.load() != g_composite_seen.load()) ||
+		    !(job.use = g_import_uses.Reserve(frame_id, false, frame.fg_set, MonoSec()))) {
+			if (!adopt && frame.fg_set >= 0) FgComplete(frame.fg_set, false); // never emitted
+			g_dev.cleared_dims = {}; // discarded mask clears must run again
+			g_hlx_reset.store(true);
+			return false;
+		}
+		*out = std::move(job);
+		pending.id = 0;
+		g_arm = {};
+		g_composite_taa.reset();
 		g_composite_time = now;
+		history = next;
 		// Adopt early fg_guides.s set (already emitted at TAA time while depth/motion were hot in L2).
-		if (g_early_fg_set >= 0 && g_early_fg_id == taa_id) {
+		if (adopt) {
 			const int fk   = g_early_fg_set;
 			g_early_fg_set = -1;
 			g_early_fg_id  = 0;
@@ -8479,11 +8561,8 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 					ff.jitter[1] = 0.0f;
 				}
 			}
-			g_fg_translated.store(frame.id, std::memory_order_release);
 		}
-		frame_id = frame.id;
-		if (!TakeBoundaryLocked(snapshot, false, out)) return false;
-		if (out->gate) history = next;
+		g_fg_translated.store(frame.fg_set >= 0 ? frame_id : 0, std::memory_order_release);
 	}
 	const float output_dimensions[4] = {static_cast<float>(g_dev.region[kOutput].w), static_cast<float>(g_dev.region[kOutput].h),
 	                                    1.0f / g_dev.region[kOutput].w, 1.0f / g_dev.region[kOutput].h};
@@ -8524,7 +8603,21 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 	// This composite's explicit U transform cancels the vertex shader's X
 	// reversal. Its displayed scene and guides use the native render orientation.
 	// (A display-referred scene, GTA VI's, is already encoded: the HUD-less copy takes it as it is.)
-	if (!CompositeHdr()) EmitHudless(g_dev.hlx[kOutput], frame_id, out->after, false, CompositeLdr());
+	if (!CompositeHdr() && snapshot->fg_set >= 0) {
+		std::vector<uint32_t> hud;
+		if (EmitHudless(g_dev.hlx[kOutput], frame_id, hud, false, CompositeLdr(), true)) {
+			// Failed Done: neither read stale output nor publish a HUD/guide pair.
+			AppendOnSuccess(out->after, out->success_flag, hud);
+		}
+	}
+	g_inflight.emplace(frame_id, snapshot);
+	StartWorker();
+	if (!snapshot->capture && HlxPrerecordWanted()) {
+		std::lock_guard wg(g_work_mutex);
+		g_work.push_back({frame_id, true, true});
+		g_work_cv.notify_one();
+	}
+	lock.unlock();
 	ProbeRoute(LiveGuard::Route::Hlx, width, height);
 	static std::atomic<unsigned> logged {0};
 	const unsigned seen = logged.fetch_add(1);
@@ -9265,7 +9358,7 @@ bool FgTake(uint64_t after, FgFrame* out, uint64_t want) {
 	if (g_fg.state.load(std::memory_order_acquire)!=2 || !FgWanted()) return false;
 	int best = -1;
 	for (int i = 0; i < kFgSets; i++) {
-		if (g_fg.set[i].load() != 2 || g_fg.hud_writer[i] || g_fg.frame[i].seq <= after) continue;
+		if (g_fg.set[i].load() != 2 || g_fg.early_writer[i] || g_fg.hud_writer[i] || g_fg.frame[i].seq <= after) continue;
 		if (want != 0 ? g_fg.frame[i].seq == want : (best < 0 || g_fg.frame[i].seq > g_fg.frame[best].seq)) {
 			best = i;
 		}
@@ -9273,7 +9366,7 @@ bool FgTake(uint64_t after, FgFrame* out, uint64_t want) {
 	const uint64_t keep = want != 0 ? want : best >= 0 ? g_fg.frame[best].seq : after + 1;
 	for (int i = 0; i < kFgSets; i++) { // older complete frames will never be shown
 		int expect = 2;
-		if (i != best && !g_fg.hud_writer[i] && g_fg.frame[i].seq < keep) {
+		if (i != best && !g_fg.early_writer[i] && !g_fg.hud_writer[i] && g_fg.frame[i].seq < keep) {
 			g_fg.set[i].compare_exchange_strong(expect, 0);
 		}
 	}
@@ -9350,6 +9443,35 @@ void BoundarySubmitted(uint64_t id, int fence_fd) {
 		g_work.push_back({id, false, false, true, fence_fd});
 	}
 	g_work_cv.notify_one();
+}
+
+void ImportComplete(uint64_t token, bool reached) {
+	std::lock_guard lock(g_mutex);
+	if (!reached) {
+		if (!g_import_uses.Find(token).token) return;
+		// The tracker was abandoned. Keep the reservation and every writer
+		// pinned, even if the helper has already exited.
+		g_hlx_reset.store(true);
+		g_hlx_healthy.store(false);
+		RequestHlxRetirement();
+		if (FrameGen() != FrameGenMode::Off) SetFrameGen(FrameGenMode::Off);
+		return;
+	}
+	const auto use = g_import_uses.Complete(token, true);
+	if (!use.token || use.guides < 0) return;
+	std::lock_guard fg(g_fg.mutex);
+	const int k = use.guides;
+	if (use.early) {
+		if (g_fg.early_writer[k] == token) g_fg.early_writer[k] = 0;
+		return;
+	}
+	if (g_fg.frame[k].seq != use.frame) return;
+	if (g_fg.hud_writer[k] == use.frame) g_fg.hud_writer[k] = 0;
+	const auto flag = g_dev.control.cpu + kFlags + (use.frame % kSlots) * 4u;
+	const bool ok = *reinterpret_cast<volatile uint32_t*>(flag) == 1;
+	if (!ok) g_fg.hl_id[k].store(0, std::memory_order_release);
+	int expect = 1;
+	g_fg.set[k].compare_exchange_strong(expect, ok ? 2 : 0);
 }
 
 void OutputComplete(uint64_t id, bool reached) {
@@ -9501,6 +9623,7 @@ bool CompletedCompositeSize(uint32_t&, uint32_t&, uint32_t&, uint32_t&) { return
 std::string Status() {
 	return "Not available in this build.";
 }
+void ImportComplete(uint64_t, bool) {}
 void OutputComplete(uint64_t, bool) {}
 void GpuComplete(uint64_t, bool) {}
 bool EarlyStartWanted() {
@@ -9569,7 +9692,7 @@ bool PssrStageBlitCapture(uint64_t, uint64_t, uint32_t, uint32_t, std::vector<ui
 void PssrStageBlitComplete(uint64_t, bool) {}
 void PssrHudlessComplete(uint64_t, bool) {}
 bool FgPssrHudlessCopy(uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&, uint64_t&) { return false; }
-bool FgHudlessDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) {
+bool FgHudlessDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&, uint64_t&) {
 	return false;
 }
 bool FgWatchDisplay() {
