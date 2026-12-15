@@ -279,9 +279,18 @@ uint64_t                    g_host_generation = 0;
 std::condition_variable_any g_sampler_wait;
 std::jthread                g_sampler;
 
+// The sampler reads the GPU's busy counters (the GRBM status register) only while a view that shows them is up.
+bool GpuLoadWanted() {
+	return g_view.load(std::memory_order_acquire) == 3;
+}
+
 void SetView(int view) {
-	g_view.store(view, std::memory_order_release);
-	g_details.store(view == 2, std::memory_order_release);
+	{
+		std::scoped_lock lock(g_host_mutex);
+		g_view.store(view, std::memory_order_release);
+		g_details.store(view == 2, std::memory_order_release);
+	}
+	g_sampler_wait.notify_all();
 }
 
 void SetOverlayEnabled(bool enabled) {
@@ -311,17 +320,25 @@ void SamplerThread(const std::stop_token& stop) {
 	uint64_t                                sampled_generation = 0;
 	std::unique_lock                        lock(g_host_mutex);
 	while (!stop.stop_requested()) {
-		g_sampler_wait.wait(lock, stop, [] { return Common::DebugCounters::Enabled(); });
+		if (!Common::DebugCounters::Enabled()) {
+			if (sampler) {
+				lock.unlock();
+				sampler->SetGpuLoadWanted(false);
+				lock.lock();
+			}
+			g_sampler_wait.wait(lock, stop, [] { return Common::DebugCounters::Enabled(); });
+		}
 		if (stop.stop_requested()) {
 			break;
 		}
-		const auto generation = g_generation.load(std::memory_order_acquire);
+		const auto generation      = g_generation.load(std::memory_order_acquire);
+		const bool gpu_load_wanted = GpuLoadWanted();
 		lock.unlock();
 		if (!sampler || generation != sampled_generation) {
 			sampler.emplace();
 			sampled_generation = generation;
 		}
-		sampler->SetGpuLoadWanted(g_view.load(std::memory_order_acquire) == 3);
+		sampler->SetGpuLoadWanted(gpu_load_wanted);
 		auto stats = sampler->Sample();
 		lock.lock();
 		g_host_stats      = std::move(stats);
@@ -329,10 +346,16 @@ void SamplerThread(const std::stop_token& stop) {
 		if (Common::DebugCounters::Enabled() && GuestStalled(Clock::now())) {
 			g_revision.fetch_add(1, std::memory_order_acq_rel);
 		}
-		g_sampler_wait.wait_for(lock, stop, REFRESH_INTERVAL, [generation] {
+		g_sampler_wait.wait_for(lock, stop, REFRESH_INTERVAL, [generation, gpu_load_wanted] {
 			return !Common::DebugCounters::Enabled() ||
-			       generation != g_generation.load(std::memory_order_acquire);
+			       generation != g_generation.load(std::memory_order_acquire) ||
+			       gpu_load_wanted != GpuLoadWanted();
 		});
+	}
+	if (sampler) {
+		lock.unlock();
+		sampler->SetGpuLoadWanted(false);
+		lock.lock();
 	}
 }
 
@@ -862,8 +885,13 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 		Row("Flexible", Bytes(guest.flexible_used) + " / " + Bytes(guest.flexible_total));
 		Row("Extended", Bytes(guest.automatic_allocated));
 		// Past its total a side sees no page-table entries available.
-		const auto percent = std::max(guest.cpu_page_entries * 100 / guest.cpu_page_entries_total,
-		                              guest.gpu_page_entries * 100 / guest.gpu_page_entries_total);
+		const uint64_t cpu_pct = guest.cpu_page_entries_total != 0
+		                             ? guest.cpu_page_entries * 100 / guest.cpu_page_entries_total
+		                             : 0;
+		const uint64_t gpu_pct = guest.gpu_page_entries_total != 0
+		                             ? guest.gpu_page_entries * 100 / guest.gpu_page_entries_total
+		                             : 0;
+		const auto     percent = std::max(cpu_pct, gpu_pct);
 		Row("Page table (2 MB)",
 		    Fmt("CPU %llu / %llu  GPU %llu / %llu",
 		        static_cast<unsigned long long>(guest.cpu_page_entries),
