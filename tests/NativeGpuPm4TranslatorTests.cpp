@@ -1316,6 +1316,9 @@ void TestDisplayCopy() {
 	registered_again.plain += 0x10000;
 	registered_again.label += 8;
 	Check(surface.SameDccLayout(registered_again), "same render surface can retain DCC across re-registration");
+	registered_again.format = 50;
+	Check(!surface.SameDccLayout(registered_again), "changed display format invalidates learned DCC");
+	registered_again.format = surface.format;
 	registered_again.metadata += 0x1000;
 	Check(!surface.SameDccLayout(registered_again), "changed DCC metadata invalidates learned state");
 	constexpr uint64_t kCode   = 0x400003fed000ull;
@@ -1406,6 +1409,78 @@ void TestDisplayCopy() {
 		Check(ud->body[3] == kDcc6 && ud->body[4] == kDcc7, "the source's DCC dwords follow the title's color target");
 		Check(noted[0] == kSource && noted[1] == kDcc && words[0] == kDcc6 && words[1] == kDcc7, "and are told to the other translators");
 		Check(HasRef(r.refs, kDcc, 160ull << 10u, false), "the metadata is referenced");
+	}
+	// Two buffers, three registrations each. A changed format invalidates only the
+	// last pair. The callback updates shared state, not the translator's local list.
+	for (bool reverse: {false, true}) {
+		static std::array<Pm4Translator::DisplayCopy, 7> slots;
+		static std::array<unsigned, 2> calls;
+		calls = {};
+		for (unsigned i = 0; i < slots.size(); ++i) {
+			auto& c = slots[i];
+			copies(&c, 1);
+			c.source += (i % 2) << 26;
+			c.label += i * 8;
+			c.table += i * 64;
+			if (i == 6) c.meta_size = 0;
+		}
+		Pm4Translator t;
+		TestOracle o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetFenceAddress(0x2000001000ull);
+		t.SetDisplayCopies(kCode, [](auto* out, size_t max) -> size_t {
+			Check(max >= slots.size(), "room for all labels");
+			std::copy(slots.begin(), slots.end(), out);
+			return slots.size();
+		}, [](uint64_t source, uint64_t at, uint32_t lo, uint32_t hi) {
+			Check(source == kSource || source == kSource + (1u << 26), "only registered sources learned");
+			++calls[source != kSource];
+			for (auto& c: slots) {
+				if (c.source != source || !c.meta_size) continue;
+				c.dcc = at;
+				c.dcc6 = lo;
+				c.dcc7 = hi;
+			}
+		}, nullptr);
+		auto draw = [&](unsigned index, unsigned changes) {
+			const auto c = slots[index];
+			const unsigned which = c.source != kSource;
+			const uint64_t meta = kDcc + which * 0x100000;
+			auto expected = calls;
+			expected[which] += changes;
+			std::vector<uint32_t> dcb;
+			Append(dcb, IT_SET_CONTEXT_REG, {0x318u, static_cast<uint32_t>(c.source >> 8u)}, false);
+			Append(dcb, IT_SET_CONTEXT_REG, {0x31cu, 0x10008824u}, false);
+			Append(dcb, IT_SET_CONTEXT_REG, {0x31eu, 0x00080208u}, false);
+			Append(dcb, IT_SET_CONTEXT_REG, {0x325u, static_cast<uint32_t>(meta >> 8u)}, false);
+			Append(dcb, IT_SET_CONTEXT_REG, {0x3b8u, 0x4dc6c000u}, false);
+			Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 2u}, false);
+			flip(dcb, c.label, false);
+			auto r = t.Translate(dcb);
+			const auto packets = Decode(r.ib);
+			const auto* ud = user_data(packets);
+			Check(r.ok && ud && ud->body[1] == static_cast<uint32_t>(c.table), "flip selects exact label");
+			Check(calls == expected, "one notification per changed source, none on repeat");
+			Check(ud->body[3] == (c.meta_size ? 0x10690000u : 0u) &&
+			      ud->body[4] == (c.meta_size ? meta >> 16 : 0u), "local DCC words follow each eligible label");
+			if (c.meta_size) Check(HasRef(r.refs, meta, c.meta_size, false), "relearned metadata referenced");
+		};
+		draw(0, 1);
+		draw(1, 1);
+		for (unsigned i: {4u, 5u}) {
+			slots[i].dcc = slots[i].dcc6 = slots[i].dcc7 = 0;
+			if (reverse) std::swap(slots[i], slots[i - 4]);
+		}
+		for (unsigned i: {4u, 5u}) {
+			const unsigned j = reverse ? i - 4 : i;
+			draw(j, 1);
+			draw(j, 0);
+			slots[j].dcc6 ^= 1;
+			draw(j, 1);
+			slots[j].dcc7 ^= 1;
+			draw(j, 1);
+		}
+		draw(6, 0);
 	}
 	{
 		Pm4Translator t;

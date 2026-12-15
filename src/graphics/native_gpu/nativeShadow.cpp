@@ -2626,9 +2626,13 @@ public:
 				c.table     = m_submitter->DisplayCopyVa() + kDisplayCopyTables + 64ull * i;
 				c.width     = s.width;
 				c.height    = s.height;
-				c.dcc       = slot.dcc.load(std::memory_order_relaxed);
-				c.dcc6      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed));
-				c.dcc7      = static_cast<uint32_t>(slot.dcc67.load(std::memory_order_relaxed) >> 32u);
+				// Learning is broadcast by address. A label without metadata stays plain.
+				if (c.meta_size != 0) {
+					c.dcc = slot.dcc.load(std::memory_order_relaxed);
+					const auto words = slot.dcc67.load(std::memory_order_relaxed);
+					c.dcc6 = static_cast<uint32_t>(words);
+					c.dcc7 = static_cast<uint32_t>(words >> 32u);
+				}
 				if (slot.seq.load(std::memory_order_acquire) == seq) {
 					if (installed) {
 						out[n++] = c;
