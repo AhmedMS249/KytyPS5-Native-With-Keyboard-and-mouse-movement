@@ -1858,6 +1858,8 @@ public:
 		m_verbatim_runs += result.stats.verbatim_runs;
 		m_labels_native += result.stats.labels_native;
 		m_label_wb_stripped += result.stats.label_wb_stripped;
+		m_label_ahead += result.stats.label_ahead;
+		m_label_fallback += result.stats.label_fallback;
 		m_write_data_dw += result.stats.write_data_dw;
 		m_direct_ib2 += result.stats.direct_ib2;
 		m_direct_dw += result.stats.direct_dw;
@@ -3399,6 +3401,11 @@ public:
 				             static_cast<double>(m_labels_native) / m_flips, static_cast<double>(m_label_wb_stripped) / m_flips,
 				             static_cast<double>(m_write_data_dw) / m_flips);
 				m_verbatim_dw = m_total_dw = m_verbatim_runs = 0;
+				if (m_label_ahead) {
+					std::fprintf(stderr, "native shadow: label look-ahead: %llu predicted, %llu fallback over %llu flips\n",
+					             (unsigned long long)m_label_ahead, (unsigned long long)m_label_fallback, (unsigned long long)m_flips);
+				}
+				m_label_ahead = m_label_fallback = 0;
 				m_labels_native = m_write_data_dw = m_label_wb_stripped = 0;
 				if (m_direct_min_dw != 0) {
 					std::fprintf(stderr, "native shadow: direct runs per flip: %.0f IB2 calls, %.0f dwords run in place (plan: chosen %.0f, short %.0f, source %.0f, cond %.0f)\n",
@@ -8062,6 +8069,7 @@ private:
 	uint64_t                m_verbatim_runs = 0;
 	uint64_t                m_labels_native = 0; // Pm4TranslateStats::labels_native and write_data_dw, same flips
 	uint64_t                m_write_data_dw = 0;
+	uint64_t                m_label_ahead = 0, m_label_fallback = 0;
 	uint64_t                m_label_wb_stripped = 0; // Pm4TranslateStats::label_wb_stripped, same flips
 	uint64_t                m_bench_count   = 0; // KYTY_NATIVE_GPU_TRANSLATE_BENCH
 	// KYTY_NATIVE_GPU_AUDIT (AuditOn), summed since the start: the translators' audit by queue kind (0 DCBs of guest

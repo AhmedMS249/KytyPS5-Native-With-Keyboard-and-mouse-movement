@@ -3607,6 +3607,43 @@ namespace {
 std::atomic<int> g_translate_fast_override {-1}; // Pm4Translator::OverrideTranslateFastDefault
 } // namespace
 
+bool Pm4Translator::LabelAheadDefault() {
+	const char* v = std::getenv("KYTY_NATIVE_GPU_LABEL_AHEAD");
+	return v && std::strcmp(v, "1") == 0;
+}
+
+// Adapted from cde861cd7. Stop at any possible producer, control flow, flip,
+// diagnostic marker or other wait. Prediction only affects direct run grouping.
+// The normal oracle and wait translator still decide the actual cache actions.
+static bool WaitedAhead(std::span<const uint32_t> dcb, size_t i, const LabelWrite& write) {
+	for (unsigned packet = 0; packet < 16 && i < dcb.size(); ++packet) {
+		const uint32_t h = dcb[i], n = PacketSizeDw(h);
+		if ((h >> 30u) != 3 || (h & 1u) || !n || n > dcb.size() - i) return false;
+		const auto* b = dcb.data() + i + 1;
+		switch ((h >> 8u) & 255u) {
+			case IT_WAIT_REG_MEM:
+			case IT_WAIT_REG_MEM_64: {
+				const bool wide = ((h >> 8u) & 255u) == IT_WAIT_REG_MEM_64;
+				if (n != (wide ? 9u : 7u) || !(b[0] & 0x10u) || (wide && WaitFlipPadFollows(dcb, i + n))) return false;
+				const uint64_t addr = (uint64_t(b[2] & 0x3ffffu) << 32u) | (b[1] & (wide ? ~7u : ~3u));
+				const uint64_t ref = wide ? b[3] | (uint64_t(b[4]) << 32u) : b[3];
+				const uint64_t mask = wide ? b[5] | (uint64_t(b[6]) << 32u) : b[4];
+				const WaitCond wait {addr, ref, mask, b[0] & 7u, wide, false};
+				uint64_t value = 0;
+				return addr && wait.ReadsMemory() && write.Covers(addr, wide, &value, mask) == 1 && wait.Met(value);
+			}
+			case IT_NOP:
+				if (((h >> 2u) & 63u) != R_ZERO || (n > 1 && IsFlipMarker(b[0]))) return false;
+				break;
+			case IT_SET_SH_REG:
+			case IT_SET_CONTEXT_REG: break;
+			default: return false;
+		}
+		i += n;
+	}
+	return false;
+}
+
 bool Pm4Translator::TranslateFastDefault() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_TRANSLATE_FAST");
@@ -5051,6 +5088,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		uint32_t strip    = 0;
 	};
 	std::vector<LabelRelease> label_releases;
+	struct Prediction { uint32_t dw; size_t event; };
+	std::vector<Prediction> predicted;
 	// The label's note_write follows, as local_writes' next entry.
 	auto emit_label = [&](uint64_t addr, uint32_t value, uint32_t guest_event) {
 		const uint32_t event = LabelEventCntl(guest_event);
@@ -6504,10 +6543,17 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						if (whole) {
 							const size_t   ev    = body.size() - size + 1u;
 							const uint32_t event = body[ev] | (LabelWriteBack() ? kGcrGlmWb | kGcrGl2Wb : 0u);
-							body[ev]             = event;
 							if (const uint32_t strip = StrippableWriteBack(bptr[0], event); strip != 0u) {
+								if (m_label_ahead && direct && m_native_waits && !cond.active && !(header & 1u) &&
+								    (event & ~strip) == bptr[0] && ev == body_before + 1 &&
+								    std::memcmp(body.data() + body_before, dcb.data() + dw, size * 4u) == 0 &&
+								    WaitedAhead(dcb, dw + size, {dst, sel == 1 ? uint32_t(value) : value, true, true, sel == 2})) {
+									predicted.push_back({dw, ev});
+									++stats.label_ahead;
+								}
 								label_releases.push_back({local_writes.size(), ev, strip});
 							}
+							body[ev] = event; // keep the CPU write-backs until the actual native wait
 						}
 						mirror_store(dst, std::span<const uint32_t>(bptr + 4, sel), false);
 						NoteOnce(12, "RELEASE_MEM label as the title wrote it");
@@ -8465,7 +8511,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		const uint32_t copied = in_place ? 0u : size;
 		const bool     passed = passed_on;
 		passed_on             = false;
-		if (direct && same && direct_cur.len != 0 && direct_cur.body + direct_cur.body_len == body_before &&
+		const bool grouped = same || (same_seg && body.size() - body_before == size &&
+		                              !predicted.empty() && predicted.back().dw == dw);
+		if (direct && grouped && direct_cur.len != 0 && direct_cur.body + direct_cur.body_len == body_before &&
 		    direct_cur.dw + direct_cur.len == dw) {
 			direct_cur.len += size;
 			direct_cur.body_len += copied;
@@ -8473,7 +8521,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			direct_cur.passed |= passed;
 		} else if (direct) {
 			end_direct();
-			if (same) {
+			if (grouped) {
 				direct_cur = {static_cast<uint32_t>(body_before), copied, dw, size, in_place, false, passed, static_cast<uint32_t>(segs.size() - 1)};
 			}
 		}
@@ -8576,6 +8624,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 
 	// Copies body[from, to) to the IB, each direct run in it as IB2s into the guest's buffer. Returns,
 	// per run, (body offset where it ends, dwords removed up to there) to move later body offsets.
+	// Only now can a prediction authorize reusing guest bytes. A missed
+	// prediction keeps the original write-back at the original release, even
+	// if the wait split the buffer. No delayed flush across a held segment.
+	std::erase_if(predicted, [&](const Prediction& p) { return body[p.event] == dcb[p.dw + 1]; });
+	stats.label_fallback = static_cast<uint32_t>(predicted.size());
+	size_t fallback = 0;
 	size_t direct_next = 0;
 	auto   append_body = [&](uint32_t from, uint32_t to, bool last, uint32_t seg) {
 		std::vector<std::pair<uint32_t, int64_t>> removed;
@@ -8595,11 +8649,24 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			const DirectRun& run = direct_runs[direct_next];
 			r.ib.insert(r.ib.end(), body.begin() + at, body.begin() + run.body);
 			uint32_t emitted = 0;
-			if (!run.ib2) { // short: its packets from the buffer, those run in place included
+			while (fallback < predicted.size() && predicted[fallback].dw < run.dw) ++fallback;
+			const auto end = run.dw + run.len;
+			const bool repair = fallback < predicted.size() && predicted[fallback].dw < end;
+			if (repair) {
+				// Runs can contain in-place packets with no body copy. Materialize
+				// all guest packets, replacing just the unconfirmed events.
+				const auto first = r.ib.size();
+				r.ib.insert(r.ib.end(), dcb.begin() + run.dw, dcb.begin() + end);
+				while (fallback < predicted.size() && predicted[fallback].dw < end) {
+					const auto& p = predicted[fallback++];
+					r.ib[first + (p.dw - run.dw) + 1] = body[p.event];
+				}
+				emitted = run.len;
+			} else if (!run.ib2) { // short: its packets from the buffer, those run in place included
 				r.ib.insert(r.ib.end(), dcb.begin() + run.dw, dcb.begin() + run.dw + run.len);
 				emitted = run.len;
 			}
-			for (uint32_t done = 0; run.ib2 && done < run.len;) {
+			for (uint32_t done = 0; run.ib2 && !repair && done < run.len;) {
 				uint32_t       left = 0;
 				const uint64_t va   = source_va(run.dw + done, &left, true);
 				const uint32_t take = std::min({left, run.len - done, max_ib2_dw});
@@ -8611,7 +8678,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				done += take;
 				stats.direct_ib2++;
 			}
-			stats.direct_dw += run.ib2 ? run.len : 0u;
+			stats.direct_dw += run.ib2 && !repair ? run.len : 0u;
 			gone += static_cast<int64_t>(run.body_len) - emitted;
 			// An offset where a run starts is before it, also when pass_on left it no dwords in body (as when it was copied).
 			removed.emplace_back(run.body + std::max<uint32_t>(run.body_len, run.passed ? 1u : 0u), gone);

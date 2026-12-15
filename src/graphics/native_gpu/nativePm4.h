@@ -335,6 +335,8 @@ struct Pm4TranslateStats {
 	uint32_t interrupts        = 0; // native labels: RELEASE_MEM interrupts raised through the tracker
 	uint32_t interrupts_gpu    = 0; // and those the GPU raises where they run (SetGuestInterruptsOnGpu)
 	uint32_t waits_native      = 0; // native labels: guest waits passed through (an earlier GPU write satisfies them)
+	uint32_t label_ahead       = 0; // predicted same-buffer releases considered for direct execution
+	uint32_t label_fallback    = 0; // actual wait did not strip the added write-backs
 	uint32_t label_wb_stripped = 0; // label releases whose added write-backs a wait of the same buffer took off
 	uint32_t waits_split       = 0; // native labels: guest waits the IB is cut at (no known writer yet)
 	uint32_t dma_data          = 0; // IT_DMA_DATA memory/immediate -> memory passed through
@@ -1125,6 +1127,7 @@ public:
 	static bool TranslateFastDefault();
 	// For tests: what translators constructed from now on take (0 or 1), or the environment's again (-1).
 	static void OverrideTranslateFastDefault(int on);
+	void        SetLabelAhead(bool on) { m_label_ahead = on; }
 	void        SetTranslateFast(bool on) { m_fast = on; }
 	// A hash of every piece of state a Translate call leaves for later calls and for the backend (the register copies,
 	// their writers and S's valid bits, the push state, the CP draw state, the display-DCC bookkeeping, sequence
@@ -1744,6 +1747,8 @@ private:
 	// Context registers S has a value for: the seed's, and every one written since (committed with the copy).
 	std::bitset<RegFile::kDense>         m_cp_valid_cx;
 	std::bitset<RegFile::kDense>         m_saved_valid_cx; // m_cp_valid_cx at the GPU push
+	static bool LabelAheadDefault();
+	bool                                 m_label_ahead = LabelAheadDefault();
 	bool                                 m_fast = TranslateFastDefault(); // SetTranslateFast
 	// KYTY_NATIVE_GPU_TRANSLATE_FAST: Translate's working copies of m_cx, m_saved_cx, m_sh and m_uc. Each is synced
 	// from its committed file when a call starts (a refused call's changes are undone there) and the committed file

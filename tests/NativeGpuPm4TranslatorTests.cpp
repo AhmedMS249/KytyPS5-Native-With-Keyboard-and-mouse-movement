@@ -3279,6 +3279,86 @@ void TestLabelWriteBackOnlyForCpu() {
 	Check(rb < pkts.size() && (pkts[rb].body[0] & wb) == wb, "the label nobody here waits on keeps the write-backs");
 }
 
+// Look-ahead is a direct-run hint only. The real wait still controls write-back.
+void TestLabelAhead() {
+	if (std::getenv("KYTY_NATIVE_GPU_LABEL_WB")) return;
+	static uint64_t label = 0;
+	const uint64_t a = reinterpret_cast<uint64_t>(&label);
+	constexpr uint64_t source = 0x123400000ull;
+	constexpr uint32_t wb = (1u << 12u) | (1u << 21u);
+	struct ChangingOracle: TestOracle {
+		bool lose = false;
+		unsigned observations = 0;
+		bool GpuWritable(uint64_t addr) override {
+			return !lose || addr != reinterpret_cast<uint64_t>(&label) || !observations++;
+		}
+	};
+	auto translate = [&](const std::vector<uint32_t>& dcb, bool ahead, bool lose = false, uint32_t min_dw = 8, bool waits = true, bool skip = false) {
+		ChangingOracle oracle;
+		oracle.lose = lose;
+		Pm4Translator t;
+		t.SetLabelAhead(ahead);
+		if (skip) t.SetSkippedOpcodes({0x3c});
+		t.SetNativeLabels(&oracle, kTrackerVa);
+		t.SetNativeWaits(waits);
+		t.SetFenceAddress(kFenceVa);
+		t.SetDirectRuns(min_dw);
+		t.SetSource({{0, uint32_t(dcb.size()), source}});
+		auto r = t.Translate(dcb);
+		if (r.ok) {
+			Check(ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "valid ahead IB");
+			for (const auto& seg: r.segments) for (const auto& p: seg.points)
+				Check(IsTrackerPacket(r.ib, p.dw), "tracker remapped after direct or fallback run");
+		}
+		return r;
+	};
+	std::vector<uint32_t> dcb;
+	AppendGuestRelease(dcb, 1, 0, a, 1);
+	AppendWait(dcb, a, 1);
+	auto off = translate(dcb, false);
+	auto on = translate(dcb, true);
+	Check(!off.stats.label_ahead && on.ok && on.stats.label_ahead == 1 && !on.stats.label_fallback &&
+	      on.stats.label_wb_stripped == 1 && on.stats.direct_dw > off.stats.direct_dw, "confirmed release eligible for guest IB2");
+	auto split = translate(dcb, true, true);
+	const auto packets = Decode(split.ib);
+	const auto* release = FindFirst(packets, 0x49);
+	Check(split.ok && split.stats.label_fallback == 1 && split.segments.size() == 2 && release &&
+	      (release->body[0] & wb) == wb && release->body[2] == uint32_t(a), "lost mapping restores original event before split");
+	Check(!translate(dcb, true, false, 8, false).stats.label_ahead, "disabled native waits");
+	Check(!translate(dcb, true, false, 0).stats.label_ahead, "no direct reuse without direct runs");
+	for (unsigned gap: {0, 15, 16}) {
+		std::vector<uint32_t> wide;
+		AppendGuestRelease(wide, 2, 0, a, 0x100000001ull);
+		for (unsigned i = 0; i < gap; ++i) Append(wide, IT_SET_SH_REG, {0x240, i}, true);
+		Append(wide, 0x93, {0x13, uint32_t(a), uint32_t(a >> 32), 1, 1, ~0u, ~0u, 4}, false);
+		auto r = translate(wide, true, false, 1000);
+		Check(r.ok && r.stats.label_ahead == (gap < 16) && r.stats.label_wb_stripped == 1 &&
+		      r.ib == translate(wide, false, false, 1000).ib, "bounded 64-bit search and coalesced short runs");
+	}
+	std::vector<uint32_t> twice;
+	AppendGuestRelease(twice, 1, 0, a, 1);
+	twice.insert(twice.end(), dcb.begin(), dcb.end());
+	auto r = translate(twice, true);
+	Check(r.ok && r.stats.label_ahead == 1 && r.stats.label_wb_stripped == 1, "only last producer eligible");
+	auto missed = translate(dcb, true, false, 8, true, true);
+	Check(missed.ok && missed.stats.label_fallback == 1 && missed.stats.direct_dw == 0 &&
+	      missed.ib == translate(dcb, false, false, 8, true, true).ib, "skipped final wait restores CPU visibility without a late flush");
+	auto conditional = dcb;
+	conditional.insert(conditional.begin() + 8, {0xc0032200u, uint32_t(a), uint32_t(a >> 32), 0, 7});
+	auto guarded = translate(conditional, true);
+	Check(!guarded.stats.label_ahead && !Pm4ResultCompare::FirstDifference(guarded, translate(conditional, false)),
+	      "no prediction through conditional wait");
+	auto overwritten = dcb;
+	overwritten.insert(overwritten.begin() + 8, {0xc0033700u, 5u << 8, uint32_t(a), uint32_t(a >> 32), 1});
+	Check(!translate(overwritten, true).stats.label_ahead, "stop at intervening WRITE_DATA");
+	dcb[5] = 2;
+	Check(!translate(dcb, true).stats.label_ahead, "nonmatching value");
+	dcb[5] = 1;
+	dcb.pop_back();
+	auto bad = translate(dcb, true);
+	Check(!bad.ok && !Pm4ResultCompare::FirstDifference(bad, translate(dcb, false)), "truncated wait has identical refusal");
+}
+
 void TestLabelsGpuOnly() {
 	using Libs::Graphics::NativeGpu::ValidateNativeIb;
 	// A label the GPU can reach is written by the GPU alone, in stream order, as on PS5. A CPU store at
@@ -8068,6 +8148,7 @@ void RunAllCases() {
 	TestGpuTimestamp();
 	TestLabelsGpuOnly();
 	TestLabelWriteBackOnlyForCpu();
+	TestLabelAhead();
 	TestPlanRingWait();
 	TestComputeRingForQueue();
 	TestSplitIbAtPackets();
