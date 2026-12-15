@@ -3225,6 +3225,7 @@ void TeardownHlx(bool failed_start = false) {
 	g_hlx_backend.store(-1);
 	HlxTierStop();
 	g_dev.ok = false;
+	g_fit_out_extent.store(false);
 	g_server_state.store(failed_start || !clean ? -1 : 0);
 	// -1 can be retried, -2 quarantines an import until process exit.
 	g_dev.state.store(!clean ? -2 : failed_start ? -1 : 0, std::memory_order_release);
@@ -3528,7 +3529,7 @@ void Worker() {
 		}
 		if (mode == Mode::Hlx) {
 			static double   sum_rt = 0, sum_gpu = 0, sum_hlx = 0, max_rt = 0;
-			static unsigned n = 0, failures = 0;
+			static unsigned n = 0, win_n = 0, failures = 0;
 			const bool measure = UpscalerDiagnosticsWanted();
 			const double    t0 = MonoSec(); // elapsed time is needed even on a failed frame
 			// A prepared job already owns its exact parameters. Rebuilding
@@ -3638,6 +3639,7 @@ void Worker() {
                 }
 				if (measure) {
 					n++;
+					win_n++;
 					sum_rt += rt;
 					sum_gpu += d.gpu_ms_total;
 					sum_hlx += d.gpu_ms_hlx;
@@ -3646,14 +3648,14 @@ void Worker() {
 			} else if (measure) {
 				failures++;
 			}
-			if (measure && (!ok || n % 300 == 1)) {
+			if (measure && (!ok || n == 1 || win_n >= 300)) {
 				LogJson("{\"event\":\"hlx\",\"invocation\":%llu,\"ok\":%d,\"frames\":%u,\"failures\":%u,\"roundtrip_ms_mean\":%.3f,"
 				        "\"roundtrip_ms_max\":%.3f,\"gpu_ms_total_mean\":%.3f,\"gpu_ms_hlx_mean\":%.3f,\"render\":[%u,%u],\"output\":[%u,%u]}",
-				        static_cast<unsigned long long>(s->id), ok ? 1 : 0, n, failures, n ? sum_rt / n : 0.0, max_rt,
-				        n ? sum_gpu / n : 0.0, n ? sum_hlx / n : 0.0, f.rw, f.rh, f.ow, f.oh);
-				if (n % 300 == 1) {
+				        static_cast<unsigned long long>(s->id), ok ? 1 : 0, win_n, failures, win_n ? sum_rt / win_n : 0.0, max_rt,
+				        win_n ? sum_gpu / win_n : 0.0, win_n ? sum_hlx / win_n : 0.0, f.rw, f.rh, f.ow, f.oh);
+				if (ok) {
 					sum_rt = sum_gpu = sum_hlx = max_rt = 0;
-					n                                  = 1;
+					win_n                              = 0;
 				}
 			}
 			if (!ok) {
