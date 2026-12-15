@@ -140,9 +140,10 @@ void BatchBarriers(vk::CommandBuffer command, const vk::ImageMemoryBarrier2* img
 	command.pipelineBarrier2(d);
 }
 
-FfxResource ToResource(vk::Image image, const VkImageCreateInfo& info, const wchar_t* name, bool written) {
-	const auto description =
+FfxResource ToResource(vk::Image image, const VkImageCreateInfo& info, const wchar_t* name, bool written, bool static_view = false) {
+	auto description =
 	    ffxGetImageResourceDescriptionVK(static_cast<VkImage>(image), info, written ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_READ_ONLY);
+	if (static_view) description.flags = static_cast<FfxResourceFlags>(description.flags | KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW);
 	return ffxGetResourceVK(static_cast<VkImage>(image), description, name,
 	                        written ? FFX_RESOURCE_STATE_UNORDERED_ACCESS : FFX_RESOURCE_STATE_COMPUTE_READ);
 }
@@ -1418,8 +1419,8 @@ struct Generator::Impl {
 		prepare.frameTimeDelta          = f.frame_ms;
 		CameraParams(f, &prepare.cameraNear, &prepare.cameraFar, &prepare.cameraFovAngleVertical);
 		prepare.viewSpaceToMetersFactor = 1.0f;
-		prepare.depth                   = ToResource(depth.image.image, depth.info, L"KytyFgDepth", false);
-		prepare.motionVectors           = ToResource(motion.image.image, motion.info, L"KytyFgMotion", false);
+		prepare.depth                   = ToResource(depth.image.image, depth.info, L"KytyFgDepth", false, true);
+		prepare.motionVectors           = ToResource(motion.image.image, motion.info, L"KytyFgMotion", false, true);
 		prepare.frameID                 = frame_id;
 		prepare.dilatedDepth            = dd;
 		prepare.dilatedMotionVectors    = dm;
@@ -1430,7 +1431,7 @@ struct Generator::Impl {
 
 		FfxOpticalflowDispatchDescription flow {};
 		flow.commandList                = list;
-		flow.color                      = ToResource(flow_color.image.image, flow_color.info, L"KytyFgFlowColor", false);
+		flow.color                      = ToResource(flow_color.image.image, flow_color.info, L"KytyFgFlowColor", false, true);
 		flow.opticalFlowVector          = fv;
 		flow.opticalFlowSCD             = fs;
 		flow.reset                      = reset;
@@ -1448,7 +1449,7 @@ struct Generator::Impl {
 		d.renderSize                      = {f.depth.width, f.depth.height};
 		d.currentBackBuffer               = color;
 		if (hudless_valid) { // FSR interpolates this and takes the UI from the real frame where they differ
-			d.currentBackBuffer_HUDLess = ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false);
+			d.currentBackBuffer_HUDLess = ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false, true);
 		}
 		d.output                          = out;
 		d.interpolationRect               = {0, 0, static_cast<int32_t>(display.width), static_cast<int32_t>(display.height)};
@@ -1475,7 +1476,7 @@ struct Generator::Impl {
 			if (reset || !hudless_previous_valid) {
 				d.kytyPreviousSource = &d.currentBackBuffer_HUDLess;
 			} else {
-				previous = ToResource(PreviousHudless().image.image, PreviousHudless().info, L"KytyFgPreviousHudless", false);
+				previous = ToResource(PreviousHudless().image.image, PreviousHudless().info, L"KytyFgPreviousHudless", false, true);
 				d.kytyPreviousSource = &previous;
 			}
 		}
