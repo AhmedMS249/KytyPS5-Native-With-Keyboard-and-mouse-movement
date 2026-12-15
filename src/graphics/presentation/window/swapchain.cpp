@@ -1745,8 +1745,10 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 	fg->SetHdr(real.IsHdr());
 	const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
 	auto&              command = present_scheduler.BeginCommand();
-	real.Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
 	const FrameGen::Target source {real.image.image, real.image.format, extent, real.image.usage, real.fg_boundary, real.IsLinear()};
+	if (fg->NeedsRealTransferSrc(source)) {
+		real.Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	}
 	Frame*                 generated = nullptr;
 	bool                   shown     = false;
 	bool                   dumping   = false;

@@ -1853,6 +1853,11 @@ vk::Extent2D Generator::OutputExtent(vk::Extent2D real) const {
 	return m_impl->OutputExtent(real);
 }
 
+bool Generator::NeedsRealTransferSrc(const Target& real) const {
+	const bool working     = m_impl->UsesWorking(real);
+	const bool direct_work = working && NativeUpscaler::FgRequiresHudless() && !Dynamic() && !m_impl->DumpWanted();
+	return (working && !direct_work) || m_impl->MvCheckWanted();
+}
 bool Generator::Begin(vk::CommandBuffer command, const Target& real) {
 	m_impl->TsBegin(command);
 	const bool ok = m_impl->Begin(command, real, m_impl->UsesWorking(real));
@@ -1931,6 +1936,9 @@ Generator::~Generator() = default;
 void Generator::SetHdr(bool) {}
 vk::Extent2D Generator::OutputExtent(vk::Extent2D real) const {
 	return real;
+}
+bool Generator::NeedsRealTransferSrc(const Target&) const {
+	return false;
 }
 bool Generator::Begin(vk::CommandBuffer, const Target&) {
 	return false;

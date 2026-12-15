@@ -291,7 +291,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	if (timing || env_on("KYTY_NATIVE_UPSCALER_STALL") || (log_path && *log_path)) {
 		VkQueryPoolCreateInfo qpci {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
 		qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-		qpci.queryCount = 4;
+		qpci.queryCount = 2;
 		CheckVk(vkCreateQueryPool(device, &qpci, nullptr, &qpool), "qpool");
 	}
 
@@ -328,8 +328,9 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	auto  host_of        = [](const void* wrapped) { return *reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint64_t*>(wrapped)[1]); };
 	VkQueue     native_queue = VK_NULL_HANDLE;
 	VkSemaphore native_sem   = VK_NULL_HANDLE;
-	VkFence     native_fence = VK_NULL_HANDLE;
-	bool        native_start = false;
+	VkFence     native_fence  = VK_NULL_HANDLE;
+	bool        native_submit = false;
+	bool        native_start  = false;
 	if (!host_create || !host_alloc || !host_bind || !host_get_fd) {
 		printf("HLX_SERVER FAIL host vk functions\n");
 		return 7;
@@ -455,19 +456,25 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		CheckVk(vkQueueWaitIdle(queue), "init wait");
 	}
 
-	if ((lay.pad & kLayoutEarlyStart) != 0 && host_get_queue && host_sem_new && host_sem_imp && host_fen_new && host_fen_reset &&
-	    host_fen_wait && host_submit) {
+	// Bypass Winevulkan Win32->Unix thunks on every frame's queue submit and fence wait when the host
+	// device queue matches Winevulkan's wrapped queue handle. Also allocate native_sem for EarlyStart.
+	if (host_get_queue && host_fen_new && host_fen_reset && host_fen_wait && host_submit) {
 		VkQueue check = VK_NULL_HANDLE;
 		host_get_queue(native_device, q_family, 0, &check);
 		native_queue = reinterpret_cast<VkQueue>(host_of(queue));
-		VkSemaphoreCreateInfo sci {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-		VkFenceCreateInfo     fci2 {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-		native_start = check != VK_NULL_HANDLE && check == native_queue && host_sem_new(native_device, &sci, nullptr, &native_sem) == VK_SUCCESS &&
-		               host_fen_new(native_device, &fci2, nullptr, &native_fence) == VK_SUCCESS;
+		VkFenceCreateInfo fci2 {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		native_submit = check != VK_NULL_HANDLE && check == native_queue &&
+		                host_fen_new(native_device, &fci2, nullptr, &native_fence) == VK_SUCCESS;
+		if (native_submit && (lay.pad & kLayoutEarlyStart) != 0 && host_sem_new && host_sem_imp) {
+			VkSemaphoreCreateInfo sci {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+			native_start = host_sem_new(native_device, &sci, nullptr, &native_sem) == VK_SUCCESS;
+		}
 	}
 	if ((lay.pad & kLayoutEarlyStart) != 0) {
 		printf("HLX_SERVER early start: %s\n", native_start ? "the job waits for the title's fence on the GPU"
 		                                                     : "host semaphore import unavailable, the fence is waited for on the CPU");
+	} else if (native_submit) {
+		printf("HLX_SERVER host submit: direct libvulkan queue submit and fence wait\n");
 	}
 	if (!HlxSendLayoutReply(conn, lay, rep, fds)) return 7;
 
@@ -615,27 +622,29 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		CheckVk(vkBeginCommandBuffer(cb, &bi), "begin cb");
 
 		if (sample_ts) {
-			vkCmdResetQueryPool(cb, qpool, 0, 4);
+			vkCmdResetQueryPool(cb, qpool, 0, 2);
 			vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
-			vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 1);
 		}
 
 		VkImageMemoryBarrier pre[kRegions] {};
+		uint32_t             pre_n = 0;
 		for (uint32_t i = 0; i < lay.count; i++) {
-			pre[i].sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			pre[i].srcAccessMask               = VK_ACCESS_MEMORY_WRITE_BIT;
-			pre[i].dstAccessMask               = (i == kOutput) ? (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_SHADER_READ_BIT;
-			pre[i].oldLayout                   = VK_IMAGE_LAYOUT_GENERAL;
-			pre[i].newLayout                   = (i == kOutput) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			pre[i].srcQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
-			pre[i].dstQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
-			pre[i].image                       = imgs[i];
-			pre[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			pre[i].subresourceRange.levelCount = 1;
-			pre[i].subresourceRange.layerCount = 1;
+			if ((i == kReactive || i == kComposition) && lay.At(i).w <= 1) continue;
+			auto& b                       = pre[pre_n++];
+			b.sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			b.srcAccessMask               = VK_ACCESS_MEMORY_WRITE_BIT;
+			b.dstAccessMask               = (i == kOutput) ? (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_SHADER_READ_BIT;
+			b.oldLayout                   = VK_IMAGE_LAYOUT_GENERAL;
+			b.newLayout                   = (i == kOutput) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			b.srcQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
+			b.image                       = imgs[i];
+			b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			b.subresourceRange.levelCount = 1;
+			b.subresourceRange.layerCount = 1;
 		}
 		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-		                     0, nullptr, 0, nullptr, lay.count, pre);
+		                     0, nullptr, 0, nullptr, pre_n, pre);
 
 		unsigned st = 0;
 		if (lay.magic == HlxWire::kSeven && f.backend != 0) {
@@ -703,25 +712,27 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 		}
 
 		VkImageMemoryBarrier post[kRegions] {};
+		uint32_t             post_n = 0;
 		for (uint32_t i = 0; i < lay.count; i++) {
-			post[i].sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			post[i].srcAccessMask               = (i == kOutput) ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT;
-			post[i].dstAccessMask               = (i == kOutput) ? VK_ACCESS_MEMORY_READ_BIT : VK_ACCESS_MEMORY_WRITE_BIT;
-			post[i].oldLayout                   = (i == kOutput) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			post[i].newLayout                   = VK_IMAGE_LAYOUT_GENERAL;
-			post[i].srcQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
-			post[i].dstQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
-			post[i].image                       = imgs[i];
-			post[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			post[i].subresourceRange.levelCount = 1;
-			post[i].subresourceRange.layerCount = 1;
+			if ((i == kReactive || i == kComposition) && lay.At(i).w <= 1) continue;
+			auto& b                       = post[post_n++];
+			b.sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			b.srcAccessMask               = (i == kOutput) ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT;
+			b.dstAccessMask               = (i == kOutput) ? VK_ACCESS_MEMORY_READ_BIT : VK_ACCESS_MEMORY_WRITE_BIT;
+			b.oldLayout                   = (i == kOutput) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			b.newLayout                   = VK_IMAGE_LAYOUT_GENERAL;
+			b.srcQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
+			b.image                       = imgs[i];
+			b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			b.subresourceRange.levelCount = 1;
+			b.subresourceRange.layerCount = 1;
 		}
 		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-		                     0, nullptr, 0, nullptr, lay.count, post);
+		                     0, nullptr, 0, nullptr, post_n, post);
 
 		if (sample_ts) {
-			vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 2);
-			vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 3);
+			vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1);
 		}
 		CheckVk(vkEndCommandBuffer(cb), "end cb");
 		return st;
@@ -750,14 +761,16 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			close(wait_fd);
 		}
 		VkResult sr;
-		if (on_host) {
+		if (native_submit) {
 			host_fen_reset(native_device, 1, &native_fence);
 			VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 			VkCommandBuffer      ncb   = reinterpret_cast<VkCommandBuffer>(host_of(cmd_buf[slot]));
 			VkSubmitInfo         si {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-			si.waitSemaphoreCount = 1;
-			si.pWaitSemaphores    = &native_sem;
-			si.pWaitDstStageMask  = &stage;
+			if (on_host) {
+				si.waitSemaphoreCount = 1;
+				si.pWaitSemaphores    = &native_sem;
+				si.pWaitDstStageMask  = &stage;
+			}
 			si.commandBufferCount = 1;
 			si.pCommandBuffers    = &ncb;
 			sr = host_submit(native_queue, 1, &si, native_fence);
@@ -779,21 +792,22 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			} while (ss < 0 && errno == EINTR);
 		}
 		// (2 s when the job also waits for the title's fence: the title's GPU work up to the boundary comes first)
-		VkResult wr = sr != VK_SUCCESS ? sr
-		              : on_host        ? host_fen_wait(native_device, 1, &native_fence, VK_TRUE, 2000000000ULL)
-		                               : vkWaitForFences(device, 1, &fence, VK_TRUE, 500000000ULL);
+		const uint64_t wait_ns = on_host ? 2000000000ULL : 500000000ULL;
+		VkResult       wr      = sr != VK_SUCCESS ? sr
+		                       : native_submit    ? host_fen_wait(native_device, 1, &native_fence, VK_TRUE, wait_ns)
+		                                          : vkWaitForFences(device, 1, &fence, VK_TRUE, wait_ns);
 		const double c3       = timing ? HlxNow() : 0.0;
 
 		Done done {kDoneMagic, (st == 0 && wr == VK_SUCCESS) ? 0 : -1, f.id, last_gpu, last_hlx, 0, 0};
 		if (sample_ts && done.status == 0) {
-			uint64_t ts[4] {};
-			if (vkGetQueryPoolResults(device, qpool, 0, 4, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-				last_gpu          = (float)((ts[3] - ts[0]) * ts_to_ms);
-				last_hlx          = (float)((ts[2] - ts[1]) * ts_to_ms);
+			uint64_t ts[2] {};
+			if (vkGetQueryPoolResults(device, qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+				last_gpu          = (float)((ts[1] - ts[0]) * ts_to_ms);
+				last_hlx          = last_gpu;
 				done.gpu_ms_total = last_gpu;
 				done.gpu_ms_hlx   = last_hlx;
 				done.gpu_ts_begin = ts[0]; // Kyty splits its stall with these (same clock as its stall stamps)
-				done.gpu_ts_end   = ts[3];
+				done.gpu_ts_end   = ts[1];
 			}
 		}
 		if (timing) {

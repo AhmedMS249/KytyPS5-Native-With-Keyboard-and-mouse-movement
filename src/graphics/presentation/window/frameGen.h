@@ -50,9 +50,12 @@ public:
 	// (eliminates an intermediate 4K blit + working_output image; Swapchain blits directly to the swapchain).
 	[[nodiscard]] vk::Extent2D OutputExtent(vk::Extent2D real) const;
 
-	// Step 1, with `real` in TRANSFER_SRC_OPTIMAL: takes this flip's guides and makes the half-size copy for
-	// optical flow. False when there is nothing to interpolate with (no guides, unsupported frame): present
-	// `real` alone. Every true must be followed by Record in the same command buffer.
+	// True when Begin may blit from `real` (requiring TRANSFER_SRC_OPTIMAL before Begin). False on full-output
+	// and strict fixed 2x HUD-less working paths where Begin does not read `real`.
+	[[nodiscard]] bool NeedsRealTransferSrc(const Target& real) const;
+	// Step 1, with `real` in TRANSFER_SRC_OPTIMAL when NeedsRealTransferSrc(real) is true: takes this flip's
+	// guides and copies HUD-less/working inputs. False when there is nothing to interpolate with (no guides,
+	// unsupported frame): present `real` alone. Every true must be followed by Record in the same command buffer.
 	[[nodiscard]] bool Begin(vk::CommandBuffer command, const Target& real);
 	// Step 2, with `real` in SHADER_READ_ONLY_OPTIMAL and `output` (same extent and format, storage usage) in
 	// GENERAL: records interpolation. True when `output` will hold a frame to show before `real`; false on a

@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <vector>
 
@@ -403,24 +404,32 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 	UINT64 fenceVal = 0;
 	UINT64 tsFreq   = 0;
 	queue->GetTimestampFrequency(&tsFreq);
-	D3D12_QUERY_HEAP_DESC qh {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4, 0};
-	ID3D12QueryHeap*      qheap = nullptr;
-	CheckHr(dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&qheap)), "qheap");
-
+	const auto env_on = [](const char* name) {
+		const char* value = getenv(name);
+		return value != nullptr && value[0] == '1';
+	};
+	const bool        timing   = env_on("KYTY_HLX_TIMING");
+	const char*       log_path = getenv("KYTY_NATIVE_UPSCALER_LOG");
+	const bool        want_ts  = timing || env_on("KYTY_NATIVE_UPSCALER_STALL") || (log_path != nullptr && *log_path != '\0');
+	ID3D12QueryHeap*  qheap    = nullptr;
+	ID3D12Resource*   qbuf     = nullptr;
 	D3D12_HEAP_PROPERTIES def {};
 	def.Type = D3D12_HEAP_TYPE_DEFAULT;
-	D3D12_HEAP_PROPERTIES rb {};
-	rb.Type = D3D12_HEAP_TYPE_READBACK;
-	D3D12_RESOURCE_DESC qd2 {};
-	qd2.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-	qd2.Width            = 64;
-	qd2.Height           = 1;
-	qd2.DepthOrArraySize = 1;
-	qd2.MipLevels        = 1;
-	qd2.SampleDesc.Count = 1;
-	qd2.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	ID3D12Resource* qbuf = nullptr;
-	CheckHr(dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &qd2, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&qbuf)), "qbuf");
+	if (want_ts) {
+		D3D12_QUERY_HEAP_DESC qh {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+		CheckHr(dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&qheap)), "qheap");
+		D3D12_HEAP_PROPERTIES rb {};
+		rb.Type = D3D12_HEAP_TYPE_READBACK;
+		D3D12_RESOURCE_DESC qd2 {};
+		qd2.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+		qd2.Width            = 64;
+		qd2.Height           = 1;
+		qd2.DepthOrArraySize = 1;
+		qd2.MipLevels        = 1;
+		qd2.SampleDesc.Count = 1;
+		qd2.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		CheckHr(dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &qd2, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&qbuf)), "qbuf");
+	}
 
 	ID3D12Resource* tex[kRegions] {};
 	uint32_t        tex_w[kRegions] {};
@@ -509,7 +518,6 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		}
 	};
 
-	static const bool timing = getenv("KYTY_HLX_TIMING") != nullptr;
 	float             last_gpu_total = 0.0f, last_gpu_hlx = 0.0f;
 	auto record_frame = [&](const Frame& f, ssize_t got, uint64_t frame_idx, bool sample_ts) -> unsigned {
 		ID3D12CommandAllocator* cur_alloc = alloc[frame_idx & 1u];
@@ -517,7 +525,6 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		list->Reset(cur_alloc, nullptr);
 		if (sample_ts) {
 			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
 		}
 		unsigned st = 0;
 		if (lay.magic == HlxWire::kSeven && f.backend != 0) {
@@ -563,7 +570,11 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 				d.frameTimeDelta             = f.frame_ms;
 				d.preExposure                = f.pre_exposure > 0 ? f.pre_exposure : 1.0f;
 				d.reset                      = f.reset != 0;
-				const bool cam = got == (ssize_t)sizeof(f) && std::isfinite(f.camera_near) && std::isfinite(f.camera_far) &&
+				static const bool title_camera = [] {
+					const char* v = getenv("KYTY_HLX_TITLE_CAMERA");
+					return v == nullptr || v[0] != '0';
+				}();
+				const bool cam = title_camera && got == (ssize_t)sizeof(f) && std::isfinite(f.camera_near) && std::isfinite(f.camera_far) &&
 				                 f.camera_near > 0 && f.camera_far > 0 && f.fov_y > 0 && f.fov_y < 3.14159f;
 				d.cameraNear              = cam ? f.camera_near : 1e30f;
 				d.cameraFar               = cam ? f.camera_far : 0.1f;
@@ -576,15 +587,15 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 			}
 		}
 		if (sample_ts) {
-			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
-			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
-			list->ResolveQueryData(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, qbuf, 0);
+			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+			list->ResolveQueryData(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, qbuf, 0);
 		}
 		CheckHr(list->Close(), "close");
 		return st;
 	};
 	auto execute_and_reply = [&](const Frame& f, unsigned st, uint64_t frame_idx, bool sample_ts, double c0, double, double prep_ms,
 	                             int wait_fd = -1) -> bool {
+		const bool had_wait = wait_fd >= 0;
 		if (wait_fd >= 0 && !native.GpuWait(wait_fd)) { // (GpuWait owns the fd when it succeeds)
 			if (fcntl(wait_fd, F_GETFD) >= 0) {
 				pollfd pf {wait_fd, POLLIN, 0};
@@ -606,36 +617,43 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		DWORD wait = WAIT_OBJECT_0;
 		if (fence->GetCompletedValue() < fenceVal) {
 			fence->SetEventOnCompletion(fenceVal, event);
-			wait = WaitForSingleObject(event, 500);
+			wait = WaitForSingleObject(event, had_wait ? 2000 : 500);
 		}
 		Done done {kDoneMagic, (st == 0 && wait == WAIT_OBJECT_0 && dev->GetDeviceRemovedReason() == S_OK) ? 0 : -1, f.id,
 		           last_gpu_total, last_gpu_hlx, 0, 0};
 		if (sample_ts && done.status == 0) {
 			uint64_t* ts = nullptr;
 			if (SUCCEEDED(qbuf->Map(0, nullptr, (void**)&ts))) {
-				last_gpu_total    = (float)((ts[3] - ts[0]) * 1000.0 / tsFreq);
-				last_gpu_hlx      = (float)((ts[2] - ts[1]) * 1000.0 / tsFreq);
+				last_gpu_total    = (float)((ts[1] - ts[0]) * 1000.0 / tsFreq);
+				last_gpu_hlx      = last_gpu_total;
 				done.gpu_ms_total = last_gpu_total;
 				done.gpu_ms_hlx   = last_gpu_hlx;
 				if (tsFreq == 100000000ull) { // the raw GPU clock Kyty splits its stall with (BC-250: 100 MHz)
 					done.gpu_ts_begin = ts[0];
-					done.gpu_ts_end   = ts[3];
+					done.gpu_ts_end   = ts[1];
 				}
 				qbuf->Unmap(0, nullptr);
 			}
 		}
-		done.cpu_ms = (float)(HlxNow() - c0);
+		done.cpu_ms = timing ? (float)(HlxNow() - c0) : 0.0f;
 		ssize_t sent;
 		do {
 			sent = send(conn, &done, sizeof(done), MSG_NOSIGNAL);
 		} while (sent < 0 && errno == EINTR);
 		if (sent != (ssize_t)sizeof(done)) return false;
-		if (frame_idx < 4 || frame_idx % 600 == 0 || done.status != 0)
+		if ((qheap != nullptr && (frame_idx < 4 || frame_idx % 600 == 0)) || done.status != 0)
 			printf("HLX_SERVER frame id=%llu backend=%s status=%d dispatch=%u render=%ux%u output=%ux%u gpu_total=%.3f gpu_hlx=%.3f cpu=%.3f reset=%u%s\n",
 			       (unsigned long long)f.id, f.backend == 1 ? "dlss_e_dx12" : "fsr4_dx12", done.status, st, f.rw, f.rh, f.ow, f.oh,
 			       done.gpu_ms_total, done.gpu_ms_hlx, done.cpu_ms, f.reset, prep_ms > 0.0 ? " (prerecorded)" : "");
 		return done.status == 0;
 	};
+	// KYTY_HLX_RT=1: parity with the Vulkan path (SCHED_FIFO 15 on the frame loop).
+	if (env_on("KYTY_HLX_RT")) {
+		struct sched_param sp {};
+		sp.sched_priority = 15;
+		const int r       = sched_setscheduler(0, SCHED_FIFO | 0x40000000 /* SCHED_RESET_ON_FORK */, &sp);
+		printf("HLX_SERVER KYTY_HLX_RT (d3d12): frame loop %s\n", r == 0 ? "SCHED_FIFO 15" : strerror(errno));
+	}
 	bool     prepared       = false;
 	uint64_t prep_id        = 0;
 	Frame    prep_f {};
@@ -705,21 +723,21 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		    (msg.f.magic != kFrameMagic && msg.f.magic != kPrepMagic)) {
 			break;
 		}
-		const bool sample_ts = timing || frames < 4 || (frames % 30 == 0);
+		const bool sample_ts = qheap != nullptr && (timing || frames < 4 || (frames % 30 == 0));
 		if (msg.f.magic == kPrepMagic) {
-			const double p0 = HlxNow();
+			const double p0 = timing ? HlxNow() : 0.0;
 			prep_f          = msg.f;
 			prep_id         = msg.f.id;
 			prep_sample_ts  = sample_ts;
 			prep_st         = record_frame(prep_f, got, frames, sample_ts);
-			prep_record_ms  = HlxNow() - p0;
+			prep_record_ms  = timing ? HlxNow() - p0 : 0.0;
 			prepared        = true;
 			continue;
 		}
 		prepared        = false;
-		const double c0 = HlxNow();
+		const double c0 = timing ? HlxNow() : 0.0;
 		unsigned     st = record_frame(msg.f, got, frames, sample_ts);
-		const double c1 = HlxNow();
+		const double c1 = timing ? HlxNow() : 0.0;
 		if (!execute_and_reply(msg.f, st, frames, sample_ts, c0, c1, 0.0)) break;
 		frames++;
 	}
