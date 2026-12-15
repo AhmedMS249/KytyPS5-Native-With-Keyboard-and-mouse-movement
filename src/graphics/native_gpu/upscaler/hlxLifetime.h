@@ -2,10 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
 namespace NativeUpscaler::HlxLifetime {
+
+// Device startup waits for this observation even while admission is closed.
+// A later change of encoding must drain the old layout before reuse.
+enum class VariantAction { Wait, Retire, Compatible };
+inline VariantAction ObserveVariant(std::atomic<int>& seen, int variant, bool ready, int layout) {
+	seen.store(variant, std::memory_order_release);
+	if (!ready) return VariantAction::Wait;
+	return layout == variant ? VariantAction::Compatible : VariantAction::Retire;
+}
 
 struct Admission {
 	uint64_t generation;

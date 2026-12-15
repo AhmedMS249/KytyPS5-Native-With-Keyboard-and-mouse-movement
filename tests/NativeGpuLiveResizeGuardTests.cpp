@@ -26,6 +26,10 @@ void Check(bool value, const char* message) {
 // ---- reuse ----------------------------------------------------------------------------------------------------------
 void TestReuse() {
 	using namespace NativeUpscaler::HlxLifetime;
+	std::atomic<int> seen {-1};
+	Check(ObserveVariant(seen, 1, false, -1) == VariantAction::Wait && seen == 1, "cold HDR observation unblocks setup");
+	Check(ObserveVariant(seen, 1, true, 1) == VariantAction::Compatible, "layout ready for admission checks");
+	Check(ObserveVariant(seen, 0, true, 1) == VariantAction::Retire && seen == 0, "SDR switch drains HDR first");
 	Admission now {9, true, true, true, false};
 	Arm arm {31, 9};
 	Check(!Arm {}.Matches(now, 0, 4, 4) && !arm.Matches(now, 32, 4, 4), "unarmed or different capture");

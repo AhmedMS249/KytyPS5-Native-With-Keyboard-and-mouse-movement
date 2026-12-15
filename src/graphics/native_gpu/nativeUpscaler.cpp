@@ -8337,12 +8337,13 @@ bool CompositeShaderMatch(uint64_t ps) {
     }
     if (!match) return false;
     if (P.taa_composite_hash_hdr) {
-        const int variant=match-1;
-        g_composite_seen.store(variant,std::memory_order_release);
-        if (ready && g_layout_hdr.load()!=variant) {
-            // Do not process a frame with incompatible colour flags. Drain helper before restart.
-            RequestHlxRetirement();
-            return false;
+        using HlxLifetime::VariantAction;
+        switch (HlxLifetime::ObserveVariant(g_composite_seen, match - 1, ready, g_layout_hdr.load())) {
+            case VariantAction::Wait: return false;
+            case VariantAction::Retire:
+                RequestHlxRetirement();
+                return false;
+            case VariantAction::Compatible: break;
         }
     }
     return ready && g_hlx_healthy.load() && !g_hlx_retire.load() && g_hlx.load() >= 0;

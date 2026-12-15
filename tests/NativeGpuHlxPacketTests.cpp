@@ -12,7 +12,7 @@ using namespace Libs::Graphics::NativeGpu;
 namespace {
 constexpr uint64_t kFlag = 0x4010010000ull;
 constexpr uint64_t kReplacement = 0x4020012800ull;
-bool admit;
+bool admit, early;
 void Check(bool ok, const char* why) {
 	if (!ok) {
 		std::fprintf(stderr, "HLX packets failed: %s\n", why);
@@ -75,10 +75,67 @@ bool TaaRasterShaderMatch(uint64_t) { return false; }
 bool TaaRasterConsumerMatch(uint64_t) { return false; }
 void TaaRasterCapture(uint64_t, const uint32_t*, uint32_t, uint64_t) {}
 bool TakeRasterBoundary(uint64_t, uint64_t, const uint32_t*, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, Boundary*) { return false; }
-bool TakeBoundary(uint64_t, uint64_t, bool, Boundary*) { return false; }
+bool TakeBoundary(uint64_t, uint64_t, bool, Boundary* job) {
+	job->use = 0x23456789aull;
+	job->before = {0xc0031502u, 21, 1, 1, 0x45};
+	if (!early) {
+		job->id = job->gate_ref = 18;
+		job->gate = 0x100000;
+		job->after = {0xc0031502u, 22, 1, 1, 0x45};
+		job->inspect = {0xc0031502u, 23, 1, 1, 0x45};
+	}
+	return true;
+}
 } // namespace NativeUpscaler
 
+static void CheckDispatch(bool fast, bool compute, bool guides) {
+	early = guides;
+	Oracle oracle;
+	Pm4Translator t;
+	t.SetTranslateFast(fast);
+	t.SetComputeRing(compute);
+	t.SetNativeLabels(&oracle, 0x400000fff410ull);
+	t.SetFenceAddress(0x2000001000ull);
+	const uint32_t dcb[] = {0xc0031502u, 8, 8, 1, 0x45};
+	const auto r = t.Translate(dcb);
+	Check(r.ok && ValidateNativeIb(r.ib, false, nullptr, compute ? NativeIbKind::Compute : NativeIbKind::Gfx), "valid dispatch IB");
+	unsigned boundary = 0, last = 0;
+	for (const auto& segment: r.segments) for (const auto& point: segment.points) {
+		if (point.kind == TrackerPoint::Kind::UpscalerBoundary) boundary = point.dw;
+		if (point.kind == TrackerPoint::Kind::HlxUse) {
+			Check(!last && point.addr == 0x23456789aull, "full-width dispatch token once");
+			last = point.dw;
+		}
+	}
+	size_t pack = 0, unpack = 0, inspect = 0, barrier = 0;
+	for (size_t i = 0; i < r.ib.size();) {
+		const auto op = (r.ib[i] >> 8) & 255;
+		const size_t n = r.ib[i] == 0xffff1000 ? 1 : 2 + ((r.ib[i] >> 16) & 0x3fff);
+		Check(i + n <= r.ib.size(), "dispatch packet bounds");
+		if (op == 0x15 && n == 5) {
+			switch (r.ib[i+1]) {
+				case 21: pack = i; break;
+				case 22: unpack = i; break;
+				case 23: inspect = i; break;
+			}
+		}
+		if (op == 0x3c && n == 7 && i < last && (r.ib[i+2] | (uint64_t(r.ib[i+3]) << 32)) == 0x2000001000ull) {
+			Check(i >= 8 && ((r.ib[i-8] >> 8) & 255) == 0x49 && r.ib[i-3] == r.ib[i+4], "wait matches release");
+			barrier = i;
+		}
+		i += n;
+	}
+	if (guides) {
+		Check(pack && !boundary && !unpack && !inspect && pack < barrier && barrier < last, "early EOP without a helper gate");
+	} else {
+		Check(pack && pack < boundary && boundary < unpack && unpack < inspect && inspect < barrier && barrier < last,
+		      "final EOP follows gated unpack, inspection and visibility barrier");
+	}
+}
+
 int main() {
+	for (bool fast: {false, true}) for (bool compute: {false, true}) for (bool guides: {false, true})
+		CheckDispatch(fast, compute, guides);
 	for (bool fast: {false, true}) for (bool accepted: {false, true}) {
 		admit = accepted;
 		Oracle oracle;
