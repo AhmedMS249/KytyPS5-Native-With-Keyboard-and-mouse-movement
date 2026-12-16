@@ -468,6 +468,12 @@ public:
 		}();
 		return on;
 	}
+	// KYTY_NATIVE_GPU_PRT_NET_UNSYNC=1: install the net without explicit sync. A correctness win (unmapped reads return
+	// zeros instead of faulting, which halts the wave and the ring on this board) at a binding-cost price.
+	static bool PrtNetUnsyncWanted() {
+		static const char* v = std::getenv("KYTY_NATIVE_GPU_PRT_NET_UNSYNC");
+		return v != nullptr && v[0] == '1';
+	}
 	// KYTY_NATIVE_GPU_PRT_NET_AUDIT=1: the translator logs the references it sees into the net ("reads the PRT net
 	// (zeros)"), so the net does not hide translation bugs (a zero base is a translator error to fix). Log only.
 	static bool PrtNetAudit() {
@@ -561,11 +567,22 @@ public:
 		}
 		const char* name = mode >= 2 ? "all" : "ps5";
 		std::lock_guard<std::mutex> lock(m_lock);
-		if (!m_va_explicit || m_kfd_userptr) {
-			std::fprintf(stderr, "GemBacking: no PRT net (KYTY_NATIVE_GPU_PRT_NET=%s): %s\n", name,
-			             !m_va_explicit ? "page-table updates sync implicitly (KYTY_NATIVE_GPU_VA_EXPLICIT=0, or blocks that are "
-			                              "not always valid), so every bind over PRT would wait for every submission"
-			                            : "external ranges are KFD userptr buffers, which KFD maps with MAP, and MAP fails over PRT");
+		const bool unsync = PrtNetUnsyncWanted() && !m_kfd_userptr;
+		if ((!m_va_explicit && !unsync) || m_kfd_userptr) {
+			if (!m_va_explicit) {
+				const char* v = std::getenv("KYTY_NATIVE_GPU_VA_EXPLICIT");
+				std::fprintf(stderr, "GemBacking: no PRT net (KYTY_NATIVE_GPU_PRT_NET=%s): page-table updates sync implicitly: %s\n",
+				             name,
+				             v != nullptr && v[0] == '0' ? "KYTY_NATIVE_GPU_VA_EXPLICIT=0"
+				             : !AlwaysValidWanted()       ? "blocks are not always valid (KYTY_NATIVE_GPU_ALWAYS_VALID=0 or map "
+				                                            "residency off)"
+				                                          : "this kernel rejected AMDGPU_VM_EXPLICIT_SYNC");
+			}
+			if (m_kfd_userptr) {
+				std::fprintf(stderr, "GemBacking: no PRT net (KYTY_NATIVE_GPU_PRT_NET=%s): external ranges are KFD userptr buffers "
+				                     "(KYTY_NATIVE_GPU_KFD_USERPTR=0: render-node userptr), and MAP fails over PRT\n",
+				             name);
+			}
 			return false;
 		}
 		if (!m_views.empty() || !m_external.empty()) {
@@ -593,6 +610,10 @@ public:
 		if (where.empty()) {
 			std::fprintf(stderr, "GemBacking: no PRT net (KYTY_NATIVE_GPU_PRT_NET=%s): GEM_VA refused the windows\n", name);
 			return false;
+		}
+		if (!m_va_explicit) {
+			std::fprintf(stderr, "GemBacking: PRT net installed without explicit sync (KYTY_NATIVE_GPU_PRT_NET_UNSYNC=1); "
+			                     "every bind over PRT now waits for every submission, unmapped reads no longer fault\n");
 		}
 		MarkVaStale();
 		const bool      landed = WaitVaUpdates(200);
