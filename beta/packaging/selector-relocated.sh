@@ -550,7 +550,9 @@ PYJITTER
                     pssr_live=1
                 fi
                 gta_live=0 gta_pssr=1
-                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY KYTY_FRAMEGEN_TIMING
+                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY
+                # Preserve explicit opt-in GPU timestamps on the PSSR route.
+                export KYTY_FRAMEGEN_TIMING="$fg_timing"
                 export KYTY_NATIVE_PSSR=hlx-hdr KYTY_GTA_PSSR_BASE=hlx-hdr KYTY_HLX_MEMORY_GUARD=1
                 export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
                 if [[ "$pssr_live" == 1 ]]; then
