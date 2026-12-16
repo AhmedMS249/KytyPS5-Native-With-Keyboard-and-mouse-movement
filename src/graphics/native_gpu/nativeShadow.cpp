@@ -5914,7 +5914,8 @@ private:
 			const double t0 = NowSecShadow();
 			while (static_cast<int32_t>(*done - (n - kStreamTramps)) < 0) {
 				if (NowSecShadow() - t0 > m_timeout_sec) {
-					break; // a hung ring: its timeout disables the path anyway
+					OnGpuFailureLocked("stream trampoline still owned", -ETIMEDOUT, true);
+					return;
 				}
 				struct timespec nap = {0, 50000};
 				nanosleep(&nap, nullptr);
@@ -5977,6 +5978,19 @@ private:
 			Audit().StreamClosed(NowSecShadow());
 		}
 	}
+	// Called only after publishing the old chain's terminator. Keep the
+	// original batch and CpShadowBatch together: a new CS needs Front(false).
+	bool ReheadLocked(std::vector<uint32_t>& batch) {
+		static const bool enabled = EnvIs("KYTY_NATIVE_GPU_STREAM_REHEAD", "1");
+		if (!CanRehead(enabled, m_cp_shadow_load.load(std::memory_order_acquire),
+		               m_stream_final || m_disabled || m_end_at_boundary, m_stream_hold,
+		               m_stopping.load(std::memory_order_acquire), batch.empty())) return false;
+		m_stream = StreamState::Head;
+		StreamFlushLocked(batch); // Head only, never recurses via Cont
+		if (m_stream == StreamState::Cont && ++m_stream_reheads == 1)
+			std::fprintf(stderr, "[stream] first rehead seq=%llu\n", (unsigned long long)m_stream_head_seq);
+		return batch.empty();
+	}
 	void StreamFlushLocked(std::vector<uint32_t>& batch) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (m_stream == StreamState::Head) {
@@ -5993,6 +6007,7 @@ private:
 			const uint64_t before = m_last_seq;
 			// Snapshot before submission: a concurrent mapping change must
 			// cause renewal, not be mistaken for part of the submitted head.
+			m_stream_head_va = (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire);
 			m_stream_head_generation = m_gem->VaChanges();
 			m_stream_handles_gen = m_gem->ListedHandlesGen();
 			SubmitBufferLocked(batch, 0, true); // it chains on: the job ends where the stream does
@@ -6001,7 +6016,6 @@ private:
 				return;
 			}
 			m_stream_head_seq = m_last_seq;
-			m_stream_head_va  = (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire);
 			NoteStream('H', n, m_last_seq, 0);
 			m_stream_pending  = n;
 			m_stream          = StreamState::Cont;
@@ -6031,7 +6045,7 @@ private:
 			m_cp_stream_on = false;
 			m_stream_breaks++;
 			if (action == StreamContAction::BreakAge) m_stream_age_breaks++;
-			SubmitBufferLocked(batch, 0);
+			if (!ReheadLocked(batch)) SubmitBufferLocked(batch, 0);
 			return;
 		}
 		const bool end = closing || action == StreamContAction::EmitClosingChunk;
@@ -6073,6 +6087,7 @@ private:
 			batch.assign(ib.begin(), ib.begin() + static_cast<std::ptrdiff_t>(done_dw));
 			batch.insert(batch.end(), ib.begin() + static_cast<std::ptrdiff_t>(content_from), ib.begin() + static_cast<std::ptrdiff_t>(content));
 			m_stream_fallbacks++;
+			if (!end) (void)ReheadLocked(batch);
 			return;
 		}
 		// KYTY_NATIVE_GPU_INJECT_HANG=stream: the worker owes the CP this chunk for 3.5 s, once (a CPU-side stall the
@@ -7127,6 +7142,7 @@ private:
 			if (m_stream == StreamState::Cont) {
 				PublishStreamLocked(m_stream_pending, 0, 0);
 				m_stream = StreamState::Off;
+				m_cp_stream_on = false;
 				m_stream_breaks++;
 			}
 		});
@@ -7806,6 +7822,7 @@ private:
 	uint64_t    m_stream_chunks     = 0;
 	uint64_t    m_stream_fallbacks  = 0;
 	double      m_stream_wait_s     = 0.0;    // spent waiting for the CP to free a trampoline
+	uint64_t    m_stream_reheads = 0;
 	uint64_t    m_stream_breaks     = 0;      // chains ended because a submission had to wait for a slot
 	struct StreamEvent {
 		double   t    = 0.0;

@@ -3,6 +3,12 @@
 
 namespace Libs::Graphics::NativeGpu {
 
+// Only restart a live, non-final DCB whose CP state can be restored by
+// SubmitBufferLocked. A gated boundary must end its own submission.
+constexpr bool CanRehead(bool enabled, bool load, bool closing, bool held, bool stopping, bool empty) {
+	return enabled && load && !closing && !held && !stopping && !empty;
+}
+
 enum class StreamContAction {
 	Skip,
 	EmitClosingChunk,
