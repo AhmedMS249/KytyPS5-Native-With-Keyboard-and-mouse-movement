@@ -90,7 +90,34 @@ static void Check(bool ok, const char* message) {
 }
 
 namespace Libs::Graphics::NativeGpu {
+// This target does not link the translator. Accept just our closing IB.
+bool CpShadowTailOk(std::span<const uint32_t> ib) {
+	return std::ranges::equal(ib, kCpShadowOff);
+}
+
 struct GemBackingMappingTest {
+	static void StreamSlots() {
+		std::unique_ptr<NativeSubmitter> sub(new NativeSubmitter);
+		sub->SetAsync(true);
+		sub->m_ib_va = 0x100000000ull;
+		sub->m_ib_cpu = mmap(nullptr, NativeSubmitter::kIbSize, PROT_READ | PROT_WRITE,
+		                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		Check(sub->m_ib_cpu != MAP_FAILED, "test IB storage");
+		for (auto& slot: sub->m_slot) slot.seq = 17; // WAIT_CS mock leaves status nonzero
+		auto& slot = sub->m_slot[0];
+		slot.chunk = 20;
+		volatile uint32_t done = 20;
+		auto write = [&] { return sub->WriteStreamIb(kCpShadowOff, 17, {}, 22, &done); };
+		Check(!write(), "PFP is still in this chunk");
+		done = 21;
+		slot.target.ring = 1;
+		Check(!write(), "same sequence on unrelated ring");
+		slot.target.ring = 0;
+		Check(!sub->WriteStreamIb(kCpShadowOff, 17, {}, 22, nullptr), "release opt-out retains slot");
+		Check(write() == sub->m_ib_va && slot.chunk == 22 && slot.seq == 17, "advance reuses only IB storage");
+		Check(!write() && sub->m_stream_released == 1, "new owner retained");
+	}
+
 	static std::unique_ptr<GemBacking> Make(bool defer = false) {
 		std::unique_ptr<GemBacking> g(new GemBacking);
 		g->m_size   = GemBacking::BlockSize();
@@ -302,9 +329,12 @@ int main(int argc, char** argv) {
 
 	// 3. Failed GEM_VA ioctl (-EINVAL) MUST NOT advance m_va_point or publish GPU readiness
 	Check(gem->MapView(base + 0xC000, 0x4000, 0xC000, PROT_READ | PROT_WRITE), "MapView for GEM_VA rejection");
+	const auto issued = gem->VaIssued();
+	Check(issued > 0, "accepted GEM_VA advances issue serial");
 	const uint64_t point_before_fail = Libs::Graphics::NativeGpu::GemBackingMappingTest::VaPoint(*gem);
 	fail_va = true;
 	const auto reject_res = gem->BindViewResult(base + 0xC000, 0x4000, 0xC000);
+	Check(issued == gem->VaIssued(), "failed GEM_VA cannot advance issue serial");
 	Check(reject_res.state == GemBacking::BindState::Indeterminate && !reject_res.Publishable(),
 	      "rejected GEM_VA returns Indeterminate and not Publishable");
 	Check(Libs::Graphics::NativeGpu::GemBackingMappingTest::VaPoint(*gem) == point_before_fail,
@@ -340,6 +370,7 @@ int main(int argc, char** argv) {
 
 	// 6. Contended ReleaseRetired drains cleanly without leaking BOs, and KFD flush failure stays fail-closed
 	Libs::Graphics::NativeGpu::GemBackingMappingTest::CheckContendedReleaseDrainsLater(*gem);
+	Libs::Graphics::NativeGpu::GemBackingMappingTest::StreamSlots();
 	Libs::Graphics::NativeGpu::GemBackingMappingTest::CheckKfdFlushFailureDoesNotAdvance();
 	gem.reset();
 
