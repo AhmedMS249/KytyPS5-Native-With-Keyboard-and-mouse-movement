@@ -1464,6 +1464,8 @@ private:
 	}
 	uint32_t PickSlot(RingTarget target, const std::bitset<kSlots>& taken = {}) {
 		if (PickCursorOn()) {
+			static const int first = std::fprintf(stderr, "[native] cursor slot selection entered\n");
+			(void)first;
 			return PickSlotCursor(target, taken);
 		}
 		for (uint32_t i = 0; i < kSlots; i++) {

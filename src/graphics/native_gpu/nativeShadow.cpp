@@ -7217,6 +7217,7 @@ private:
 		}
 		if (!EnvIs("KYTY_NATIVE_GPU_TYPED_BASE_ELISION", "0")) {
 			m_translator.SetTypedBaseElision(true);
+			std::fprintf(stderr, "[native] typed base elision enabled\n");
 		}
 		if (EnvOn("KYTY_NATIVE_GPU_PFP_SYNC_INDIRECT")) {
 			m_translator.SetPfpSyncIndirect(true);

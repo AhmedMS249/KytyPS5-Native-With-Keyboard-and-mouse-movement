@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -362,6 +363,8 @@ KernelSemaPrivate::Result KernelSemaPrivate::WaitFast(int need_count, uint32_t* 
 			}
 			if (m_count.compare_exchange_weak(cur, cur - need_count, std::memory_order_acq_rel,
 			                                  std::memory_order_acquire)) {
+				static const int first = std::fprintf(stderr, "[sync] semaphore wait fast-path CAS succeeded\n");
+				(void)first;
 				return Result::Ok;
 			}
 		}

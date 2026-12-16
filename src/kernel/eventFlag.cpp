@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstdio>
 #include <chrono>
 #include <mutex>
 #include <vector>
@@ -247,6 +248,8 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 			}
 			if (m_bits.compare_exchange_weak(value, Cleared(clear_mode, bits, value), std::memory_order_acq_rel,
 			                                 std::memory_order_acquire)) {
+				static const int first = std::fprintf(stderr, "[sync] eventFlag wait fast-path CAS succeeded\n");
+				(void)first;
 				if (result != nullptr) {
 					*result = value;
 				}
