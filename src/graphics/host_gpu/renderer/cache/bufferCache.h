@@ -22,7 +22,7 @@
 namespace Libs::Graphics {
 
 // KYTY_PRESENT_DIRECT_DETILE=1 (off unless set; native primary mode only): native EOP flips read their display buffer
-// in place when it is one piece of one exported buffer (PresentSource). With it on, imported native buffers also get
+// in place when the exported pieces are supported (PresentSource). With it on, imported native buffers also get
 // storage-buffer usage so the detile shader can read them.
 bool PresentDirectDetile();
 
@@ -84,10 +84,8 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	// Copy natively rendered bytes into the GPU mirror using imported DMA-BUFs. No CPU fallback.
 	[[nodiscard]] Buffer* ObtainNativeImageSource(uint64_t vaddr, uint64_t size);
-	// KYTY_PRESENT_DIRECT_DETILE: the exported buffer holding all of [vaddr, vaddr + size) in one piece (imported once,
-	// as for the mirror) and the range's offset in it, with nothing recorded; a null buffer otherwise (switch off,
-	// several pieces, import failed): the caller then takes the mirror.
-	[[nodiscard]] std::pair<vk::Buffer, uint64_t> ObtainNativeImageSourceInPlace(uint64_t vaddr, uint64_t size);
+	// Imported, ordered ranges covering exactly the guest bytes, or empty on failure.
+	[[nodiscard]] std::vector<vk::DescriptorBufferInfo> ObtainNativeImageSourcePieces(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);

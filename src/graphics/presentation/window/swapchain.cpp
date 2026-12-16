@@ -1205,7 +1205,7 @@ Presenter::Frame* Presenter::PrepareFrameImpl(CommandBuffer& buffer, const Image
 		return value && value[0] == '1';
 	}();
 	// PresentSource: KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD detiles the mirror into the frame, KYTY_PRESENT_DIRECT_DETILE
-	// also reads a one-piece display buffer in place (falling back to the mirror, then to the texture-cache path).
+	// also reads supported display fragments in place (falling back to the mirror, then to the texture-cache path).
 	auto&      scheduler = m_impl->renderer.GetCommandScheduler();
 	const auto path      = PresentSource::Choose(direct_upload, PresentDirectDetile(), native_eop, headset,
 	                                             CanUploadNativeVideoOut(info, frame_format),

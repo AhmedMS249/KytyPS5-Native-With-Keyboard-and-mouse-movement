@@ -9,7 +9,7 @@
 // exported buffers, detile, upload into a texture-cache image, copy into the frame, blit to the swapchain.
 // KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD=1 (existing) detiles the mirror straight into the frame: passes 3 and 4 go.
 // KYTY_PRESENT_DIRECT_DETILE=1 (Etisare bafc810e, adapted) also reads the display buffer in place when it is one piece
-// of one exported buffer: pass 1 goes too. Both act only on native EOP flips (the GPU work that wrote the buffer has
+// of one exported buffer: pass 1 goes too. Multi-detile additionally accepts up to eight 32-bit fragments. Both act only on native EOP flips (the GPU work that wrote the buffer has
 // ended) of buffers CanUploadNativeVideoOut accepts (uncompressed, one sample, layer and level, render-target tiling,
 // no channel conversion: frame generation's A2R10G10B10 swap and DCC buffers keep the texture-cache path), never for
 // the headset, and only while the renderer's current command buffer is the one being recorded.

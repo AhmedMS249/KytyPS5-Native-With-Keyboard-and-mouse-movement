@@ -1351,10 +1351,16 @@ void TextureCache::UpdateImage(ImageId id) {
 
 TileManager::Result TextureCache::DetileNativeVideoOut(const ImageInfo& info, bool in_place, bool* used_in_place) {
 	if (in_place) {
-		const auto [buffer, offset] = m_buffer_cache.ObtainNativeImageSourceInPlace(info.data.address, info.data.size);
-		if (buffer) {
+		const auto pieces = m_buffer_cache.ObtainNativeImageSourcePieces(info.data.address, info.data.size);
+		if (pieces.size() == 1) {
 			*used_in_place = true;
-			return m_tiler.Detile(buffer, offset, info);
+			return m_tiler.Detile(pieces[0].buffer, pieces[0].offset, info);
+		}
+		if (pieces.size() > 1) {
+			if (auto result = m_tiler.DetileFragments(pieces, info); result.buffer) {
+				*used_in_place = true;
+				return result;
+			}
 		}
 	}
 	*used_in_place = false;

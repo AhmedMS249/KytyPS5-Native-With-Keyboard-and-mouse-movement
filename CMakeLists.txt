@@ -256,6 +256,7 @@ set(gpu_tiler_shader_names
 	prt
 	prt_3d
 	render_target
+	render_target_fragments
 	depth
 	promote_d16
 	demote_d16
@@ -297,6 +298,19 @@ add_custom_command(
 )
 list(APPEND kyty_emulator_src "${fault_buffer_shader_header}")
 list(APPEND kyty_emulator_src ${gpu_tiler_shader_headers})
+# Optional standalone parity test; the emulator itself uses the dynamically loaded Vulkan API.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	find_library(KYTY_MULTI_DETILE_VULKAN_LOADER NAMES vulkan)
+	if(KYTY_MULTI_DETILE_VULKAN_LOADER)
+		add_executable(multi_detile_vulkan_tests EXCLUDE_FROM_ALL
+			"${KYTY_TESTS_DIR}/MultiDetileVulkanTests.cpp"
+			"${gpu_tiler_generated_dir}/gpu_tiler_render_target_spv.h"
+			"${gpu_tiler_generated_dir}/gpu_tiler_render_target_fragments_spv.h")
+		target_include_directories(multi_detile_vulkan_tests PRIVATE "${PROJECT_BINARY_DIR}")
+		target_link_libraries(multi_detile_vulkan_tests PRIVATE Vulkan::Headers "${KYTY_MULTI_DETILE_VULKAN_LOADER}")
+	endif()
+endif()
+
 
 set(gpu_blit_generated_dir "${PROJECT_BINARY_DIR}/gpu_blit_shaders")
 function(add_gpu_blit_shader shader_name shader_file)

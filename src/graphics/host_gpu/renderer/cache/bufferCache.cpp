@@ -720,21 +720,31 @@ vk::Buffer BufferCache::ImportDmabuf(int piece_fd, uint64_t bo_size) {
 #endif
 }
 
-std::pair<vk::Buffer, uint64_t> BufferCache::ObtainNativeImageSourceInPlace(uint64_t vaddr, uint64_t size) {
+std::vector<vk::DescriptorBufferInfo> BufferCache::ObtainNativeImageSourcePieces(uint64_t vaddr, uint64_t size) {
 #if defined(__linux__)
 	std::vector<NativeGpu::NativeDmabufPiece> pieces;
-	if (PresentDirectDetile() && m_graphics.dma_buf_import_enabled &&
-	    NativeGpu::ShadowDmabufPieces(vaddr, size, pieces) &&
-	    PresentSource::InPlace(pieces.size(), pieces[0].bo_size, pieces[0].bo_offset, pieces[0].len, size)) {
-		if (const vk::Buffer buffer = ImportDmabuf(pieces[0].fd, pieces[0].bo_size); buffer) {
-			return {buffer, pieces[0].bo_offset};
-		}
+	if (!PresentDirectDetile() || !m_graphics.dma_buf_import_enabled ||
+	    !NativeGpu::ShadowDmabufPieces(vaddr, size, pieces) || pieces.empty() || pieces.size() > 8) return {};
+	uint64_t covered = 0;
+	for (const auto& p: pieces) {
+		if (p.len == 0 || p.bo_offset > p.bo_size || p.len > p.bo_size - p.bo_offset ||
+		    covered > size || p.len > size - covered || ((p.bo_offset | p.len) & 3u)) return {};
+		covered += p.len;
 	}
+	if (covered != size) return {};
+	std::vector<vk::DescriptorBufferInfo> result;
+	result.reserve(pieces.size());
+	for (const auto& p: pieces) {
+		const auto buffer = ImportDmabuf(p.fd, p.bo_size);
+		if (!buffer) return {};
+		result.emplace_back(buffer, p.bo_offset, p.len);
+	}
+	return result;
 #else
 	(void)vaddr;
 	(void)size;
+	return {};
 #endif
-	return {vk::Buffer {}, 0};
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
