@@ -2407,7 +2407,7 @@ private:
 				}
 				continue;
 			}
-			if (waiting && !s_cross.Get()) poll = true; // no peer notifications: use the 100 us fallback
+			if (waiting && s_cross.Get() != 1) poll = true; // no peer notifications: use the 100 us fallback
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
 				const auto moved = [&] { return stop.stop_requested() || m_signal.events.load(std::memory_order_acquire) != seen; };
