@@ -8819,7 +8819,7 @@ private:
 			}
 
 			while (!m_round.empty()) {
-	
+
 				// Out of the deque first: TranslateComputeAhead takes jobs from the middle of it.
 				Job job = std::move(m_round.front());
 				m_round.pop_front();

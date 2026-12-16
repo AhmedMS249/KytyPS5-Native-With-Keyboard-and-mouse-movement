@@ -4046,8 +4046,10 @@ private:
 
 	void DrainRetiredUnlocked(uint64_t flushed_changes) const {
 		// Optional grace for flushed retirements; preserve the monotonic flush watermark.
-		static const Common::Live::Int release_grace("KYTY_NATIVE_GPU_RELEASE_GRACE_MS", 0);
-		const int64_t grace_ms = std::clamp<int64_t>(release_grace.Get(), 0, 3600000);
+		static const int64_t grace_ms = [] {
+			const char* value = std::getenv("KYTY_NATIVE_GPU_RELEASE_GRACE_MS");
+			return value ? std::clamp<int64_t>(std::strtoll(value, nullptr, 10), 0, 3600000) : int64_t{0};
+		}();
 		int64_t now_ms = 0;
 		if (grace_ms > 0 || !m_retired_grace.empty()) {
 			timespec now_ts {};
