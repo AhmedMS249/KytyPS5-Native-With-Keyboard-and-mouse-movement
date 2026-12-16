@@ -1698,6 +1698,14 @@ bool TrackerGoWanted() {
 	}();
 	return on;
 }
+bool FgTrackerGoWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PSSR_FG_TRACKER_GO");
+		return v && std::strcmp(v, "1") == 0;
+	}();
+	return on && PssrVerify();
+}
+PssrFgOffer MatchFgOfferLocked(const Snapshot& s);
 std::mutex              g_work_mutex;
 std::condition_variable g_work_cv;
 std::deque<Work>        g_work;
@@ -3437,11 +3445,13 @@ void Worker() {
 			// Keep at most one prepared frame at a time and skip first-frame/switch initialization.
 			if (prepared_id != 0 || g_hlx < 0 || !g_hlx_healthy.load() || GetMode() != Mode::Hlx) continue;
 			std::shared_ptr<Snapshot> s;
+			PssrFgOffer fg;
 			{
 				std::lock_guard g(g_mutex);
 				auto it = g_inflight.find(w.id);
 				if (it == g_inflight.end()) continue;
 				s = it->second;
+				if (s->stage == kPssrStage && s->fg_set >= 0 && FgTrackerGoWanted()) fg = MatchFgOfferLocked(*s);
 			}
 			if (!s->gated) continue;
 			const uint32_t want_backend = g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss) ? 1u : 0u;
@@ -3455,10 +3465,11 @@ void Worker() {
 				prepared_frame = f;
 				prepared_id = s->id;
 				// Only DLSS KHL1. KHL2 needs same-frame scalar validation after EOP.
-				if (TrackerGoWanted() && s->stage == kPssrStage && f.backend == 1 && !s->res[kExposure].present &&
-				    !s->capture && s->fg_set < 0 && !s->compute_ring && !PssrVerifying() && !PssrSamples()) {
+				const bool offer = s->fg_set < 0 ? TrackerGoWanted() : fg.generation && !f.reset;
+				if (offer && s->stage == kPssrStage && f.backend == 1 && !s->res[kExposure].present &&
+				    !s->capture && !s->compute_ring && !PssrVerifying() && !PssrSamples()) {
 					std::lock_guard lock(g_work_mutex);
-					if (g_work.empty()) g_pssr_go.Arm(s->id, g_hlx.load());
+					if (g_work.empty()) g_pssr_go.Arm(s->id, g_hlx.load(), fg);
 				}
 			}
 			continue;
@@ -3730,6 +3741,14 @@ void Worker() {
 				// Released early, then the helper's job failed or never answered: this frame shows what the output holds.
 				g_early_failed++;
 				LogJson("{\"event\":\"hlx_early_release_failed_frame\",\"invocation\":%llu}", static_cast<unsigned long long>(s->id));
+			}
+			if (ok && w.sent_go && s->fg_set >= 0) {
+				static bool noted = false; // sole worker, after gate release
+				if (!noted) {
+					noted = true;
+					std::fprintf(stderr, "[native PSSR] FG tracker GO matched Done id=%llu set=%d\n",
+					             static_cast<unsigned long long>(s->id), s->fg_set);
+				}
 			}
 			if ((ImageProbeWanted() || PssrSamples() || (Loader::GtaPssr::Enabled() && first)) && s->source_id &&
 			    (s->stage == 5 || s->stage == kPssrStage)) {
@@ -6636,14 +6655,20 @@ std::atomic<bool> g_pssr_fg_mem_blocked {};
 std::atomic<bool> g_pssr_fg_start_refused {}; // the FG height could not be applied (FG still held buffers)
 uint64_t g_native_replies = 0;
 const char* g_live_note = "Waiting for native temporal output.";
-struct PssrProof {
-	uint64_t id;
-	Choice choice;
-	bool camera, rgb;
-	int guides;
-	bool sampled;
-};
 std::array<PssrProof, kSlots> g_proof {}; // g_mutex
+// PREP runs after packet admission published both the reader and proof
+// under g_mutex. State 1 cannot be recycled or retired until OutputComplete.
+PssrFgOffer MatchFgOfferLocked(const Snapshot& s) {
+	const int k = s.fg_set;
+	if (k < 0 || k >= kFgSets || !s.live_camera || !PssrFrameGen() || !FgStrictHudless() ||
+	    StageCaptureDir() || Calibrating() || FrameGen() != FrameGenMode::Fsr3) return {};
+	std::unique_lock lock(g_fg.mutex, std::try_to_lock);
+	if (!lock || g_fg.set[k].load() != 1 || g_fg.early_writer[k] ||
+	    (g_fg.hud_writer[k] && g_fg.hud_writer[k] != s.id)) return {};
+	const auto slot = s.id % kSlots;
+	return PssrFgOffer::Match(s.id, k, g_pssr_readers[slot], g_proof[slot], g_fg.frame[k].seq, g_fg.generation.load());
+}
+
 bool NativeReady(uint32_t h) {
 	const auto& g = GtaLiveRender::g;
 	return g.max_h.load() == 1440 && g.engine_h.load() == h && g.engine_w.load() == h * 16 / 9 &&
@@ -9588,16 +9613,26 @@ void GpuComplete(uint64_t id, bool reached) {
 		while (id > last && !g_last_boundary.compare_exchange_weak(last, id, std::memory_order_acq_rel)) {}
 	}
 	{
+		// NativeTick takes the live lock before the queue lock. Never wait
+		// for a live request on the tracker. If busy, leave GO to Worker.
+		const bool fg_go = FgTrackerGoWanted();
+		std::unique_lock live(g_pssr_live_mutex, std::defer_lock);
+		const bool live_locked = fg_go && live.try_lock();
 		std::lock_guard g(g_work_mutex);
 		Work work {id, reached};
-		if (StallWanted() || TrackerGoWanted()) work.eop_seen = MonoSec();
-		if (TrackerGoWanted()) {
+		if (StallWanted() || TrackerGoWanted() || fg_go) work.eop_seen = MonoSec();
+		if (TrackerGoWanted() || fg_go) {
+			const auto fg = g_pssr_go.Fg();
+			const bool route = fg.set < 0 ? TrackerGoWanted() && FrameGen() == FrameGenMode::Off :
+			    live_locked && FrameGen() == FrameGenMode::Fsr3 && g_fg.state.load() == 2 && !g_fg_paused.load() &&
+			    !g_fg_presenter_failed.load() && !g_pssr_quarantined.load() && !g_hlx_reset.load() &&
+			    fg.Current(g_native_tx, g_fg.generation.load(), g_fg.set[fg.set].load(), g_fg.lines.load(), g_fg_live_lines.load());
 			// SOCK_SEQPACKET gives all-or-nothing delivery. The worker remains
 			// the sole reader and releases the gate only after matching Done.
 			work.sent_go = g_work.empty() && g_pssr_go.Complete(id, reached, g_hlx.load(),
 			    g_hlx_healthy.load() && !g_hlx_retire.load() && g_hlx_backend.load() == 1 &&
 			    g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss) &&
-			    g_framegen.load() == static_cast<int>(FrameGenMode::Off), [id](int fd) {
+			    route, [id](int fd) {
 				    WireGo go {kGoMagic, 0u, id};
 				    return send(fd, &go, sizeof(go), MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof(go);
 			    });

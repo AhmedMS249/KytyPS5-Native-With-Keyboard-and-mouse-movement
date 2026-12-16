@@ -7,7 +7,64 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+static void CheckFgOffer() {
+	using namespace NativeUpscaler;
+	using PssrLive::Phase;
+	constexpr uint64_t id = 0x100000041ull;
+	const PssrProof proof {id, PssrFgOffer::target, true, false, 3, false};
+	const auto match = [](const PssrProof& p) { return PssrFgOffer::Match(id, 3, id, p, id, 7); };
+	auto fg = match(proof);
+	assert(fg.set == 3 && fg.generation == 7);
+	assert(!PssrFgOffer::Match(id, 3, 65, proof, id, 7).generation);
+	assert(!PssrFgOffer::Match(id, 3, id, proof, 65, 7).generation);
+	assert(!PssrFgOffer::Match(id, 3, id, proof, id, 0).generation);
+	for (int i = 0; i < 8; ++i) {
+		auto p = proof;
+		switch (i) {
+			case 0: p.id = 65; break;
+			case 1: p.guides = 4; break;
+			case 2: p.camera = false; break;
+			case 3: p.sampled = true; break;
+			case 4: p.choice.dlss = false; break;
+			case 5: p.choice.fg = false; break;
+			case 6: p.choice.fg_lines = 2160; break;
+			case 7: p.choice.height = 1440; break;
+		}
+		assert(!match(p).generation);
+	}
+
+	PssrLive::Transaction tx;
+	tx.committed = tx.target = proof.choice;
+	for (auto phase: {Phase::Boot, Phase::Verify, Phase::DrainFg, Phase::DrainHelper, Phase::Resize, Phase::Start, Phase::Failed}) {
+		tx.phase = phase;
+		assert(!fg.Current(tx, 7, 1, 1440, 1440));
+	}
+	tx.phase = Phase::Idle;
+	assert(!fg.Current(tx, 8, 1, 1440, 1440));
+	for (int state: {0, 2, 3}) assert(!fg.Current(tx, 7, state, 1440, 1440));
+	assert(!fg.Current(tx, 7, 1, 2160, 2160));
+	assert(!fg.Current(tx, 7, 1, 1440, 0));
+	assert(fg.Current(tx, 7, 1, 1440, 1440));
+
+	PssrGo go;
+	int sends = 0;
+	auto send = [&](int fd) { ++sends; return fd == 5; };
+	go.Arm(id, 5, fg);
+	assert(tx.Request({1080, true, false, 0}));
+	assert(!go.Complete(id, true, 5, go.Fg().Current(tx, 7, 1, 1440, 1440), send));
+	assert(!sends && go.Fg().set < 0);
+	tx.phase = Phase::Idle;
+	tx.target = tx.committed;
+	go.Arm(id, 5, fg);
+	assert(go.Complete(id, true, 5, go.Fg().Current(tx, 7, 1, 1440, 1440), send));
+	assert(tx.Request({1080, false, true, 1440}));
+	assert(!go.Complete(id, true, 5, true, send) && sends == 1);
+	go.Arm(id + 1, 5);
+	assert(go.Fg().set < 0 && !go.Fg().generation);
+}
+
 int main(int argc, char** argv) {
+	CheckFgOffer();
 	NativeUpscaler::PssrGo go;
 	int sends = 0;
 	auto send = [&](int fd) { assert(fd == 5); ++sends; return true; };
