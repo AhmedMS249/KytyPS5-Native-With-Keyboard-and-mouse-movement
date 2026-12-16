@@ -559,6 +559,9 @@ PYJITTER
                 export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
                 if [[ "$pssr_live" == 1 ]]; then
                     export KYTY_PSSR_LIVE=1 KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_LIVE=1
+                    if [[ "$up_fg" == fsr3 && -z "$gta_fg_lines" ]]; then
+                        export KYTY_FRAMEGEN_LIVE_LINES=1440
+                    fi
                 else
                     unset KYTY_PSSR_LIVE
                     if [[ "$up_fg" == fsr3 ]]; then
@@ -576,6 +579,47 @@ PYJITTER
             else
                 echo '[Kyty launcher] PPSA38500: HelixSR on the TAA inputs for this launch (the PSSR inputs need HLX DLSS, Performance, the default output, the 12800 MiB budget and native FG off or FSR 3).' >&2
             fi
+        fi
+        # Validated BC-250 v0.1.9 PPSA38500 performance defaults (dmoraza backend/preset, non-safe/non-audit).
+        # Every switch stays user-overridable and fails closed on stock kernels (WinMap / LiveVmFlush).
+        if [[ "$runtime_backend" == dmoraza && "$runtime_preset" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && "${KYTYPS5_UPSTREAM_AUDIT:-0}" != 1 ]]; then
+            export KYTY_VRR_ANCHOR="${candidate_overrides[KYTY_VRR_ANCHOR]:-1}"
+            export KYTY_FG_VRR_EARLY_REAL="${candidate_overrides[KYTY_FG_VRR_EARLY_REAL]:-1}"
+            export KYTY_PRESENT_DIRECT_DETILE="${candidate_overrides[KYTY_PRESENT_DIRECT_DETILE]:-1}"
+            export KYTY_PRESENT_MULTI_DETILE=1
+            export KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD="${candidate_overrides[KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD]:-1}"
+            if [[ -z "$vblank_lead_ms" ]]; then export KYTY_VBLANK_LEAD_MS=6; fi
+            export KYTY_NATIVE_GPU_STREAM_VM_RENEW=1
+            export KYTY_NATIVE_GPU_STREAM_REHEAD="${candidate_overrides[KYTY_NATIVE_GPU_STREAM_REHEAD]:-1}"
+            export KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE="${candidate_overrides[KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE]:-1}"
+            export KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH="${candidate_overrides[KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH]:-2}"
+            export KYTY_NATIVE_GPU_PICK_CURSOR="${candidate_overrides[KYTY_NATIVE_GPU_PICK_CURSOR]:-1}"
+            export KYTY_SYNC_FASTPATH="${candidate_overrides[KYTY_SYNC_FASTPATH]:-1}"
+            export KYTY_APR_ONE_POLLER="${candidate_overrides[KYTY_APR_ONE_POLLER]:-1}"
+            export KYTY_AMPR_CROSS_WAKE="${candidate_overrides[KYTY_AMPR_CROSS_WAKE]:-1}"
+            export KYTY_NATIVE_GPU_CTX_PRIORITY="${candidate_overrides[KYTY_NATIVE_GPU_CTX_PRIORITY]:-low}"
+            export KYTY_AMM_VA_BATCH="${amm_va_batch:-1}"
+            export KYTY_AMM_U1="${amm_u1:-1}"
+            export KYTY_AMM_U1_MAX=32
+            export KYTY_AMM_DEMOTE="${amm_demote:-1}"
+            export KYTY_AMM_RESIDENT_PACK="${amm_resident_pack:-1}"
+            export KYTY_AMM_SKIP_RESERVED_UNMAP=1
+            export KYTY_AMM_RENDERER_BATCH=1
+            export KYTY_AMM_SKIP_PRESENT_DRAIN=1
+            export KYTY_AMM_APR_ORDER="${user_amm_apr_order:-1}"
+            export KYTY_ZAR_DONTNEED=1
+            export KYTY_HLX_PRERECORD=1
+            export KYTY_HLX_FUSED_GUIDES=1
+            export KYTY_FRAMEGEN_MEMORY_GUARD=1
+            if [[ "${gta_pssr:-0}" == 1 ]]; then
+                export KYTY_PSSR_MERGE_EOP="${candidate_overrides[KYTY_PSSR_MERGE_EOP]:-1}"
+                export KYTY_PSSR_CB_SIL=1
+                if [[ "${KYTY_FRAMEGEN_LIVE_LINES:-}" == 1440 ]]; then
+                    export KYTY_PSSR_FG_TRACKER_GO="${candidate_overrides[KYTY_PSSR_FG_TRACKER_GO]:-1}"
+                fi
+            fi
+            if [[ -z "$amm_winmap" ]]; then amm_winmap=1; fi
+            if [[ -z "$amm_winmap_batch" ]]; then amm_winmap_batch=1; fi
         fi
     fi
 fi
