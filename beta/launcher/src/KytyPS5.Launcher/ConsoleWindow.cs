@@ -42,6 +42,7 @@ internal sealed partial class ConsoleWindow : Window
     private string? _inputStatus;
     private bool _closing;
     private long _focusSequence;
+    private long _ignoreAcceptUntil;
     private Game? Selected => _games.ElementAtOrDefault(_selected);
 
     public ConsoleWindow()
@@ -102,6 +103,8 @@ internal sealed partial class ConsoleWindow : Window
             if (Environment.GetEnvironmentVariable("PS5_MINIMAL_SESSION") == "1") Activate();
             if (LauncherHandoff.TryConsumeResult(LauncherHandoff.HandoffDir) is { } handoffResult)
             {
+                // Returning from an exited game: ignore stray Accept presses briefly so quitting cannot re-launch it.
+                _ignoreAcceptUntil = Environment.TickCount64 + 800;
                 if (!string.IsNullOrEmpty(handoffResult.LogFile)) _logFile = handoffResult.LogFile;
                 if (handoffResult.Activity is not null && handoffResult.ExitCode == 78)
                     Message("Could not launch activity", "The selected legacy backend cannot launch activities. Use a current native or upscaler backend.");
@@ -375,6 +378,7 @@ internal sealed partial class ConsoleWindow : Window
     {
         using var soundOperation = _audio.Sounds.Operation();
         if (_launching) return;
+        if (action == PadAction.Accept && Environment.TickCount64 < _ignoreAcceptUntil) return;
         if (action == PadAction.Back) _audio.Sounds.Request(UiSound.Back);
         if (action is PadAction.Previous or PadAction.Next && _editor is null)
             _audio.Sounds.Request(action == PadAction.Previous ? UiSound.Previous : UiSound.Next);
@@ -492,6 +496,7 @@ internal sealed partial class ConsoleWindow : Window
             process.Dispose(); _gameProcess = null;
             _inputTimer.Interval = TimeSpan.FromMilliseconds(33);
             if (_closing) return;
+            _ignoreAcceptUntil = Environment.TickCount64 + 800;
             _audio.Resume(); OpenPage("home"); Activate(); PlayMusic();
             if (activity is not null && code == 78)
                 Message("Could not launch activity", "The selected legacy backend cannot launch activities. Use a current native or upscaler backend.");
