@@ -6,9 +6,9 @@ A free, open-source community fork of **[Superkeka's KytyPS5-Native](https://git
 
 Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural models are included.
 
-[**Download v0.1.8 preview**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.8) · [Stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
+[**Download v0.1.9 release**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9) · [Stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
 
-**Latest public preview:** [v0.1.8](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.8) — full cumulative update with bundled native offline trainer and optimised frame generation. The stable channel remains v0.1.5; preview updates require opting into prereleases or downloading the AppImage directly.
+**Latest public preview:** [v0.1.8](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9) — full cumulative update with bundled native offline trainer and optimised frame generation. The stable channel remains v0.1.5; preview updates require opting into prereleases or downloading the AppImage directly.
 
 ## Integrated offline trainer update
 
@@ -45,7 +45,7 @@ The AppImage and portable TAR have passed package and launcher checks. Actual is
 
 ## Getting started
 
-1. Download the AppImage and SHA256SUMS from the [v0.1.8 preview](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.8) or the [stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest).
+1. Download the AppImage and SHA256SUMS from the [v0.1.9 release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9) or the [stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest).
 2. Verify the checksum, make the AppImage executable and launch it.
 3. Add a folder or archive containing your legally obtained game files.
 4. Start with the Dmorazasanchez performance profile, game-native graphics and frame generation off. Set up optional HelixSR separately if desired.
@@ -68,6 +68,20 @@ Historical BC-250 gameplay observations, not guaranteed frame rates. See the [co
 | Marvel's Wolverine | Performance mode up to 60 FPS; fidelity mode around 30 FPS, or 60 displayed FPS with FG. |
 
 The v0.1.3 release passed 9 fast-core regression tests, a serial archive test, 202 package checks, 283 launcher checks, and 4 updater tests. A real AppImage update and rollback from the installed development v0.1.2 passed in an isolated environment, with test user data preserved. A clean gameplay session with the revised trainer ran for over 12 minutes and exited without a recorded GPU reset or guest exception. The maintainer also successfully tested different trainer actions. Not every individual option or multi-hour endurance is guaranteed. The [source provenance reconciliation](SOURCE-PROVENANCE.md) links the recovered historical build records and verifies matching inherited binary hashes.
+
+## Decky plugin installation
+
+To use the optional Steam Gaming Mode plugin in `decky-plugin/`:
+
+1. Install Decky Loader and enable **Developer Mode** in Decky settings.
+2. Build or unpack `decky-plugin/` (see [`decky-plugin/README.md`](decky-plugin/README.md)):
+   ```bash
+   cd decky-plugin && pnpm install && pnpm run build
+   sudo mkdir -p ~/homebrew/plugins/KytyPS5-Native
+   sudo cp -r dist main.py package.json plugin.json ~/homebrew/plugins/KytyPS5-Native/
+   sudo systemctl restart plugin_loader
+   ```
+   Or install a prebuilt plugin ZIP via **Quick Access (`...`) -> Decky -> Developer -> Install Plugin from ZIP**.
 
 ## Documentation
 

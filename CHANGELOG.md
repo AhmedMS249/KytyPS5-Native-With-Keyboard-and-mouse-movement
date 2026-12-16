@@ -2,7 +2,25 @@
 
 All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
-## [0.1.9] - 2026-12-14 (preview)
+## [0.1.9] - 2026-12-16
+
+- **GTA VI (`PPSA38500 01.002.001`) PSSR-input HelixSR + fixed 1440p FSR 3 2x FG:**
+  - HelixSR (DLSS Model E, Performance, `1080p -> 4K`) uses the game's native PSSR (`mfsr2`) inputs by default (linear HDR colour, depth, motion vectors, 32-phase jitter, and exposure) with checkerboard silhouette repair, fused PSSR+FG guides, merged pack/segment EOP (`KYTY_PSSR_MERGE_EOP=1`), and matched FG tracker GO (`KYTY_PSSR_FG_TRACKER_GO=1`).
+  - Live switching in the PS menu supports fixed 2x FSR 3 FG (`1440p` default on 4K output / `2160p` full output), internal render resolution (`1080p` / `1296p` / `1440p`), and live DLSS <-> FSR 4 switching. Launcher **GTA VI HelixSR inputs = taa** retains the TAA route.
+  - Native FSR 3.1 SDK optimisations: coalesced Vulkan barriers, RDNA2 `v_msad_u8` optical-flow search, fused depth clear/scatter, and eliminated redundant flow/working blits.
+- **BC-250 performance, memory & presentation defaults (GTA VI):**
+  - Promoted validated BC-250 defaults for `PPSA38500`: `Mailbox` VRR, `KYTY_VRR_ANCHOR=1`, `KYTY_FG_VRR_EARLY_REAL=1`, zero-mirror multi-buffer `KYTY_PRESENT_DIRECT_DETILE=1`, `KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD=1`, `KYTY_NATIVE_GPU_VA_DEFER=0`, `KYTY_NATIVE_GPU_STREAM_REHEAD=1`, `KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE=1`, `KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH=2`, `KYTY_AMM_WINMAP=1` + `KYTY_AMM_WINMAP_BATCH=1` (both WinMap and LiveVmFlush fail closed cleanly on stock kernels or when `amdgpu.bc250_winmap=0`), `KYTY_AMM_U1=1`, `KYTY_AMM_DEMOTE=1`, `KYTY_AMM_RESIDENT_PACK=1`, `KYTY_SYNC_FASTPATH=1`, `KYTY_APR_ONE_POLLER=1`, `KYTY_AMPR_CROSS_WAKE=1`, and `KYTY_THREAD_LAYOUT=host` on 16-thread CPUs.
+- **Upstream sync (through MastaG `e5246173` / Etisare `84e86e32`):**
+  - Integrated lock-free `ListedHandlesGen`, `LiveVmFlush` `EOPNOTSUPP` latch, `CreatedHandles` deadlock fix, save-data commit safety, `performanceOverlay` 200 Hz polling fix, `ConnectHlx` KFD cleanup, `TextToSpeech2` 14-NID HLE, `avplayer` loop timestamps, fast guest `abort()`, GT7 / PPSA04264 title defaults, generic `KYTY_APR_LOOKAHEAD=2` default, Gamescope HDR socket retention, and Decky plugin rows for APR look-ahead/workers + R1 tab slide fix.
+- **GitHub issue & PR fixes:**
+  - Fixed quitting a game automatically re-launching it from stray/held Accept input on launcher return (**#19**).
+  - Hid **Return to Desktop Mode** in Control Centre when already running in Desktop Mode (**#18**).
+  - Made modal dialogs scrollable and grouped Control Centre actions into 2-column rows so all buttons stay visible at 1080p (**#17**).
+  - Added Decky plugin build and installation instructions (**#12**).
+  - Integrated **PR #20**: opt-in `KYTY_NATIVE_GPU_PRT_NET_UNSYNC=1` for stock kernels without explicit sync, split PRT refusal diagnostics, and unselected-profile / preset-patch mismatch logging.
+  - Preserved the v0.1.4 ACM FFT slot fix (**#10**) so convolution reverb stays free of full-scale noise.
+
+### Earlier 0.1.9 local preview notes (2026-12-14)
 
 - GTA VI (`PPSA38500 01.002.001`): HelixSR now takes the game's own PSSR (mfsr2) inputs by default: linear HDR colour, depth, motion vectors, jitter and exposure from the title's PS5 Pro upscaler call, on the guarded base-PS5 path. This needs HLX DLSS, Performance (1080p → 4K), the default output and the 12800 MiB budget. Any other combination, or the launcher option **GTA VI HelixSR inputs = taa**, keeps the v0.1.8 route through the TAA pass inputs. HLX FSR 4 stays on the TAA inputs.
 - On the PSSR inputs, checkerboard silhouette repair (removes the vertical pole-edge zipper) and the HDR tone-map bridge for DLSS are on by default. Native FSR 3 frame generation runs on this route as fixed 2x with 720p guides (less tested than frame generation off). The PSSR route keeps the original Helix hand-off (early start and release off), as validated.

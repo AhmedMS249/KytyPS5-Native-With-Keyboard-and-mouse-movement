@@ -26,7 +26,7 @@ for f in (bundle / 'patches').glob('*.json'):
     p = json.loads(f.read_text())
     check(all(not m.get('enabled') for m in p['mods']), 'Cheats initially disabled: ' + f.name)
 for f in [bundle/'AppRun', bundle/'runtime-selector.sh', bundle/'selector-relocated.sh']:
-    check('/home/david' not in f.read_text(), 'No developer path in ' + f.name)
+    check('/home/' not in f.read_text(), 'No developer path in ' + f.name)
     subprocess.run(['bash','-n',str(f)],check=True)
 # Every text file this project ships (not the bundled third-party trees): no home folder of the machine that built it.
 own_text = [f for f in bundle.rglob('*') if f.is_file() and not f.is_symlink() and f.suffix in ('.json', '.sh', '.py', '.md', '.txt', '.desktop', '.ini')
@@ -193,7 +193,7 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
     sel_txt = (bundle/'selector-relocated.sh').read_text()
     check('KYTY_LOD_STATS_MODE=banks' not in sel_txt, 'Selector does not force CPU LOD bank scan on ASTRO BOT')
     # Read-only validation against the developer's current real archive when present; never execute the game.
-    original = Path('/home/david/astro-helix-framegen-20261110/manual/astro-manual.json')
+    original = Path(os.environ.get('KYTY_ASTRO_MANUAL_JSON', ''))
     if original.is_file():
         g = json.loads(original.read_text())['game']['location']
         if Path(g['archive']).is_file():
@@ -272,8 +272,8 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-scan-') as temp:
     check(r.returncode == 0 and 'KYTY_UPSCALER=game' in r.stdout and "using the game's own upscaler" in r.stderr, 'Unavailable render preset falls back instead of refusing the launch')
     # Real games on this development PC, when present (read-only; never executed).
     for label, path, want in [
-            ('Ghost of Yotei (FidelityFX FSR 3 route)', '/home/david/Downloads/Ghost of Yōtei Complete Edition/Ghost of Yōtei Complete Edition.zar', ('available', 'kyty_emulator_native')),
-            ("Demon's Souls (TAA route)", '/home/david/Downloads/Demons Souls (v01.007) (Deluxe Edition) – BP 4.xx – PPSA01341 – FPKG/Demons Souls (v01.007) (Deluxe Edition) – BP 4.xx – PPSA01341 – FPKG.zar', ('available', 'kyty_emulator_native'))]:
+            ('Ghost of Yotei (FidelityFX FSR 3 route)', os.environ.get('KYTY_CHECK_YOTEI_ARCHIVE', ''), ('available', 'kyty_emulator_native')),
+            ("Demon's Souls (TAA route)", os.environ.get('KYTY_CHECK_DES_ARCHIVE', ''), ('available', 'kyty_emulator_native'))]:
         if not Path(path).is_file():
             print('SKIP real scan (game not on this PC): ' + label, flush=True); continue
         r = subprocess.run([str(bundle/'selector-relocated.sh'), '--game', path], env=dict(senv, KYTY_UPSCALER='hlx_fsr4'), capture_output=True, text=True)
