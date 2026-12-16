@@ -1,12 +1,21 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESTREAMFLUSH_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESTREAMFLUSH_H_
 
+#include <cstdint>
+
 namespace Libs::Graphics::NativeGpu {
 
 // Only restart a live, non-final DCB whose CP state can be restored by
 // SubmitBufferLocked. A gated boundary must end its own submission.
 constexpr bool CanRehead(bool enabled, bool load, bool closing, bool held, bool stopping, bool empty) {
 	return enabled && load && !closing && !held && !stopping && !empty;
+}
+
+// Only the IB bytes of a chained continuation. The PFP writes done at
+// the START of a chunk. Equality still owns the slot. Never infer progress
+// across counter wrap, a different CS, or beyond the last published chunk.
+constexpr bool StreamIbConsumed(uint64_t owner, uint64_t head, uint32_t chunk, uint32_t done, uint32_t pending) {
+	return owner != 0 && owner == head && chunk != 0 && chunk < done && done < pending;
 }
 
 enum class StreamContAction {

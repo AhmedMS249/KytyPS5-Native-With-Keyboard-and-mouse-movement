@@ -6077,7 +6077,9 @@ private:
 		while ((ib.size() & 7u) != 0) {
 			ib.push_back(0xffff1000u);
 		}
-		const uint64_t va = ib.empty() ? 0 : m_submitter->WriteStreamIb(ib, m_stream_head_seq, SlotTarget(0));
+		static const bool release = EnvIs("KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE", "1");
+		const auto* done = release ? reinterpret_cast<const volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamDoneOffset) : nullptr;
+		const uint64_t va = m_submitter->WriteStreamIb(ib, m_stream_head_seq, SlotTarget(0), m_stream_pending, done);
 		if (!ib.empty() && va == 0) {
 			// No free slot (or too long for one): end the chain and send this part as a CS of its own,
 			// which the ring runs after the head's. CP shadowing's front for a CS is SubmitBufferLocked's.

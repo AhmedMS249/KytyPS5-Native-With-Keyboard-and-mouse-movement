@@ -5,6 +5,7 @@
 
 #include "graphics/native_gpu/gemBacking.h" // KYTY_GEM_BACKING_SUPPORTED + amdgpu uAPI headers
 #include "graphics/native_gpu/nativeKfd.h"
+#include "graphics/native_gpu/nativeStreamFlush.h"
 #include "graphics/native_gpu/nativePm4.h"
 
 // Submits a translated IB to the amdgpu gfx ring for the BC-250 native backend, on the same DRM
@@ -507,7 +508,10 @@ public:
 	// none is waited for, since the submission still running may be the one whose CP waits for this very
 	// IB) and returns its VA, or 0 when no slot is free. The slot stays taken until `head_seq`, the CS
 	// whose IB chains into it, completes.
-	uint64_t WriteStreamIb(std::span<const uint32_t> ib, uint64_t head_seq, RingTarget target) {
+	// With the opt-in, a later PFP marker in this same job proves the IB
+	// storage is no longer fetched. No BO, fence or resource is retired.
+	uint64_t WriteStreamIb(std::span<const uint32_t> ib, uint64_t head_seq, RingTarget target,
+	                       uint32_t pending, const volatile uint32_t* done) {
 		if (!m_async || ib.size() * 4 > kSlotSize) {
 			return 0;
 		}
@@ -524,6 +528,18 @@ public:
 				slot = i;
 			}
 		}
+		if (slot == kSlots && done && target.ip_type == AMDGPU_HW_IP_GFX) {
+			const uint32_t entered = *done;
+			for (uint32_t i = 0; i < kSlots; ++i) {
+				const auto& use = m_slot[i];
+				if (use.target.ip_type == target.ip_type && use.target.ring == target.ring &&
+				    StreamIbConsumed(use.seq, head_seq, use.chunk, entered, pending)) {
+					slot = i;
+					if (++m_stream_released == 1) std::fprintf(stderr, "[stream] first IB slot reuse after PFP advance\n");
+					break;
+				}
+			}
+		}
 		if (slot == kSlots) {
 			for (const uint32_t i: SlotsByAge()) {
 				if (WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target)) {
@@ -537,6 +553,7 @@ public:
 			return 0;
 		}
 		std::memcpy(static_cast<uint8_t*>(m_ib_cpu) + slot * kSlotSize, ib.data(), ib.size() * 4);
+		m_slot[slot].chunk  = done ? pending : 0;
 		m_slot[slot].seq    = head_seq;
 		m_slot[slot].target = target;
 		m_slot[slot].order  = ++m_slot_order;
@@ -829,6 +846,7 @@ public:
 				             ibs.size(), static_cast<unsigned long long>(seq));
 			}
 			for (const uint32_t s: slots) {
+				m_slot[s].chunk  = 0;
 				m_slot[s].seq    = seq;
 				m_slot[s].target = target;
 				m_slot[s].order  = ++m_slot_order;
@@ -947,6 +965,7 @@ public:
 		const uint64_t seq = cs.out.handle;
 		if (m_async) {
 			for (const uint32_t used: slots) {
+				m_slot[used].chunk  = 0;
 				m_slot[used].seq    = seq;
 				m_slot[used].target = target;
 				m_slot[used].order  = ++m_slot_order;
@@ -1422,7 +1441,9 @@ private:
 	uint32_t    m_trace_submits = 0; // KYTY_NATIVE_GPU_KFD_TRACE
 	uint32_t    m_tail_refused  = 0; // gfx IBs refused by the CpShadowTailOk check
 	uint32_t    m_kfd_multi_ib  = 0; // KFD submissions of more than one IB, logged
+	uint64_t m_stream_released = 0;
 	struct SlotUse {
+		uint32_t   chunk = 0;
 		uint64_t   seq   = 0;
 		uint64_t   order = 0; // when it was last submitted
 		RingTarget target;
