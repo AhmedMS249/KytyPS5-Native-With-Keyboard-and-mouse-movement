@@ -3486,7 +3486,8 @@ void Worker() {
 			}
 			continue;
 		}
-		const Mode mode = GetMode();
+		// A live switch after a successful tracker send cannot abandon the reply.
+		const Mode mode = w.sent_go ? Mode::Hlx : GetMode();
 		if (!w.reached || (s->stage == 5 && (!g_hlx_healthy.load() || mode != Mode::Hlx))) {
 			if (prepared_id == s->id) cancel_prepared();
 			if (StrictTemporal() || s->stage == kPssrStage || s->stage == 5) g_hlx_reset.store(true);
@@ -3643,7 +3644,10 @@ void Worker() {
 				LogJson("{\"event\":\"live_inplace\",\"phase\":\"first_frame\",\"ok\":%d,\"render\":[%u,%u],\"output\":[%u,%u],\"reset\":%u,\"ms\":%.1f}",
 				        ok ? 1 : 0, f.rw, f.rh, f.ow, f.oh, unsigned(f.reset), (MonoSec() - t0) * 1e3);
 			}
-			const double rt = measure && ok ? (MonoSec() - t0) * 1e3 : 0.0;
+			// On tracker dispatch the worker can wake well after GO. Include
+			// that overlap in the round trip, and sample before diagnostic work.
+			const double received = ok && (measure || w.eop_seen != 0) ? MonoSec() : 0.0;
+			const double rt = measure && ok ? (received - (w.sent_go ? w.eop_seen : t0)) * 1e3 : 0.0;
 			if (ok) {
 				// Ready means a completed frame, not merely a request sent to the helper.
 				g_hlx_backend.store(static_cast<int>(f.backend));
@@ -3657,7 +3661,7 @@ void Worker() {
 					if (s->stage == kPssrStage) {
 						std::lock_guard lock(g_mutex);
 						g_pssr_time[s->id % kSlots] = {s->id, d.gpu_ts_begin, d.gpu_ts_end,
-						    (t0 - w.eop_seen) * 1e3, (MonoSec() - w.eop_seen) * 1e3, prepared, w.sent_go};
+						    (t0 - w.eop_seen) * 1e3, (received - w.eop_seen) * 1e3, prepared, w.sent_go};
 					} else {
 						g_hlx_job_ts[s->id % kSlots] = {d.gpu_ts_begin, d.gpu_ts_end};
 					}
@@ -9586,7 +9590,7 @@ void GpuComplete(uint64_t id, bool reached) {
 	{
 		std::lock_guard g(g_work_mutex);
 		Work work {id, reached};
-		if (StallWanted()) work.eop_seen = MonoSec();
+		if (StallWanted() || TrackerGoWanted()) work.eop_seen = MonoSec();
 		if (TrackerGoWanted()) {
 			// SOCK_SEQPACKET gives all-or-nothing delivery. The worker remains
 			// the sole reader and releases the gate only after matching Done.
