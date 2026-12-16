@@ -12,7 +12,9 @@ DETILE = "KYTY_PRESENT_DIRECT_DETILE"
 EARLY = "KYTY_FG_VRR_EARLY_REAL"
 DEPTH = "KYTY_FLIP_SUBMIT_DEPTH"
 FAST = "KYTY_NATIVE_GPU_TRANSLATE_FAST"
-NAMES = {ANCHOR, DETILE, EARLY, DEPTH, FAST}
+STREAM = {"KYTY_NATIVE_GPU_STREAM_REHEAD": "1", "KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE": "1",
+          "KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH": "2", "KYTY_PSSR_TRACKER_GO": "1"}
+NAMES = {ANCHOR, DETILE, EARLY, DEPTH, FAST, *STREAM}
 
 
 class PacingSelectorTest(unittest.TestCase):
@@ -40,6 +42,13 @@ class PacingSelectorTest(unittest.TestCase):
     def test_unset_stays_unset(self):
         # Nothing is turned on by default, the translator switch included (Safe Launch never sends =0).
         self.assertEqual(self.select({}), {})
+
+    def test_stream_and_tracker_opt_in(self):
+        self.assertEqual(self.select(STREAM), STREAM)
+        self.assertEqual(self.select(dict.fromkeys(STREAM, "01")), {})
+        self.assertEqual(self.select(dict.fromkeys(STREAM, "3")), {})
+        self.assertEqual(self.select(STREAM, KYTYPS5_SAFE_LAUNCH="1"), {})
+        self.assertEqual(self.select(STREAM, KYTYPS5_RUNTIME_BACKEND="mastag"), {})
 
     def test_explicit_values_forwarded(self):
         on = {ANCHOR: "1", DETILE: "1", EARLY: "1", DEPTH: "2"}
