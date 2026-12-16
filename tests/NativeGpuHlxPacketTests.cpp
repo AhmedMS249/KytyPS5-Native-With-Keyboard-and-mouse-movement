@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 using namespace Libs::Graphics::NativeGpu;
 namespace {
@@ -63,7 +64,16 @@ bool FgPssrHudlessCopy(uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&, uin
 bool PssrStageBlitCapture(uint64_t, uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&, uint64_t&) { return false; }
 bool PssrSceneBlit(uint64_t) { return false; }
 void PssrEdgeAA(uint64_t, uint64_t, uint32_t, uint32_t, std::vector<uint32_t>&) {}
-bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary*) { return false; }
+bool PssrPacket(uint64_t, const uint32_t*, uint32_t, bool, bool, bool, Boundary* job) {
+	job->id = job->retire_id = 0x100000011ull;
+	job->dispatch_id = 91;
+	job->gate_ref = 17;
+	job->gate = 0x100000;
+	job->before = {0xc0031502u, 21, 1, 1, 0x45};
+	AppendOnSuccess(job->after, kFlag + 4, {0xc0031502u, 22, 1, 1, 0x45});
+	AppendOnSuccess(job->after, kFlag, {0xc0031502u, 23, 1, 1, 0x45});
+	return true;
+}
 uint64_t ObservePssrPass(uint64_t, uint64_t, uint32_t) { return 0; }
 uint64_t StallStampAddr(uint64_t, unsigned) { return 0; }
 bool SkipFsr3Dispatch(uint64_t) { return false; }
@@ -128,12 +138,63 @@ static void CheckDispatch(bool fast, bool compute, bool guides) {
 	if (guides) {
 		Check(pack && !boundary && !unpack && !inspect && pack < barrier && barrier < last, "early EOP without a helper gate");
 	} else {
+		Check(r.segments[0].points.back().dw > boundary, "non-PSSR boundary retains separate EOP");
 		Check(pack && pack < boundary && boundary < unpack && unpack < inspect && inspect < barrier && barrier < last,
 		      "final EOP follows gated unpack, inspection and visibility barrier");
 	}
 }
 
-int main() {
+static void CheckPssr(bool fast, bool dma, bool merge) {
+	Oracle oracle;
+	Pm4Translator t;
+	t.SetTranslateFast(fast);
+	t.SetNativeLabels(&oracle, 0x400000fff410ull);
+	t.SetFenceAddress(0x2000001000ull);
+	std::vector<uint32_t> dcb(93);
+	dcb[0] = 0xc05b106cu; // R_PSSR, 92 body dwords
+	if (dma) dcb.insert(dcb.begin(), {0xc0055000, 0, 0x1000, 2, 0x2000, 2, 256});
+	const auto r = t.Translate(dcb);
+	Check(r.ok && ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "valid PSSR IB");
+	Check(r.segments.size() == 2 && r.segments[1].held && r.segments[1].wait.addr == 0x100000 &&
+	      r.segments[1].wait.ref == 17, "CPU gate retained");
+	const auto& a = r.segments[0].points;
+	const auto& b = r.segments[1].points;
+	using K = TrackerPoint::Kind;
+	Check(a.size() == 2 && a[0].kind == K::UpscalerBoundary && a[1].kind == K::End &&
+	      b.size() == 2 && b[0].kind == K::UpscalerOutput && b[1].kind == K::End, "tracker order");
+	Check(a[0].addr == 0x100000011ull && b[0].addr == a[0].addr && a[1].dw < b[0].dw && b[0].dw < b[1].dw,
+	      "independent exact output EOP");
+	Check(a[1].dw - a[0].dw == (dma ? 15u : merge ? 0u : 8u), "only adjacent tracker stores may share");
+	Check(r.stats.cp_dma_idle == unsigned(dma), "DMA idle retained");
+	const auto& ib = r.ib;
+	unsigned stores = 0;
+	size_t pack = 0, visible = 0, fallback = 0, unpack = 0, output = 0;
+	for (size_t i = 0; i < ib.size();) {
+		const auto op = (ib[i] >> 8) & 255;
+		const size_t n = ib[i] == 0xffff1000 ? 1 : 2 + ((ib[i] >> 16) & 0x3fff);
+		Check(i + n <= ib.size(), "PSSR packet bounds");
+		if (op == 0x49 && n == 8 && (ib[i+3] | (uint64_t(ib[i+4]) << 32)) == 0x400000fff410ull) ++stores;
+		if (op == 0x15 && n == 5 && ib[i+1] == 21) pack = i;
+		if (op == 0x3c && n == 7 && ib[i+2] == 0x1000 && i >= 8 && (ib[i-7] & (1u << 21))) {
+			if (i < a[0].dw) visible = i;
+			else output = i;
+		}
+		if (op == 0x22 && n == 5 && ib[i+4] == 5 && i + 10 <= ib.size()) {
+			const auto flag = ib[i+1] | (uint64_t(ib[i+2]) << 32);
+			if (flag == kFlag + 4 && ib[i+6] == 22) fallback = i;
+			if (flag == kFlag && ib[i+6] == 23) unpack = i;
+		}
+		i += n;
+	}
+	Check(stores == (merge && !dma ? 3u : 4u), "tracker RELEASE_MEM count");
+	Check(pack && pack < visible && visible < a[0].dw && a[1].dw < fallback && fallback < unpack &&
+	      unpack < output && output < b[0].dw, "GL2 visibility and conditional writes around the gate");
+}
+
+int main(int argc, char** argv) {
+	const bool merge = argc == 2 && !std::strcmp(argv[1], "--merge");
+	Check(!setenv("KYTY_PSSR_MERGE_EOP", merge ? "1" : "0", 1), "select EOP mode");
+	for (bool fast: {false, true}) for (bool dma: {false, true}) CheckPssr(fast, dma, merge);
 	for (bool fast: {false, true}) for (bool compute: {false, true}) for (bool guides: {false, true})
 		CheckDispatch(fast, compute, guides);
 	for (bool fast: {false, true}) for (bool accepted: {false, true}) {

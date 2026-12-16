@@ -93,6 +93,7 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_include_directories(native_gpu_hlx_packet_tests PRIVATE ${inc_headers})
 	target_compile_definitions(native_gpu_hlx_packet_tests PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
 	add_test(NAME native_gpu_hlx_packet COMMAND $<TARGET_FILE:native_gpu_hlx_packet_tests>)
+	add_test(NAME native_gpu_pssr_merge_eop COMMAND $<TARGET_FILE:native_gpu_hlx_packet_tests> --merge)
 	add_dependencies(kyty_tests native_gpu_hlx_packet_tests)
 endif()
 

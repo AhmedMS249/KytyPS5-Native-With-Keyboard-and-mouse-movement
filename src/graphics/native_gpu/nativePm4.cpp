@@ -6075,8 +6075,25 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			TrackerPoint p;
 			p.kind = TrackerPoint::Kind::UpscalerBoundary;
 			p.addr = upscaler.id;
+			// A gated PSSR pack is immediately followed by close_segment's
+			// identical tracker store. Share its sequence with End only when
+			// nothing (including a DMA idle packet) can intervene. Keep the
+			// full pack barrier above and the independent output EOP below.
+			static const bool merge_pssr = [] {
+				const char* v = std::getenv("KYTY_PSSR_MERGE_EOP");
+				return v && std::strcmp(v, "1") == 0;
+			}();
+			const bool share_end = merge_pssr && upscaler.dispatch_id && upscaler.gate &&
+			                       upscaler.retire_id == upscaler.id && !m_compute_ring &&
+			                       !cp_dma_busy && !irq_pending && queued_points.empty();
 			tracker_point(std::move(p));
-			flush_points();
+			if (!share_end) {
+				flush_points();
+			} else {
+				static std::atomic<bool> noted {false};
+				if (!noted.exchange(true)) std::fprintf(stderr, "[native PSSR] shared pack and segment EOP id=%llu\n",
+				                                        static_cast<unsigned long long>(upscaler.id));
+			}
 		}
 		// Host memory, never GPU-visible: the rest of the frame stays on the CPU and the ring stays free.
 		// (No gate: frame generation's guide copies alone, which only need the EOP above.)
