@@ -1,4 +1,5 @@
 #include "graphics/native_gpu/upscaler/pssrLive.h"
+#include "graphics/native_gpu/upscaler/pssrGo.h"
 #include "common/quietPlay.h"
 #include "common/threads.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -563,6 +564,13 @@ alignas(64) uint32_t g_gates[kSlots] {};
 // KYTY_NATIVE_UPSCALER_STALL: the helper job's GPU clocks per slot (Done), to split the boundary's stall into before the
 // helper's job starts (EOP -> Go -> helper -> its queue) and after it ends (helper -> Done -> release -> resubmission).
 std::array<std::array<uint64_t, 2>, kSlots> g_hlx_job_ts {};
+struct PssrTiming {
+	uint64_t id, begin, end;
+	double queue_ms, done_ms;
+	bool prepared, tracker;
+};
+std::array<PssrTiming, kSlots> g_pssr_time {}; // g_mutex, read at exact output EOP
+
 std::atomic<bool> g_hlx_healthy {true}; // cleared by the first failed HLX frame: FSR3 runs again from then on
 
 std::mutex                            g_mutex;
@@ -1679,7 +1687,17 @@ struct Work {
 	bool     prepare_only = false; // translate-time hint: pre-record hlx_server command list before EOP
 	bool     start        = false; // KYTY_HLX_EARLY_START: the boundary's job was submitted (BoundarySubmitted)
 	int      start_fd     = -1;    // its fence (sync_file), -1: none
+	bool     sent_go      = false;
+	double   eop_seen     = 0;
 };
+::NativeUpscaler::PssrGo g_pssr_go;
+bool TrackerGoWanted() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PSSR_TRACKER_GO");
+		return v && std::strcmp(v, "1") == 0;
+	}();
+	return on;
+}
 std::mutex              g_work_mutex;
 std::condition_variable g_work_cv;
 std::deque<Work>        g_work;
@@ -3350,6 +3368,7 @@ void Worker() {
 				if (g_hlx < 0) prepared_id = started_id = 0;
 				continue;
 			}
+			g_pssr_go.Clear();
 			w = g_work.front();
 			g_work.pop_front();
 		}
@@ -3435,6 +3454,12 @@ void Worker() {
 			if (sent == sizeof(f)) {
 				prepared_frame = f;
 				prepared_id = s->id;
+				// Only DLSS KHL1. KHL2 needs same-frame scalar validation after EOP.
+				if (TrackerGoWanted() && s->stage == kPssrStage && f.backend == 1 && !s->res[kExposure].present &&
+				    !s->capture && s->fg_set < 0 && !s->compute_ring && !PssrVerifying() && !PssrSamples()) {
+					std::lock_guard lock(g_work_mutex);
+					if (g_work.empty()) g_pssr_go.Arm(s->id, g_hlx.load());
+				}
 			}
 			continue;
 		}
@@ -3535,8 +3560,9 @@ void Worker() {
 			// A prepared job already owns its exact parameters. Rebuilding
 			// would also consume any reset requested after PREP for the next job.
 			const uint32_t backend = g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss) ? 1u : 0u;
-			const bool prepared = prepared_id == s->id && prepared_frame.backend == backend && g_hlx >= 0 &&
-			                      static_cast<int>(backend) == g_hlx_backend.load();
+			// An accepted GO owns this exact PREP until Done, even across a live request.
+			const bool prepared = w.sent_go || (prepared_id == s->id && prepared_frame.backend == backend && g_hlx >= 0 &&
+			                      static_cast<int>(backend) == g_hlx_backend.load());
 			const WireFrame f = prepared ? prepared_frame : build_wire_frame(*s, kFrameMagic);
 			WireDone        d {};
 			const bool      first      = static_cast<int>(f.backend) != g_hlx_backend.load();
@@ -3547,7 +3573,7 @@ void Worker() {
 			                     g_hlx_slow_size.compare_exchange_strong(slow_armed, 0u, std::memory_order_acq_rel);
 			const bool      slow       = first || resized;
 			const bool      use_go     = prepared;
-			const bool      started    = use_go && started_id == s->id; // KYTY_HLX_EARLY_START: already submitted
+			const bool      started    = w.sent_go || (use_go && started_id == s->id); // KYTY_HLX_EARLY_START: already submitted
 			if (!use_go && prepared_id != 0) cancel_prepared();
 			if (use_go) prepared_id = 0;
 			started_id = 0;
@@ -3627,7 +3653,15 @@ void Worker() {
 					g_last_hlx_ms = d.gpu_ms_hlx;
 					Libs::Graphics::PerformanceOverlayRecordHelixGpuMs(d.gpu_ms_hlx, d.gpu_ms_total);
 				}
-				if (StallWanted()) g_hlx_job_ts[s->id % kSlots] = {d.gpu_ts_begin, d.gpu_ts_end};
+				if (StallWanted()) {
+					if (s->stage == kPssrStage) {
+						std::lock_guard lock(g_mutex);
+						g_pssr_time[s->id % kSlots] = {s->id, d.gpu_ts_begin, d.gpu_ts_end,
+						    (t0 - w.eop_seen) * 1e3, (MonoSec() - w.eop_seen) * 1e3, prepared, w.sent_go};
+					} else {
+						g_hlx_job_ts[s->id % kSlots] = {d.gpu_ts_begin, d.gpu_ts_end};
+					}
+				}
                 if (s->stage == 5 && f.rw && f.rh && f.ow && f.oh &&
                     f.rw <= 65535 && f.rh <= 65535 && f.ow <= 65535 && f.oh <= 65535) {
                     const uint64_t packed = (uint64_t(f.rw) << 48) | (uint64_t(f.rh) << 32) |
@@ -3707,7 +3741,7 @@ void Worker() {
 				        s->predicted, s->reused, s->res[kReactive].present, s->filtered, prepared, released_early, ok, d.gpu_ms_hlx,
 				        d.gpu_ms_total, d.gpu_ts_end > d.gpu_ts_begin, rt);
 			}
-			if (StallWanted() && s->id > 8 && !(s->stage == kPssrStage && PssrSamples())) { // a frame 8 boundaries back has long resumed: its whole stall
+			if (StallWanted() && s->id > 8 && s->stage != kPssrStage) { // a frame 8 boundaries back has long resumed: its whole stall
 				static double   sum_stall = 0, max_stall = 0;
 				static double   sum_before = 0, max_before = 0, sum_job = 0, sum_after = 0, max_after = 0;
 				static unsigned stalls = 0, splits = 0;
@@ -6960,15 +6994,6 @@ bool ReadPssrSamples(uint64_t id, bool hlx) {
 	const auto flag = [&](uint64_t off) {
 		return *reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + off + slot * 4);
 	};
-	if (hlx && StallWanted()) {
-		auto* a = reinterpret_cast<volatile uint64_t*>(g_dev.control.cpu + kControlSize + slot * kSampleStride + 7168);
-		auto* b = reinterpret_cast<volatile uint64_t*>(g_dev.control.cpu + kStamps + slot * 16);
-		const uint64_t t0 = a[0], t1 = b[0], t2 = b[1], t3 = a[1];
-		if (t0 && t0 < t1 && t1 < t2 && t2 < t3) {
-			LogJson(R"({"event":"pssr_cost","id":%llu,"pack_ms":%.5f,"gate_ms":%.5f,"unpack_ms":%.5f})",
-			        (unsigned long long)id, (t1 - t0) / 1e5, (t2 - t1) / 1e5, (t3 - t2) / 1e5);
-		}
-	}
 	const bool unpack = hlx && flag(kFlags) == 1 && flag(kFailFlags) == 0;
 	const auto* x = planes[3][0];
 	const bool tm_bridge = g_pssr_slot_tm[slot].load(std::memory_order_relaxed);
@@ -7215,7 +7240,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 uint64_t StallStampAddr(uint64_t id, unsigned which) {
 	if (!StallWanted() || g_dev.control.cpu == nullptr) return 0;
 	if (which >= 2) {
-		if (!PssrSamples() || g_dev.control.size <= kControlSize || which > 3) return 0;
+		if (g_dev.control.size <= kControlSize || which > 3) return 0;
 		return g_dev.control.va + kControlSize + (id % kSlots) * kSampleStride + 7168 + (which - 2) * 8;
 	}
 	return g_dev.control.va + kStamps + (id % kSlots) * 16u + which * 8u;
@@ -9510,6 +9535,22 @@ void OutputComplete(uint64_t id, bool reached) {
 			g_pssr_quarantined.store(true);
 			if (proof.id == id && proof.guides >= 0) FgComplete(proof.guides, false);
 		}
+		if (reached && reader == id && StallWanted() && g_dev.control.size > kControlSize) {
+			const auto& t = g_pssr_time[slot];
+			const auto* a = reinterpret_cast<volatile uint64_t*>(g_dev.control.cpu + kControlSize + slot * kSampleStride + 7168);
+			const auto* b = reinterpret_cast<volatile uint64_t*>(g_dev.control.cpu + kStamps + slot * 16);
+			const uint64_t t0 = a[0], t1 = b[0], t2 = b[1], t3 = a[1];
+			const bool split = t1 < t.begin && t.begin < t.end && t.end < t2;
+			static unsigned samples = 0;
+			if (samples < 3600 && t.id == id && t0 && t0 < t1 && t1 < t2 && t2 < t3) {
+				++samples;
+				LogJson(R"({"event":"pssr_cost","id":%llu,"pack_ms":%.5f,"gate_ms":%.5f,"unpack_ms":%.5f,)"
+				        R"("pre_ms":%.5f,"job_ms":%.5f,"post_ms":%.5f,"queue_ms":%.5f,"done_ms":%.5f,"prepared":%d,"tracker":%d})",
+				        (unsigned long long)id, (t1 - t0) / 1e5, (t2 - t1) / 1e5, (t3 - t2) / 1e5,
+				        split ? (t.begin - t1) / 1e5 : -1., split ? (t.end - t.begin) / 1e5 : -1.,
+				        split ? (t2 - t.end) / 1e5 : -1., t.queue_ms, t.done_ms, t.prepared, t.tracker);
+			}
+		}
 		if (reached && g_stage_buf.cpu && StageCaptureWanted(id)) SaveStagePart(id, 0, 5);
 		const bool full_sample = PssrSamples() || (PssrVerify() && reader == id && proof.id == id && proof.sampled);
 		if (reached && full_sample && g_dev.control.size > kControlSize) {
@@ -9544,7 +9585,20 @@ void GpuComplete(uint64_t id, bool reached) {
 	}
 	{
 		std::lock_guard g(g_work_mutex);
-		g_work.push_back({id, reached});
+		Work work {id, reached};
+		if (StallWanted()) work.eop_seen = MonoSec();
+		if (TrackerGoWanted()) {
+			// SOCK_SEQPACKET gives all-or-nothing delivery. The worker remains
+			// the sole reader and releases the gate only after matching Done.
+			work.sent_go = g_work.empty() && g_pssr_go.Complete(id, reached, g_hlx.load(),
+			    g_hlx_healthy.load() && !g_hlx_retire.load() && g_hlx_backend.load() == 1 &&
+			    g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss) &&
+			    g_framegen.load() == static_cast<int>(FrameGenMode::Off), [id](int fd) {
+				    WireGo go {kGoMagic, 0u, id};
+				    return send(fd, &go, sizeof(go), MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof(go);
+			    });
+		}
+		g_work.push_back(work);
 	}
 	g_work_cv.notify_one();
 }
