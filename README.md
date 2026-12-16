@@ -12,9 +12,9 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 
 ## What is new in v0.1.9
 
-- **GTA VI native PSSR + HelixSR:** uses original linear HDR colour, motion vectors, depth, exposure and 32-phase jitter. Checkerboard silhouette repair improves reconstruction; fused PSSR/FG guides and merged EOP synchronization reduce redundant work. DLSS Model E and FSR 4 are available; the TAA route remains selectable.
-- **GTA VI native FSR 3.1 frame generation:** fixed 2x interpolation at 1440p or 2160p for 4K output, coalesced Vulkan barriers, RDNA2 v_msad_u8 optical flow, fused depth clear/scatter, fewer blits and multi-buffer direct detiling. Mailbox/VRR pacing prioritizes real-frame presentation.
-- **GTA VI live graphics controls:** switch DLSS/FSR 4, internal 1080p/1296p/1440p rendering and frame generation from the PS menu. Yotei retains its existing FSR3/AGC route; the GTA-specific PSSR work is not yet ported.
+- **PPSA38500 native PSSR + HelixSR:** uses original linear HDR colour, motion vectors, depth, exposure and 32-phase jitter. Checkerboard silhouette repair improves reconstruction; fused PSSR/FG guides and merged EOP synchronization reduce redundant work. DLSS Model E and FSR 4 are available; the TAA route remains selectable.
+- **PPSA38500 native FSR 3.1 frame generation:** fixed 2x interpolation at 1440p or 2160p for 4K output, coalesced Vulkan barriers, RDNA2 v_msad_u8 optical flow, fused depth clear/scatter, fewer blits and multi-buffer direct detiling. Mailbox/VRR pacing prioritizes real-frame presentation.
+- **PPSA38500 live graphics controls:** switch DLSS/FSR 4, internal 1080p/1296p/1440p rendering and frame generation from the PS menu. Yotei retains its existing FSR3/AGC route; the PPSA38500-specific PSSR work is not yet ported.
 - **Upstream integration:** Superkeka, MastaG (e5246173) and Etisare (84e86e32): GPU memory mapping, WinMap batching, stream rehead/slot reuse, live VM flushing, APR read-ahead, AMPR cross-engine wakeups, CreatedHandles deadlock fix, lock-free ListedHandlesGen, save-data safety, audio/video and KFD cleanup.
 - **BC-250 defaults:** updated memory and synchronization settings, with kernel-dependent WinMap and LiveVmFlush failing closed on unsupported kernels. PR #20 adds optional PRT unsynchronized mapping and diagnostics.
 - **Launcher and Decky:** fixed accidental relaunch on exit, desktop-mode button visibility and scrolling dialogs; updated Decky plugin and installation instructions.
