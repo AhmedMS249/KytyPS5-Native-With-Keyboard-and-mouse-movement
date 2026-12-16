@@ -6,6 +6,7 @@
 #include "common/assert.h"
 #include "common/directRead.h"
 #include "common/liveFlags.h"
+#include "common/amprWake.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -1877,6 +1878,7 @@ public:
 	CommandEngine(size_t priorities, uint32_t workers, const char* name, bool mapper)
 	    : m_mapper(mapper), m_queues(priorities), m_pieces(priorities) {
 
+		(void)s_cross.Get(); // start the live reader before the engines, so it outlives their workers
 		for (uint32_t i = 0; i < workers; i++) {
 			m_workers.emplace_back([this, name](std::stop_token stop) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
@@ -1887,40 +1889,27 @@ public:
 				Run(stop);
 			});
 		}
-		std::lock_guard registry(s_engines_mutex);
-		s_engines[mapper ? 1 : 0] = this;
+		s_wake.Attach(mapper, m_signal);
 	}
 
 	~CommandEngine() {
-		{
-			std::lock_guard registry(s_engines_mutex);
-			s_engines[m_mapper ? 1 : 0] = nullptr;
-		}
+		s_wake.Detach(m_mapper);
 		{
 			std::scoped_lock lock(m_mutex);
 			for (auto& w: m_workers) {
 				w.request_stop();
 			}
 		}
-		m_cv.notify_all();
-		m_poll_cv.notify_all();
+		m_signal.workers.notify_all();
+		m_signal.sleepers.notify_all();
+		m_workers.clear(); // join before any worker-visible member goes away
 	}
 
 	void Submit(uint32_t priority, Submission submission) {
 		std::scoped_lock lock(m_mutex);
 		submission.priority = priority;
 		m_queues[priority].push_back(std::move(submission));
-		m_events.fetch_add(1, std::memory_order_release);
-		m_cv.notify_one();
-		m_poll_cv.notify_one();
-	}
-
-	// Something this engine may wait on moved in the other one: a counter written, a read done, a map run, a submit
-	// complete. It does not take this engine's queue mutex. The event count lets a worker about to sleep see the wakeup.
-	void Poke() {
-		m_events.fetch_add(1, std::memory_order_release);
-		m_cv.notify_one();
-		m_poll_cv.notify_one();
+		m_signal.Notify();
 	}
 
 private:
@@ -1931,13 +1920,14 @@ private:
 		return on;
 	}
 	void HandPoll() {
-		if (OnePoller() && !m_polling) m_poll_cv.notify_one();
+		if (OnePoller() && !m_polling) m_signal.sleepers.notify_one();
 	}
 	static constexpr size_t kNone = std::numeric_limits<size_t>::max();
 
-	inline static std::mutex     s_engines_mutex;
-	inline static CommandEngine* s_engines[2] = {}; // APR, AMM
-	std::atomic<uint64_t>        m_events {0};      // submits and the other engine's pokes, for sleeping workers
+	// The fork always poked. Preserve that default when no override is supplied.
+	inline static const Common::Live::Int s_cross {"KYTY_AMPR_CROSS_WAKE", 1};
+	inline static Common::AmprWake s_wake;
+	Common::AmprSignal m_signal;
 
 	struct Piece {
 		Submission* s;
@@ -2289,9 +2279,9 @@ private:
 
 	// The other engine, poked when this one moves on something it may wait for.
 	void PokeOther() const {
-		std::lock_guard registry(s_engines_mutex);
-		if (CommandEngine* other = s_engines[m_mapper ? 0 : 1]; other != nullptr) {
-			other->Poke();
+		if (s_wake.PokeOther(m_mapper, s_cross.Get() == 1)) {
+			static const int first = std::fprintf(stderr, "[ampr] cross-engine wake delivered\n");
+			(void)first;
 		}
 	}
 
@@ -2302,7 +2292,7 @@ private:
 	void Run(const std::stop_token& stop) {
 		std::unique_lock lock(m_mutex);
 		while (!stop.stop_requested()) {
-			const uint64_t seen    = m_events.load(std::memory_order_acquire);
+			const uint64_t seen    = m_signal.events.load(std::memory_order_acquire);
 			bool           waiting = false;
 			bool           poll    = false;
 			Submission*    barrier = nullptr;
@@ -2417,32 +2407,33 @@ private:
 				}
 				continue;
 			}
+			if (waiting && !s_cross.Get()) poll = true; // no peer notifications: use the 100 us fallback
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
-				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
+				const auto moved = [&] { return stop.stop_requested() || m_signal.events.load(std::memory_order_acquire) != seen; };
                 if (waiting && poll && OnePoller()) {
                     if (!m_polling) {
+                        static const int first = std::fprintf(stderr, "[ampr] single poller entered\n");
+                        (void)first;
                         m_polling = true;
-                        m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
+                        m_signal.workers.wait_for(lock, std::chrono::microseconds(100), moved);
                         m_polling = false;
                     } else {
-                        m_poll_cv.wait_for(lock, std::chrono::microseconds(2000), [&] { return moved() || !m_polling; });
+                        m_signal.sleepers.wait_for(lock, std::chrono::microseconds(2000), [&] { return moved() || !m_polling; });
                     }
                 } else if (waiting) {
                     HandPoll();
-                    m_cv.wait_for(lock, poll ? std::chrono::microseconds(100) : std::chrono::microseconds(2000), moved);
+                    m_signal.workers.wait_for(lock, poll ? std::chrono::microseconds(100) : std::chrono::microseconds(2000), moved);
                 } else {
                     HandPoll();
-                    m_cv.wait(lock, moved);
+                    m_signal.workers.wait(lock, moved);
                 }
 				continue;
 			}
 			const Piece piece = queue->front();
 			queue->pop_front();
 			if (std::any_of(m_pieces.begin(), m_pieces.end(), [](const auto& p) { return !p.empty(); })) {
-				m_events.fetch_add(1, std::memory_order_release); // a sleeper's predicate sees work across all priorities
-				m_cv.notify_one();
-		m_poll_cv.notify_one();
+				m_signal.Notify();
 			}
 			const auto& r         = Read(*piece.s, piece.read);
 			const auto* host_file = piece.s->reads[piece.read].host_file;
@@ -2572,8 +2563,6 @@ private:
 
 	const bool                          m_mapper;
 	std::mutex                          m_mutex;
-	std::condition_variable             m_cv;
-	std::condition_variable             m_poll_cv;
 	bool                                m_polling = false; // under m_mutex
 	std::vector<std::deque<Submission>> m_queues;
 	std::vector<std::deque<Piece>>      m_pieces; // the pieces of each priority's reads, in order
