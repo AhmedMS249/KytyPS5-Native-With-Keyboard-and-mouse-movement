@@ -188,7 +188,12 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	# data) is still reclaimable. KYTYPS5_SWAP=1 lets it swap again.
 	swap=MemorySwapMax=0
 	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
-	exec systemd-run --user --collect --quiet --unit="$unit" -p "$swap" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
+	# Preserve the Gamescope HDR socket when Steam supplies it directly.
+	hdr_env=()
+	if [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ]; then
+		hdr_env+=(-E "GAMESCOPE_WAYLAND_DISPLAY=$GAMESCOPE_WAYLAND_DISPLAY")
+	fi
+	exec systemd-run --user --collect --quiet --unit="$unit" -p "$swap" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" "${hdr_env[@]}" \
 		-E KYTYPS5_ROOT_DISPLAY="$KYTYPS5_ROOT_DISPLAY" -E HOME="$HOME" "$0" "$@"
 fi
 # ~/.config/KytyPS5-Native/env/<title id>: environment variables for this game's Kyty only, a NAME=VALUE a
