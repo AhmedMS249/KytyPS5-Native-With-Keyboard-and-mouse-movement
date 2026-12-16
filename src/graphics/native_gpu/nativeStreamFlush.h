@@ -18,6 +18,18 @@ constexpr bool StreamIbConsumed(uint64_t owner, uint64_t head, uint32_t chunk, u
 	return owner != 0 && owner == head && chunk != 0 && chunk < done && done < pending;
 }
 
+struct StreamVmSnapshot {
+	uint64_t changes, issued, handles, deferred;
+	bool operator==(const StreamVmSnapshot&) const = default;
+};
+
+// A pending CS dependency, a changed residency list or a racing mapping
+// publication is never satisfied by a TLB invalidate. Require gfx VMID
+// evidence and kernel credit in addition to the successful ioctl.
+constexpr bool StreamFlushCovered(StreamVmSnapshot before, StreamVmSnapshot after, int rc, uint64_t flags) {
+	return before == after && rc == 0 && (flags & 0xffffu) && (flags & (1ull << 62));
+}
+
 enum class StreamContAction {
 	Skip,
 	EmitClosingChunk,

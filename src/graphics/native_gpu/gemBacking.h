@@ -2273,6 +2273,9 @@ public:
 	// mapping of an address nothing mapped needs no flush, and that is most of a title's mapping;
 	// counting every GEM_VA flushed (and with it preempted every KFD queue) all the time.
 	[[nodiscard]] uint64_t VaChanges() const { return m_va_changes.load(std::memory_order_acquire); }
+	// Post-ioctl serial, independent of the KFD stale-translation counter.
+	// Used only to skip redundant pre-head flushes, never as completion.
+	[[nodiscard]] uint64_t VaIssued() const { return m_va_issued.load(std::memory_order_acquire); }
 	void MarkVaStale() const { m_va_changes.fetch_add(1, std::memory_order_release); }
 
 	// (bc250) AMDGPU_VM_OP_BC250_FLUSH (linux-cachyos-bc250 0036): every page-table update of this VM issued so far
@@ -3494,6 +3497,7 @@ private:
 		                             m_va_syncobj, &m_win_attempt, &point, &done, &fail, true);
 		ops.clear();
 		if (rc == 0 && point == m_win_attempt && done == n) {
+			m_va_issued.fetch_add(1, std::memory_order_release);
 			const auto& last = m_va_batch.back();
 			m_va_point = point;
 			m_va_recent[point % m_va_recent.size()] = {point, last.operation,
@@ -3580,6 +3584,7 @@ private:
 		                                      : static_cast<unsigned long>(DRM_IOCTL_AMDGPU_GEM_VA),
 		                    &v);
 		if (r == 0) {
+			m_va_issued.fetch_add(1, std::memory_order_release);
 			if (m_va_syncobj != 0) {
 				m_va_point = next_point;
 			}
@@ -3628,6 +3633,7 @@ private:
 			             static_cast<unsigned long long>(m_va2_ops), static_cast<unsigned long long>(m_va2_calls));
 		}
 		if (r == 0) {
+			m_va_issued.fetch_add(1, std::memory_order_release);
 			if (m_va_syncobj != 0) {
 				m_va_point = point;
 			}
@@ -3783,6 +3789,8 @@ private:
 		do {
 			r = ::ioctl(m_kfd_fd, request, arg);
 		} while (r == -1 && (errno == EINTR || errno == EAGAIN));
+		if (r == 0 && (request == AMDKFD_IOC_MAP_MEMORY_TO_GPU || request == AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU))
+			m_va_issued.fetch_add(1, std::memory_order_release);
 		return r == -1 ? -errno : 0;
 	}
 
@@ -5166,6 +5174,8 @@ private:
 				}
 			}
 		}
+		// A head may have observed the initial mark before the ioctls.
+		if (!overlapping.empty()) MarkVaStale();
 	}
 
 	struct External {
@@ -5279,6 +5289,7 @@ private:
 	mutable std::atomic<uint32_t> m_lf_errors_logged {0};
 	mutable std::atomic<bool>     m_flush_owed {false};  // AfterMap left the flush to the next KFD submission
 	mutable std::atomic<uint64_t> m_kfd_flushed_changes {0}; // KfdFlushedChanges
+	mutable std::atomic<uint64_t> m_va_issued {0};
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	mutable std::atomic<uint64_t> m_last_flushed_va_changes {0}; // highest VaChanges confirmed flushed on KFD
 	mutable std::vector<std::pair<uint64_t, Bo>> m_retired; // (VaChanges when moved off, buffer): ReleaseRetired

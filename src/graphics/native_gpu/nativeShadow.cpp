@@ -5993,11 +5993,33 @@ private:
 	}
 	void StreamFlushLocked(std::vector<uint32_t>& batch) {
 #if KYTY_GEM_BACKING_SUPPORTED
+		static const int live = EnvIs("KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH", "2") ? 2 :
+		                        EnvIs("KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH", "1") ? 1 : 0;
+		const auto snapshot = [&] {
+			return StreamVmSnapshot {m_gem->VaChanges(), m_gem->VaIssued(), m_gem->ListedHandlesGen(),
+			                         (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire)};
+		};
+		const auto flush = [&](bool pre, StreamVmSnapshot before) {
+			uint64_t flags = 0;
+			const int rc = m_gem->LiveVmFlush(2, false, &flags);
+			const bool covered = StreamFlushCovered(before, snapshot(), rc, flags);
+			if (covered) m_flushed_issued = before.issued;
+			auto& n = !covered ? m_stream_flush_miss : pre ? m_stream_preflush : m_stream_continue;
+			if (++n == 1 || n % 4096 == 0)
+				std::fprintf(stderr, "[stream] pre=%llu continued=%llu missed=%llu rc=%d flags=%llx\n",
+				             (unsigned long long)m_stream_preflush, (unsigned long long)m_stream_continue,
+				             (unsigned long long)m_stream_flush_miss, rc, (unsigned long long)flags);
+			return covered;
+		};
 		if (m_stream == StreamState::Head) {
 			if (m_stream_final || m_disabled || batch.empty() || m_end_at_boundary) {
 				NoteStream('x', 0, batch.size(), m_stream_final ? 1 : 0);
 				m_stream = StreamState::Off; // nothing to stream: an ordinary CS
 				return;
+			}
+			if (live == 2) {
+				const auto before = snapshot();
+				if (before.issued != m_flushed_issued) (void)flush(true, before);
 			}
 			const uint32_t n = ++m_stream_counter;
 			{
@@ -6031,13 +6053,22 @@ private:
 			const char* v = std::getenv("KYTY_NATIVE_GPU_STREAM_VM_RENEW");
 			return v && v[0] == '1';
 		}();
-		const bool changed = renew_on_remap && m_gem->VaChanges() != m_stream_head_generation;
+		const bool changed = (renew_on_remap || live) && m_gem->VaChanges() != m_stream_head_generation;
 		// Retain the fork's fresh-CS synchronization on stale VA and helper fences.
 		const bool closing = m_stream_final || m_disabled || m_end_at_boundary;
 		const bool aged = m_stream_max_s > 0.0 && NowSecShadow() - m_stream_head_t > m_stream_max_s;
-		const auto action = DecideStreamContFlush({batch.empty(), closing, aged,
-		    m_submitter->GfxInFencePending(SlotTarget(0).ring), changed || required_va > m_stream_head_va,
-		    m_gem->ListedHandlesGen() != m_stream_handles_gen});
+		StreamContInputs inputs {batch.empty(), closing, aged, m_submitter->GfxInFencePending(SlotTarget(0).ring),
+		                         changed || required_va > m_stream_head_va, m_gem->ListedHandlesGen() != m_stream_handles_gen};
+		auto action = DecideStreamContFlush(inputs);
+		if (live && action == StreamContAction::BreakVa && !closing && !aged && !inputs.handles_changed &&
+		    !m_stream_hold && !m_stopping.load(std::memory_order_acquire)) {
+			const auto before = snapshot();
+			if (before.deferred <= m_stream_head_va && before.handles == m_stream_handles_gen && flush(false, before)) {
+				m_stream_head_generation = before.changes;
+				inputs.va_stale = false;
+				action = DecideStreamContFlush(inputs);
+			}
+		}
 		if (action == StreamContAction::Skip) return;
 		if (action != StreamContAction::EmitClosingChunk && action != StreamContAction::NormalChunk) {
 			PublishStreamLocked(m_stream_pending, 0, 0);
@@ -7824,6 +7855,8 @@ private:
 	uint64_t    m_stream_chunks     = 0;
 	uint64_t    m_stream_fallbacks  = 0;
 	double      m_stream_wait_s     = 0.0;    // spent waiting for the CP to free a trampoline
+	uint64_t    m_flushed_issued = 0;
+	uint64_t    m_stream_preflush = 0, m_stream_continue = 0, m_stream_flush_miss = 0;
 	uint64_t    m_stream_reheads = 0;
 	uint64_t    m_stream_breaks     = 0;      // chains ended because a submission had to wait for a slot
 	struct StreamEvent {
