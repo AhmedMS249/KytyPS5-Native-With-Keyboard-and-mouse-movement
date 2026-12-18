@@ -1,3 +1,58 @@
+# KytyPS5 Native BC-250 — MouseNative v1
+
+Native-feel keyboard/mouse controls for GTA VI (PPSA38500 v01.002.001) on KytyPS5-Native v0.1.9, built and tested on AMD BC-250 under Linux.
+
+## What's new
+- **Rotation-budget mouse look** — mouse movement becomes exact camera rotation. Slow pans are precise, fast flicks no longer saturate at one speed or keep turning long after you stop.
+- **Guest camera tuning patcher** — at runtime (signature-gated, memory only): slew off, axis-snap off, edge-ramp off, and action scale 4.0 on the look actions, raising the effective turn cap from ~210°/s to ~842°/s.
+- **Automatic vehicle mode** — entering a car switches W=R2 (accelerate), S=L2 (brake), LMB=R1 (shoot), RMB hold=L1 (weapon wheel). Getting out switches straight back. No toggle key.
+- 2 ms mouse polling for lower input lag.
+
+## Install
+1. Download `KytyPS5-Native-BC250-MouseNative-v1.AppImage` and verify it against `SHA256SUMS.txt`:
+   `67ce1b5bbcd855c915d4b231dc23270ac20097774ab8c11ab40a88081dc7cb17`
+2. Make it executable: `chmod +x KytyPS5-Native-BC250-MouseNative-v1.AppImage`
+3. **Back up your current AppImage first**, then replace it or point your launcher/shortcut at this file.
+
+## Recommended in-game settings (Settings → Controller)
+- Horizontal / Vertical Look Sensitivity: **14 / 14**
+- Horizontal / Vertical Aim Sensitivity: **12 / 12**
+- Look Acceleration: **max** · Aim Acceleration: **max**
+- Aim Response Curve: **Standard**
+- Deadzone (Right Stick): **4**
+
+## Recommended keyboard/mouse map
+Paste into the launcher's *Custom controller mapping* field (one `Control=Input` per line). Click the game window to capture the mouse for camera/aim. Note the token is `Left Shift` (with a space) — `L3=LShift` will fail to launch.
+
+Cross=Space
+Circle=R
+Square=E
+Triangle=F
+Up=Up
+Down=Down
+Left=Left
+Right=Right
+L1=Tab
+R1=Q
+L2=Mouse:Right
+R2=Mouse:Left
+L3=Left Shift
+R3=C
+TouchPad=M
+TouchPadMode=F6
+LeftStickUp=W
+LeftStickDown=S
+LeftStickLeft=A
+LeftStickRight=D
+MouseSensitivity=0.6
+Options=Backspace
+
+Adjust `MouseSensitivity` (0.4–1.0) to taste and restart the game session after changes.
+
+## Notes
+- The guest patcher is signature-gated for PPSA38500 v01.002.001: on any other build it disables itself and behaves like stock. No game files are modified on disk; restart the game to undo guest patches.
+- Source: PR #22 / branch `mouse-native-look` on the fork this release was cut from.
+- Camera pipeline constants traced by mnk-mod (PhialsBasement/gta6-mnk-mod). Mouse-look approach inspired by Darner/vodka native mouse work.
 # KytyPS5 Native — AMD BC-250
 
 [![Support development on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20development-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/davidmorazasanchez)
@@ -24,35 +79,6 @@ See the [v0.1.9 release notes and validation report](https://github.com/dmorazas
 ## Integrated offline trainer update
 
 The supported story-mode profile now has a bundled native trainer in the PS menu. Enable it from Cheats → Integrated trainer (offline). It derives verification data in memory from the user's own exact executable; no game code or guard table is distributed. Kerosene (MIT) and ScriptHook VI NativeDB (CC BY 4.0) are credited in `trainer/`. Some actions depend on separately supplied compatible patches; unsupported actions fail closed. No online use.
-
-## Cumulative v0.1.8 improvements
-
-- Experimental AMM and direct-memory WinMap support, disabled by default; requires a compatible BC-250 kernel.
-- Correct 4K Helix reconstruction sizing, adaptive DLSS backend selection, and improved Helix failure diagnostics.
-- Optimised native FSR 3.1 interpolation and CPU command recording: headless paired tests measured 6–9% less GPU work and ~1.2 ms less CPU recording per generated frame. One short gameplay comparison measured 2.50 → 2.01 ms median FG cost; overall real FPS did not increase. Experimental low-latency controls remain disabled by default.
-- Optional FSR4 tier retry and OOM score adjustment, improved live graphics controls, selected memory, controller and upstream fixes.
-- Credit: [Etisare / erewego](https://git.positron.app/Etisare/KytyPS5-Native), MastaG, Superkeka, and all original contributors.
-
-The AppImage and portable TAR have passed package and launcher checks. Actual isolated startup confirmed 6,827/6,827 locally discovered trainer bindings and successful installation; individual gameplay actions and broader multi-title validation remain outstanding. WinMap is optional because initial gameplay comparisons did not establish a universal FPS gain.
-
-## What's new in v0.1.5
-
-- MastaG's live AMM resident packing and memory demotion controls, adapted to the local configuration directory and Safe Launch.
-- Render preset reference fix for Helix, preserving generated output-specific render sizes.
-- PlayGo chunk validation compatibility and virtual-memory query diagnostics.
-- The earlier optional trainer integration was available from Cheats; v0.1.8 supersedes it with the bundled native trainer.
-- Fast and serial consolidated cores rebuilt; retained compatibility routes unchanged.
-
-## What's new in v0.1.3
-
-- **Native performance:** consolidated fast and serial cores, selected Superkeka and MastaG memory-mapping, GPU queue, streaming, synchronization and audio improvements; opt-in runtime controls and kernel capability detection.
-- **Graphics:** per-game graphics settings, unified render and output resolution presets, optional HelixSR FSR 4 and DLSS Model E reconstruction, 32-phase temporal jitter, native FSR 3.1 frame generation and VRR-aware pacing.
-- **Simplified PS-button menu:** resume, monitoring overlay, graphics settings, upscaling, cheats/patches, controllers and exit. Hardware Centre remains in the launcher; redundant in-game sensor controls are removed.
-- **Trainer integration included for a popular game:** optional, offline-only BasicMenu by **XeMo / OnlyMoisties**, with verified official download directly from the Cheats menu. Open with R3 + Right. Exact supported game/version checks, native overlay bridge and a vehicle-repair compatibility fix. Experimental; back up your saves. This describes the historical v0.1.3 implementation; v0.1.8 includes its expanded native replacement.
-- **Community patches:** expanded, version-checked patch support with original author attribution, shared-hook deduplication, conflict checks, and clear resolution ownership between game-native rendering and Helix. Restart to apply reconstruction changes and multi-byte patch hooks.
-- **Archive playback and conversion:** folders, ZAR, fast ZAR and KYL4/LZ4; fast and serial readers, verified archive conversion and per-game profiles.
-- **Recovery and diagnostics:** save backups, Safe Launch, crash diagnostics, Graphics Lab A/B comparisons, AutoTune, rendered/displayed FPS and frametime monitoring, optional per-game memory management and launcher Hardware Centre.
-- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. The stable channel now detects v0.1.9. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
 
 ## Getting started
 
