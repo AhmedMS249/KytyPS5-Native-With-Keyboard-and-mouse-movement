@@ -21,32 +21,6 @@ Native-feel keyboard/mouse controls for GTA VI (PPSA38500 v01.002.001) on KytyPS
 - Aim Response Curve: **Standard**
 - Deadzone (Right Stick): **4**
 
-## Recommended keyboard/mouse map
-Paste into the launcher's *Custom controller mapping* field (one `Control=Input` per line). Click the game window to capture the mouse for camera/aim. Note the token is `Left Shift` (with a space) — `L3=LShift` will fail to launch.
-
-Cross=Space
-Circle=R
-Square=E
-Triangle=F
-Up=Up
-Down=Down
-Left=Left
-Right=Right
-L1=Tab
-R1=Q
-L2=Mouse:Right
-R2=Mouse:Left
-L3=Left Shift
-R3=C
-TouchPad=M
-TouchPadMode=F6
-LeftStickUp=W
-LeftStickDown=S
-LeftStickLeft=A
-LeftStickRight=D
-MouseSensitivity=0.6
-Options=Backspace
-
 Adjust `MouseSensitivity` (0.4–1.0) to taste and restart the game session after changes.
 
 ## Notes
